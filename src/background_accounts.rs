@@ -20,6 +20,8 @@ const START_RETRY_SECS: u64 = 30;
 const FRESH_SLACK_MS: i64 = 60_000;
 /// Upper bound of remembered message ids per listener.
 const NOTIFIED_CAP: usize = 4_096;
+/// Upper bound of remembered thread metadata entries per listener.
+const KNOWN_THREADS_CAP: usize = 4_096;
 /// Longest wait for resolving display names of threads first seen in the background.
 const NAME_RESOLVE_SECS: u64 = 10;
 /// How long a history write waits for another writer of the same database.
@@ -142,18 +144,111 @@ pub async fn supervise(session: Arc<tokio::sync::Mutex<Session>>, sink: Activity
     }
 }
 
-/// Thread shells (no messages) used to name and classify incoming frames.
-fn thread_shells(threads: Vec<Thread>) -> Vec<Thread> {
-    threads
-        .into_iter()
-        .map(|mut t| {
-            t.messages.clear();
-            t
-        })
-        .collect()
+/// Lightweight metadata cached per known thread to avoid cloning full `Thread`s per frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThreadMeta {
+    name: String,
+    is_group: bool,
+    muted: bool,
 }
 
-fn load_account(uin: &str) -> anyhow::Result<(Session, Vec<Thread>)> {
+impl ThreadMeta {
+    fn from_thread(thread: &Thread) -> Self {
+        Self {
+            name: thread.name.clone(),
+            is_group: thread.is_group,
+            muted: thread.presentation.muted || thread.unread.is_muted(),
+        }
+    }
+}
+
+/// Bounded thread metadata index used to name and classify incoming frames.
+fn thread_meta_map(threads: Vec<Thread>, cap: usize) -> HashMap<String, ThreadMeta> {
+    let mut map = HashMap::with_capacity(threads.len().min(cap));
+    for thread in threads {
+        insert_known_thread(&mut map, &thread, cap);
+    }
+    map
+}
+
+fn insert_known_thread(
+    known: &mut HashMap<String, ThreadMeta>,
+    thread: &Thread,
+    cap: usize,
+) -> bool {
+    if thread.id.is_empty() {
+        return false;
+    }
+    if let Some(existing) = known.get_mut(&thread.id) {
+        if !thread.name.is_empty() {
+            existing.name = thread.name.clone();
+        }
+        existing.is_group |= thread.is_group;
+        existing.muted |= thread.presentation.muted || thread.unread.is_muted();
+        return true;
+    }
+    if known.len() >= cap {
+        return false;
+    }
+    known.insert(thread.id.clone(), ThreadMeta::from_thread(thread));
+    true
+}
+
+fn hydrate_touched_threads(touched: &mut [Thread], known: &mut HashMap<String, ThreadMeta>) {
+    for thread in touched {
+        if let Some(meta) = known.get_mut(&thread.id) {
+            if !meta.name.is_empty() {
+                thread.name = meta.name.clone();
+            }
+            let is_group = thread.is_group || meta.is_group;
+            thread.is_group = is_group;
+            meta.is_group = is_group;
+            if meta.muted {
+                thread.presentation.muted = true;
+            }
+        }
+    }
+}
+
+/// Seed an empty `"Cloud của tôi"` thread shell so `(uidFrom=0, idTo=0)` self-cloud frames merge and persist.
+fn seed_cloud_thread_shell(
+    account_uin: &str,
+    known: &HashMap<String, ThreadMeta>,
+) -> Vec<Thread> {
+    let cloud_seed = known
+        .iter()
+        .find(|(id, meta)| !id.is_empty() && meta.name == "Cloud của tôi")
+        .map(|(id, meta)| (id.clone(), meta.muted))
+        .or_else(|| (!account_uin.is_empty()).then(|| (account_uin.to_string(), false)));
+    let Some((id, muted)) = cloud_seed else {
+        return Vec::new();
+    };
+    vec![Thread {
+        id,
+        name: "Cloud của tôi".to_string(),
+        presentation: crate::chat::SidebarPresentation {
+            muted,
+            ..Default::default()
+        },
+        ..Thread::default()
+    }]
+}
+
+fn merge_background_event_threads(
+    account_uin: &str,
+    known: &mut HashMap<String, ThreadMeta>,
+    payload: &serde_json::Value,
+) -> Vec<Thread> {
+    let mut touched = seed_cloud_thread_shell(account_uin, known);
+    crate::chat::merge_previews(&mut touched, payload);
+    touched.retain(|t| !t.messages.is_empty());
+    if !touched.is_empty() {
+        hydrate_touched_threads(&mut touched, known);
+    }
+    touched
+}
+
+fn load_account(uin: &str) -> anyhow::Result<(Session, HashMap<String, ThreadMeta>)> {
     let mut session = Session::new(false, false, false)?;
     let path = account_manager::session_snapshot_path(uin);
     session.load_from_file(&path.to_string_lossy())?;
@@ -162,7 +257,7 @@ fn load_account(uin: &str) -> anyhow::Result<(Session, Vec<Thread>)> {
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Thread>>(&text).ok())
         .unwrap_or_default();
-    Ok((session, thread_shells(threads)))
+    Ok((session, thread_meta_map(threads, KNOWN_THREADS_CAP)))
 }
 
 async fn listen(account: AccountProfile, sink: ActivitySink) {
@@ -192,29 +287,39 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
         if !event.is_chat_ish() {
             continue;
         }
-        let mut touched = known.clone();
-        crate::chat::merge_previews(&mut touched, &event.payload);
-        touched.retain(|t| !t.messages.is_empty());
+        let mut touched = merge_background_event_threads(&account.uin, &mut known, &event.payload);
         if touched.is_empty() {
             continue;
         }
 
-        let has_new_thread = touched
-            .iter()
-            .any(|t| !known.iter().any(|k| k.id == t.id));
-        if has_new_thread {
+        let mut unknown_indices = Vec::new();
+        let mut unknown_threads = Vec::new();
+        for (idx, thread) in touched.iter_mut().enumerate() {
+            if !known.contains_key(&thread.id) {
+                if thread.name == "Cloud của tôi" {
+                    insert_known_thread(&mut known, thread, KNOWN_THREADS_CAP);
+                    continue;
+                }
+                let messages = std::mem::take(&mut thread.messages);
+                unknown_threads.push(thread.clone());
+                thread.messages = messages;
+                unknown_indices.push(idx);
+            }
+        }
+        if !unknown_threads.is_empty() {
             // Best effort: on timeout the placeholder name ("Người dùng <id>") is kept.
             let _ = tokio::time::timeout(
                 Duration::from_secs(NAME_RESOLVE_SECS),
-                crate::chat::resolve_thread_names(&session, &mut touched),
+                crate::chat::resolve_thread_names(&session, &mut unknown_threads),
             )
             .await;
-            for thread in &touched {
-                if !known.iter().any(|k| k.id == thread.id) {
-                    let mut shell = thread.clone();
-                    shell.messages.clear();
-                    known.push(shell);
+            for (idx, resolved) in unknown_indices.into_iter().zip(unknown_threads) {
+                let target = &mut touched[idx];
+                if !resolved.name.is_empty() {
+                    target.name = resolved.name;
                 }
+                target.is_group |= resolved.is_group;
+                insert_known_thread(&mut known, target, KNOWN_THREADS_CAP);
             }
         }
 
@@ -316,4 +421,175 @@ fn collect_activity(
         banners,
         incoming,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile(uin: &str) -> AccountProfile {
+        AccountProfile {
+            uin: uin.to_string(),
+            display_name: format!("User {uin}"),
+            phone: String::new(),
+            avatar: None,
+            last_active_ts: 1_750_000_000,
+            is_current: false,
+        }
+    }
+
+    #[test]
+    fn accounts_to_listen_filters_empty_ui_active_and_unsafe_uins() {
+        let saved = vec![
+            sample_profile("1001"),
+            sample_profile("2002"),
+            sample_profile("../bad"),
+        ];
+
+        assert!(accounts_to_listen("", "1001", saved.clone()).is_empty());
+
+        let kept = accounts_to_listen("1001", "1001", saved.clone());
+        let kept_uins: Vec<&str> = kept.iter().map(|a| a.uin.as_str()).collect();
+        assert_eq!(kept_uins, vec!["2002"]);
+
+        let while_adding = accounts_to_listen("1001", "", saved);
+        let adding_uins: Vec<&str> = while_adding.iter().map(|a| a.uin.as_str()).collect();
+        assert_eq!(adding_uins, vec!["1001", "2002"]);
+    }
+
+    fn sample_thread(id: &str, name: &str, is_group: bool, muted: bool) -> Thread {
+        Thread {
+            presentation: crate::chat::SidebarPresentation {
+                muted,
+                ..Default::default()
+            },
+            id: id.to_string(),
+            name: name.to_string(),
+            is_group,
+            ..Thread::default()
+        }
+    }
+
+    #[test]
+    fn hydrate_touched_threads_restores_known_metadata_and_promotes_group() {
+        let mut known = thread_meta_map(
+            vec![
+                sample_thread("g1", "Core Team", true, true),
+                sample_thread("g2", "Ops", false, false),
+            ],
+            KNOWN_THREADS_CAP,
+        );
+        let mut touched = vec![
+            sample_thread("g1", "Người dùng g1", false, false),
+            sample_thread("g2", "Nhóm g2", true, false),
+            sample_thread("u3", "Người dùng u3", false, false),
+        ];
+
+        hydrate_touched_threads(&mut touched, &mut known);
+
+        assert_eq!(touched[0].name, "Core Team");
+        assert!(touched[0].is_group);
+        assert!(touched[0].presentation.muted);
+
+        assert_eq!(touched[1].name, "Ops");
+        assert!(touched[1].is_group);
+        assert!(known["g2"].is_group);
+        assert!(!touched[1].presentation.muted);
+
+        assert_eq!(touched[2].name, "Người dùng u3");
+        assert!(!known.contains_key("u3"));
+    }
+
+    #[test]
+    fn known_thread_meta_respects_cap_while_allowing_updates() {
+        let mut known = thread_meta_map(
+            vec![
+                sample_thread("t1", "One", false, false),
+                sample_thread("t2", "Two", false, true),
+                sample_thread("t3", "Three", true, false),
+            ],
+            2,
+        );
+        assert_eq!(known.len(), 2);
+        assert!(known.contains_key("t1"));
+        assert!(known.contains_key("t2"));
+        assert!(!known.contains_key("t3"));
+
+        assert!(!insert_known_thread(
+            &mut known,
+            &sample_thread("t4", "Four", false, false),
+            2,
+        ));
+        assert_eq!(known.len(), 2);
+
+        assert!(insert_known_thread(
+            &mut known,
+            &sample_thread("t1", "One Renamed", true, true),
+            2,
+        ));
+        assert_eq!(known.len(), 2);
+        assert_eq!(known["t1"].name, "One Renamed");
+        assert!(known["t1"].is_group);
+        assert!(known["t1"].muted);
+    }
+
+    #[test]
+    fn self_cloud_zero_zero_frame_merges_and_persists_into_cloud_thread() {
+        let mut known_with_cloud = thread_meta_map(
+            vec![sample_thread("cloud_999", "Cloud của tôi", false, false)],
+            KNOWN_THREADS_CAP,
+        );
+        let self_cloud_payload = serde_json::json!({
+            "data": {
+                "msgs": [{
+                    "msgId": "55001",
+                    "cliMsgId": "55001",
+                    "uidFrom": "0",
+                    "idTo": "0",
+                    "msgType": "webchat",
+                    "content": "ghi chú gửi vào cloud",
+                    "ts": "1750000123000"
+                }]
+            }
+        });
+
+        let touched = merge_background_event_threads("1001", &mut known_with_cloud, &self_cloud_payload);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(touched[0].id, "cloud_999");
+        assert_eq!(touched[0].name, "Cloud của tôi");
+        assert_eq!(touched[0].messages.len(), 1);
+        assert_eq!(touched[0].messages[0].text, "ghi chú gửi vào cloud");
+
+        let mut store = crate::store::MessageStore::open(":memory:").unwrap();
+        let inserted = crate::store::persist_received_messages(&mut store, &touched).unwrap();
+        assert_eq!(inserted, 1);
+        let rows = store.recent_messages_for("cloud_999", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "ghi chú gửi vào cloud");
+
+        let mut empty_known = HashMap::new();
+        let fallback_touched =
+            merge_background_event_threads("1001", &mut empty_known, &self_cloud_payload);
+        assert_eq!(fallback_touched.len(), 1);
+        assert_eq!(fallback_touched[0].id, "1001");
+        assert_eq!(fallback_touched[0].name, "Cloud của tôi");
+        assert_eq!(fallback_touched[0].messages.len(), 1);
+
+        let peer_payload = serde_json::json!({
+            "data": {
+                "msgs": [{
+                    "msgId": "55002",
+                    "cliMsgId": "55002",
+                    "uidFrom": "2002",
+                    "idTo": "0",
+                    "msgType": "webchat",
+                    "content": "tin từ bạn bè",
+                    "ts": "1750000124000"
+                }]
+            }
+        });
+        let peer_touched = merge_background_event_threads("1001", &mut empty_known, &peer_payload);
+        assert_eq!(peer_touched.len(), 1);
+        assert_eq!(peer_touched[0].id, "2002");
+    }
 }

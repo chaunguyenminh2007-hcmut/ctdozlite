@@ -21,7 +21,7 @@ impl ZaloGuiApp {
     fn reactor_identity(&self, thread_idx: usize, id: &str) -> (String, Option<String>) {
         if id == "0" || (!self.user_uin.is_empty() && id == self.user_uin) {
             let name = if self.user_name.is_empty() {
-                "Bạn".to_string()
+                self.t("Bạn", "You").to_string()
             } else {
                 self.user_name.clone()
             };
@@ -42,7 +42,7 @@ impl ZaloGuiApp {
         if let Some(t) = self.threads.iter().find(|t| !t.is_group && t.id == id) {
             return (t.name.clone(), t.avatar.clone());
         }
-        ("Người dùng Zalo".to_string(), None)
+        (self.t("Người dùng Zalo", "Zalo user").to_string(), None)
     }
 
     pub(super) fn render_reactions_dialog(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -103,9 +103,10 @@ impl ZaloGuiApp {
                 unknown_icons.push((s.emoji.clone(), s.count - known));
             }
         }
+        let en = self.is_en();
         if !unknown_icons.is_empty() {
             rows.push(ReactorRow {
-                name: "Chưa rõ người thả".to_string(),
+                name: crate::gui::theme::tr(en, "Chưa rõ người thả", "Unknown reactor").to_string(),
                 avatar: None,
                 unknown: true,
                 icons: unknown_icons,
@@ -118,7 +119,8 @@ impl ZaloGuiApp {
         let mut open = true;
         let mut close_dialog = false;
         let mut next_tab = tab;
-        egui::Window::new("Cảm xúc")
+        egui::Window::new(crate::gui::theme::tr(en, "Cảm xúc", "Reactions"))
+            .id(egui::Id::new("reactions_dialog_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -127,10 +129,11 @@ impl ZaloGuiApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    let all_label = format!("{} {total}", crate::gui::theme::tr(en, "Tất cả", "All"));
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(format!("Tất cả {total}")).size(12.5).strong(),
+                                RichText::new(all_label).size(12.5).strong(),
                             )
                             .selected(tab.is_none()),
                         )
@@ -161,13 +164,22 @@ impl ZaloGuiApp {
                     if total > 0 {
                         let clear_btn = ui.add(
                             egui::Button::new(
-                                RichText::new("✕ Bỏ thả cảm xúc")
+                                RichText::new(format!(
+                                    "{} {}",
+                                    lucide::X,
+                                    crate::gui::theme::tr(en, "Bỏ thả cảm xúc", "Remove reaction")
+                                ))
                                     .size(12.0)
                                     .color(pal.danger_text),
                             ),
                         );
                         if clear_btn.clicked() {
-                            self.status_msg = "Đang bỏ thả cảm xúc…".into();
+                            self.status_msg = crate::gui::theme::tr(
+                                en,
+                                "Đang bỏ thả cảm xúc…",
+                                "Removing reaction…",
+                            )
+                            .into();
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::React {
                                     to_id: thread_id.clone(),
@@ -187,7 +199,11 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         if rows.is_empty() {
                             ui.label(
-                                RichText::new("Chưa có dữ liệu cảm xúc.")
+                                RichText::new(crate::gui::theme::tr(
+                                    en,
+                                    "Chưa có dữ liệu cảm xúc.",
+                                    "No reaction data yet.",
+                                ))
                                     .color(pal.text_muted)
                                     .size(12.5),
                             );
@@ -264,5 +280,36 @@ impl ZaloGuiApp {
         if !open || close_dialog {
             self.reactions_dialog = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_reaction_label_uses_supported_lucide_glyphs() {
+        let ctx = egui::Context::default();
+        crate::gui::theme::setup_custom_fonts(&ctx);
+        let label = format!("{} Bỏ thả cảm xúc", lucide::X);
+        assert!(!label.chars().any(|c| matches!(
+            c,
+            '✕' | '✓' | '↻' | 'ⓘ' | '★' | '➜' | '⋯' | '＋'
+        )));
+        let mut measured_w = 0.0_f32;
+        let mut first_uv_size_x = 0.0_f32;
+        let mut first_uv_nonempty = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let galley = ctx.fonts(|f| {
+                f.layout_no_wrap(label.clone(), FontId::proportional(12.0), Color32::WHITE)
+            });
+            measured_w = galley.size().x;
+            let glyph = &galley.rows[0].glyphs[0];
+            first_uv_size_x = glyph.uv_rect.size.x;
+            first_uv_nonempty = glyph.uv_rect.max[0] > glyph.uv_rect.min[0];
+        });
+        assert!(measured_w > 20.0);
+        assert!(first_uv_size_x > 0.0);
+        assert!(first_uv_nonempty);
     }
 }

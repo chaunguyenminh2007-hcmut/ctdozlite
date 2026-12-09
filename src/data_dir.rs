@@ -174,6 +174,15 @@ pub fn prepare(path: &Path, private: bool) -> Result<()> {
         .with_context(|| format!("Thư mục dữ liệu không ghi được: {}", path.display()))?;
     drop(probe);
     std::fs::remove_file(&probe_path).context("Không xóa được tệp kiểm tra quyền ghi")?;
+    #[cfg(windows)]
+    if private {
+        windows::restrict_path_to_current_user(path).with_context(|| {
+            format!(
+                "Không đặt được quyền riêng tư thư mục dữ liệu {}",
+                path.display()
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -389,7 +398,15 @@ fn create_private_file(parent: &Path, prefix: &str) -> std::io::Result<(PathBuf,
             options.mode(0o600);
         }
         match options.open(&path) {
-            Ok(file) => return Ok((path, file)),
+            Ok(file) => {
+                #[cfg(windows)]
+                if let Err(e) = windows::restrict_path_to_current_user(&path) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok((path, file));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }

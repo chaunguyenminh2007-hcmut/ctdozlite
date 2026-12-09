@@ -429,11 +429,6 @@ pub fn generate_sync_public_key_for(uin: &str) -> String {
     String::new()
 }
 
-/// Wrapper giữ tương thích chữ ký cũ, tự đọc theo `active_uin()`.
-pub fn generate_sync_public_key() -> String {
-    let uin = crate::account_manager::active_uin();
-    generate_sync_public_key_for(&uin)
-}
 /// Synchronize 1-1 and group messages from the user's phone and Zalo cloud (`Đồng bộ tin nhắn từ điện thoại`, #68).
 ///
 /// Workflow:
@@ -1107,6 +1102,291 @@ where
     })
 }
 
+/// Allowed apex domains for authenticated Sync V1/V2 payload downloads.
+const ALLOWED_ZALO_SYNC_DOMAINS: &[&str] = &[
+    "zalo.me",
+    "zaloapp.com",
+    "zdn.vn",
+    "zadn.vn",
+    "dlfl.vn",
+];
+/// Maximum response size accepted for authenticated Sync V1/V2 payload downloads (64 MiB).
+const MAX_SYNC_DOWNLOAD_BYTES: usize = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES;
+/// Maximum response size accepted for Sync V2 metadata downloads (16 MiB).
+const MAX_SYNC_V2_META_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Number of Sync V1 messages grouped into each SQLite transaction.
+const SYNC_V1_TX_BATCH_SIZE: usize = 500;
+
+/// Validate that `raw` is an HTTPS URL on an allowlisted Zalo sync domain without userinfo,
+/// backslashes, or ASCII control characters before attaching session cookies.
+fn validate_zalo_sync_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty sync url");
+    }
+    if trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        anyhow::bail!("invalid character in sync url");
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| anyhow::anyhow!("invalid sync url: {e}"))?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("sync url must use https scheme");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("sync url must not contain userinfo");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("sync url missing host"))?
+        .to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        anyhow::bail!("invalid sync url host: {host}");
+    }
+    let allowed = ALLOWED_ZALO_SYNC_DOMAINS.iter().any(|&domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    });
+    if !allowed {
+        anyhow::bail!("sync url host is not allowlisted: {host}");
+    }
+    Ok(parsed)
+}
+
+/// Build a redirect policy allowing at most `max_hops` hops strictly inside `ALLOWED_ZALO_SYNC_DOMAINS`.
+fn zalo_sync_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > max_hops {
+            return attempt.error("too many sync redirects");
+        }
+        if validate_zalo_sync_url(attempt.url().as_str()).is_err() {
+            return attempt.error("blocked redirect outside allowlisted Zalo sync domains");
+        }
+        attempt.follow()
+    })
+}
+
+fn build_zalo_sync_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .redirect(zalo_sync_redirect_policy(
+            crate::session::DEFAULT_SAFE_REDIRECT_HOPS,
+        ));
+    let mut has_proxy = false;
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(norm) = crate::session::normalize_proxy_url(raw_proxy)? {
+            let mut proxy = reqwest::Proxy::all(&norm)?;
+            if let Ok(parsed) = reqwest::Url::parse(&norm) {
+                let user = parsed.username();
+                if !user.is_empty() {
+                    let pass = parsed.password().unwrap_or("");
+                    proxy = proxy.basic_auth(user, pass);
+                }
+            }
+            builder = builder.proxy(proxy);
+            has_proxy = true;
+        }
+    }
+    if !has_proxy {
+        builder = builder.dns_resolver(std::sync::Arc::new(crate::session::PublicDnsResolver));
+    }
+    Ok(builder.build()?)
+}
+
+fn zalo_sync_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    static DIRECT_SYNC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let trimmed = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(proxy) = trimmed {
+        return build_zalo_sync_http_client(Some(proxy));
+    }
+    if let Some(client) = DIRECT_SYNC_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = build_zalo_sync_http_client(None)?;
+    Ok(DIRECT_SYNC_CLIENT.get_or_init(|| built).clone())
+}
+
+/// Download an authenticated Sync V1/V2 payload with strict URL allowlisting, per-hop redirect
+/// validation, HTTP status check, and a hard streaming byte ceiling.
+async fn download_zalo_sync_bytes(
+    s: &Session,
+    url: &str,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let parsed = validate_zalo_sync_url(url)?;
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let sek = s.zpw_sek.clone().unwrap_or_default();
+    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
+
+    let client = zalo_sync_http_client(s.proxy_url.as_deref())?;
+    let mut resp = client
+        .get(parsed)
+        .header("Cookie", cookie_hdr)
+        .header("User-Agent", "ZaloPC-win32-26.11.12")
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("failed to download {label}: HTTP {}", resp.status());
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            anyhow::bail!(
+                "failed to download {label}: response size {content_len} exceeds limit ({max_bytes} bytes)"
+            );
+        }
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(1024 * 1024));
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!(
+                "failed to download {label}: response exceeds limit ({max_bytes} bytes)"
+            );
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Derive the 32-byte uppercase-ASCII hex AES-256 key from decrypted Sync V1 RSA key bytes.
+fn derive_sync_v1_aes_key(raw_key: &[u8]) -> Result<[u8; 32]> {
+    let hex_key: String = raw_key.iter().map(|b| format!("{b:02X}")).collect();
+    let key_slice = hex_key.as_bytes().get(..32).ok_or_else(|| {
+        anyhow::anyhow!(
+            "decrypted sync backup key too short: {} bytes (expected at least 16)",
+            raw_key.len()
+        )
+    })?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(key_slice);
+    Ok(key)
+}
+
+/// In-memory `std::io::Write` sink rejecting output beyond `max_bytes`.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let exceeds = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .is_none_or(|next| next > self.max_bytes);
+        if exceeds {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "payload sync xz vượt quá giới hạn giải nén ({} bytes)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RAII guard that removes a temporary Sync V1 extraction directory on drop.
+struct TempDirGuard(std::path::PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create a temporary directory with owner-only (`0o700`) permissions on Unix.
+fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "temporary directory path is not a regular directory",
+            ));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Compute a validated `[offset..end]` slice range within `total_len` without integer overflow.
+fn checked_entry_range(offset: usize, size: usize, total_len: usize) -> Result<Option<usize>> {
+    let end = offset
+        .checked_add(size)
+        .ok_or_else(|| anyhow::anyhow!("corrupted container: entry offset overflow"))?;
+    Ok((end <= total_len).then_some(end))
+}
+
+/// Persist a batch of Sync V1 messages inside a single SQLite transaction, rolling back on error.
+fn upsert_messages_in_tx(
+    store: &mut MessageStore,
+    batch: &[crate::store::StoredMessage],
+) -> Result<usize> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    store.conn.execute_batch("BEGIN")?;
+    let mut inserted = 0usize;
+    for sm in batch {
+        match store.upsert_message(sm) {
+            Ok(true) => inserted += 1,
+            Ok(false) => {}
+            Err(err) => {
+                let _ = store.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        }
+    }
+    if let Err(err) = store.conn.execute_batch("COMMIT") {
+        let _ = store.conn.execute_batch("ROLLBACK");
+        return Err(err.into());
+    }
+    Ok(inserted)
+}
+
 /// Download, decrypt, decompress and ingest a mobile backup container (.db.crypt)
 /// into `accounts/<uin>_history.db` and hydrate `accounts/<uin>_threads.json`.
 pub async fn import_mobile_backup_container(
@@ -1126,6 +1406,7 @@ pub async fn import_mobile_backup_container(
     if url.is_empty() {
         anyhow::bail!("empty backup url");
     }
+    validate_zalo_sync_url(url)?;
 
     let (priv_key, pub_key_b64) = get_sync_keys()
         .ok_or_else(|| anyhow::anyhow!("Không tìm thấy khoá RSA phiên đồng bộ hiện tại"))?;
@@ -1136,30 +1417,15 @@ pub async fn import_mobile_backup_container(
     } else {
         anyhow::bail!("encrypted_key is empty");
     };
+    let key_32 = derive_sync_v1_aes_key(&raw_key)?;
 
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download backup: HTTP {}", resp.status());
-    }
-
-    let crypt_data = resp.bytes().await?;
+    let crypt_data =
+        download_zalo_sync_bytes(s, url, "backup", MAX_SYNC_DOWNLOAD_BYTES).await?;
     if crypt_data.len() < 48 {
         anyhow::bail!("backup file too small: {} bytes", crypt_data.len());
     }
 
-    let hex_key: String = raw_key.iter().map(|b| format!("{:02X}", b)).collect();
-    let key_32 = &hex_key.as_bytes()[..32];
     type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
     let chunk_size = 65536;
@@ -1171,7 +1437,7 @@ pub async fn import_mobile_backup_container(
         let aligned_len = chunk.len() - rem;
         let mut buf = chunk[..aligned_len].to_vec();
 
-        let dec = Aes256CbcDec::new(key_32.into(), &iv_zero.into());
+        let dec = Aes256CbcDec::new(key_32.as_slice().into(), &iv_zero.into());
         dec.decrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buf)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
@@ -1198,21 +1464,21 @@ pub async fn import_mobile_backup_container(
     let mut gids = Vec::new();
 
     for _ in 0..n_files {
-        if offset + 4 > decrypted.len() {
+        let Some(name_len_end) = checked_entry_range(offset, 4, decrypted.len())? else {
             break;
-        }
-        let name_len = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
-        offset += 4;
-        if offset + name_len > decrypted.len() {
+        };
+        let name_len = u32::from_be_bytes(decrypted[offset..name_len_end].try_into()?) as usize;
+        offset = name_len_end;
+        let Some(name_end) = checked_entry_range(offset, name_len, decrypted.len())? else {
             break;
-        }
-        let raw_name = String::from_utf8_lossy(&decrypted[offset..offset + name_len]).to_string();
-        offset += name_len;
-        if offset + 4 > decrypted.len() {
+        };
+        let raw_name = String::from_utf8_lossy(&decrypted[offset..name_end]).to_string();
+        offset = name_end;
+        let Some(size_end) = checked_entry_range(offset, 4, decrypted.len())? else {
             break;
-        }
-        let size = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
-        offset += 4;
+        };
+        let size = u32::from_be_bytes(decrypted[offset..size_end].try_into()?) as usize;
+        offset = size_end;
 
         let safe_name = std::path::Path::new(&raw_name)
             .file_name()
@@ -1247,26 +1513,28 @@ pub async fn import_mobile_backup_container(
         + 2;
 
     let mut cursor = Cursor::new(&xz_slice[..end_pos]);
-    let mut payload = Vec::new();
-    lzma_rs::xz_decompress(&mut cursor, &mut payload)?;
+    let mut bounded = BoundedWriter::new(MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES);
+    lzma_rs::xz_decompress(&mut cursor, &mut bounded)?;
+    let payload = bounded.into_inner();
 
-    let temp_dir = std::env::temp_dir().join(format!(
+    let temp_dir_guard = TempDirGuard(std::env::temp_dir().join(format!(
         "ctdozlite_sync_{}",
         crate::param_cipher::random_hex(8)
-    ));
-    let _ = std::fs::create_dir_all(&temp_dir);
+    )));
+    let temp_dir = temp_dir_guard.path();
+    create_private_temp_dir(temp_dir)?;
 
-    let mut curr_offset = 0;
+    let mut curr_offset: usize = 0;
     let mut extracted_files: Vec<(String, std::path::PathBuf, Option<i64>, bool)> = Vec::new();
     let mut seen_fids: HashSet<i64> = fids.iter().copied().collect();
     let mut all_fids: Vec<i64> = fids.clone();
 
     for (name, size) in &toc {
-        if curr_offset + size > payload.len() {
+        let Some(end) = checked_entry_range(curr_offset, *size, payload.len())? else {
             break;
-        }
-        let db_bytes = &payload[curr_offset..curr_offset + size];
-        curr_offset += size;
+        };
+        let db_bytes = &payload[curr_offset..end];
+        curr_offset = end;
         if name.is_empty() {
             continue;
         }
@@ -1278,10 +1546,11 @@ pub async fn import_mobile_backup_container(
             stem.parse::<i64>().ok()
         };
         let temp_db_path = temp_dir.join(name);
-        if std::fs::write(&temp_db_path, db_bytes).is_err() {
+        if crate::data_dir::write_private_atomic(&temp_db_path, db_bytes).is_err() {
             continue;
         }
         if let Ok(conn) = Connection::open(&temp_db_path) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
             if let Ok(mut stmt) =
                 conn.prepare("SELECT DISTINCT SenderId FROM ChatContent WHERE SenderId > 0")
             {
@@ -1354,7 +1623,8 @@ pub async fn import_mobile_backup_container(
     let my_uid = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
-    let mut total_imported = 0;
+    let mut total_imported = 0usize;
+    let mut pending_batch: Vec<StoredMessage> = Vec::with_capacity(SYNC_V1_TX_BATCH_SIZE);
 
     for (name, temp_db_path, file_fid, is_group_db) in extracted_files {
         let Some(thread_id) = id_map.get(&name).cloned() else {
@@ -1374,6 +1644,7 @@ pub async fn import_mobile_backup_container(
         let Ok(conn) = Connection::open(&temp_db_path) else {
             continue;
         };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
         let Ok(mut stmt) = conn.prepare(
             "SELECT SenderId, CliMsgId, GlbMsgId, MsgStatus, MsgType, TimeStamp, MsgContent, BinNet 
@@ -1419,8 +1690,101 @@ pub async fn import_mobile_backup_container(
                 cli_msg_id.to_string()
             };
 
+            let bn_meta = bin_net_opt
+                .as_deref()
+                .and_then(|bn| parse_sync_v1_bin_net(bn).or_else(|| parse_proto_metadata(bn)))
+                .and_then(|(atts, _)| select_primary_proto_attach(&atts));
             let mut text = content_opt.unwrap_or_default().trim().to_string();
-            let mut msg_type = "webchat".to_string();
+            let mut msg_type = match msg_type_num {
+                20 => "chat.system",
+                26 => "group.poll",
+                36 => "chat.undo",
+                _ => crate::message_model::MessageKind::archive_wire_name(msg_type_num)
+                    .unwrap_or("webchat"),
+            }
+            .to_string();
+            let mut raw_meta = serde_json::Map::new();
+            let bn_params_obj = bn_meta
+                .as_ref()
+                .and_then(|att| parse_json_obj(att.params.as_deref()));
+            let bn_href = bn_meta.as_ref().and_then(|att| att.href.clone());
+            let bn_thumb = bn_meta.as_ref().and_then(|att| att.thumb.clone());
+            if let Some(att) = bn_meta {
+                if let Some(href) = att
+                    .href
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| is_http_media_url(h))
+                {
+                    raw_meta.insert("link_url".into(), serde_json::json!(href));
+                }
+                if let Some(title) = att
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty() && *t != "sendBubbleMessage")
+                {
+                    raw_meta.insert("link_title".into(), serde_json::json!(title));
+                }
+                if let Some(thumb) = att
+                    .thumb
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| is_http_media_url(t))
+                {
+                    raw_meta.insert("link_thumb".into(), serde_json::json!(thumb));
+                }
+                if let Some(desc) = att.description.as_deref().filter(|d| !d.is_empty()) {
+                    raw_meta.insert("link_desc".into(), serde_json::json!(desc));
+                }
+                if let Some(ref p_obj) = bn_params_obj {
+                    let p_val = serde_json::Value::Object(p_obj.clone());
+                    if !raw_meta.contains_key("link_url") {
+                        if let Some(u) = pick_proto_http_url(
+                            p_obj,
+                            &[
+                                "hd", "hdUrl", "href", "normalUrl", "oriUrl", "rawUrl", "fileUrl",
+                                "fUrl", "url", "thumbUrl", "thumb",
+                            ],
+                        ) {
+                            raw_meta.insert("link_url".into(), serde_json::json!(u));
+                        }
+                    }
+                    if !raw_meta.contains_key("link_thumb") {
+                        if let Some(th) = pick_proto_http_url(p_obj, &["thumb", "thumbUrl", "hd", "hdUrl"]) {
+                            raw_meta.insert("link_thumb".into(), serde_json::json!(th));
+                        }
+                    }
+                    if !raw_meta.contains_key("link_title") {
+                        if let Some(fname) = p_obj
+                            .get("fileName")
+                            .or_else(|| p_obj.get("mediaTitle"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            raw_meta.insert("link_title".into(), serde_json::json!(fname));
+                        }
+                    }
+                    if let Some(sz) = crate::chat::extract_file_size_from_value(&p_val) {
+                        raw_meta.insert("file_size".into(), serde_json::json!(sz));
+                    }
+                }
+            }
+
+            if crate::chat::is_device_local_image_uri(&text)
+                || bn_href
+                    .as_deref()
+                    .is_some_and(crate::chat::is_device_local_image_uri)
+                || bn_thumb
+                    .as_deref()
+                    .is_some_and(crate::chat::is_device_local_image_uri)
+            {
+                msg_type = "chat.photo".to_string();
+                raw_meta.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
+                if text.trim().is_empty() || crate::chat::is_device_local_media_uri(&text) {
+                    text = "[Hình ảnh]".to_string();
+                }
+            }
 
             if text.is_empty() {
                 if let Some(bn) = &bin_net_opt {
@@ -1454,6 +1818,44 @@ pub async fn import_mobile_backup_container(
                 }
             }
 
+            if (msg_type == "chat.photo" || crate::chat::is_photo_prefix_text(&text))
+                && !crate::chat::is_file_prefix_text(&text)
+                && msg_type != "share.file"
+            {
+                msg_type = "chat.photo".to_string();
+                apply_proto_photo_meta(
+                    &mut raw_meta,
+                    bn_href.as_deref(),
+                    bn_thumb.as_deref(),
+                    bn_params_obj.as_ref(),
+                );
+            }
+
+            if msg_type == "share.file" || crate::chat::is_file_prefix_text(&text) {
+                msg_type = "share.file".to_string();
+                raw_meta.insert("link_src".into(), serde_json::json!("Tập tin Zalo"));
+                let resolved = crate::chat::resolve_attachment_file_name(
+                    raw_meta.get("link_title").and_then(|v| v.as_str()),
+                    &text,
+                    raw_meta
+                        .get("link_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                );
+                if resolved != "tap_tin_zalo" {
+                    raw_meta.insert("link_title".into(), serde_json::json!(resolved.clone()));
+                    text = format!("[Tập tin] {resolved}");
+                } else if text.is_empty() || crate::chat::is_file_prefix_text(&text) {
+                    text = "[Tập tin]".to_string();
+                }
+            }
+
+            let raw_json = if raw_meta.is_empty() {
+                String::new()
+            } else {
+                serde_json::Value::Object(raw_meta).to_string()
+            };
+
             let sm = StoredMessage {
                 msg_id,
                 thread_id: thread_id.clone(),
@@ -1463,16 +1865,22 @@ pub async fn import_mobile_backup_container(
                 msg_type,
                 ts,
                 is_outgoing,
-                raw_json: String::new(),
+                raw_json,
             };
 
-            if store.upsert_message(&sm).unwrap_or(false) {
-                total_imported += 1;
+            pending_batch.push(sm);
+            if pending_batch.len() >= SYNC_V1_TX_BATCH_SIZE {
+                total_imported += upsert_messages_in_tx(&mut store, &pending_batch)?;
+                pending_batch.clear();
             }
         }
     }
+    if !pending_batch.is_empty() {
+        total_imported += upsert_messages_in_tx(&mut store, &pending_batch)?;
+        pending_batch.clear();
+    }
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    drop(temp_dir_guard);
 
     let _ = store.hydrate_threads(&mut cached_threads, 50);
     crate::chat::save_threads_cache_for(&uin, &cached_threads);
@@ -1584,23 +1992,8 @@ pub struct SyncV2Meta {
 }
 
 pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
-    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 meta: HTTP {}", resp.status());
-    }
-
-    let bytes = resp.bytes().await?;
+    let bytes =
+        download_zalo_sync_bytes(s, url, "v2 meta", MAX_SYNC_V2_META_DOWNLOAD_BYTES).await?;
     // wasmtime host (không cần Node.js). Keys phải tồn tại trong bộ nhớ tiến
     // trình (generate_sync_v2_keys đã chạy trước khi request sync).
     let keys = current_v2_keys_raw()?;
@@ -1683,9 +2076,19 @@ impl SyncV2InflightGuard {
 
 impl Drop for SyncV2InflightGuard {
     fn drop(&mut self) {
-        let _ = SYNC_V2_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-            Some(v.saturating_sub(1))
-        });
+        let mut current = SYNC_V2_INFLIGHT.load(Ordering::SeqCst);
+        loop {
+            let next = current.saturating_sub(1);
+            match SYNC_V2_INFLIGHT.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
@@ -2150,6 +2553,201 @@ fn parse_proto_metadata(buf: &[u8]) -> Option<(Vec<ParsedProtoAttach>, Option<Pa
     Some((attaches, quote))
 }
 
+fn iter_bin_net_tlv(buf: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < buf.len() {
+        if buf.len() - offset < 8 {
+            return None;
+        }
+        let key = u32::from_be_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]]);
+        let len = u32::from_be_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]) as usize;
+        offset += 8;
+        if len > buf.len() - offset {
+            return None;
+        }
+        out.push((key, &buf[offset..offset + len]));
+        offset += len;
+    }
+    (offset == buf.len()).then_some(out)
+}
+
+fn bin_net_text(bytes: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(bytes).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn bin_net_i32(bytes: &[u8]) -> Option<i32> {
+    if bytes.len() == 4 {
+        Some(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        std::str::from_utf8(bytes).ok()?.trim().parse::<i32>().ok()
+    }
+}
+
+fn bin_net_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == 8 {
+        Some(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    } else if bytes.len() == 4 {
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64)
+    } else {
+        std::str::from_utf8(bytes).ok()?.trim().parse::<u64>().ok()
+    }
+}
+
+fn parse_bin_net_attach(buf: &[u8]) -> Option<ParsedProtoAttach> {
+    let entries = iter_bin_net_tlv(buf)?;
+    let mut att = ParsedProtoAttach::default();
+    let mut matched = false;
+    for (key, val) in entries {
+        match key {
+            0x28 => {
+                att.attach_type = bin_net_text(val);
+                matched = true;
+            }
+            0x29 => {
+                att.cat_id = bin_net_i32(val);
+                matched = true;
+            }
+            0x2a => {
+                att.id = bin_net_i32(val);
+                matched = true;
+            }
+            0x2b => {
+                att.ext_info = bin_net_text(val);
+                matched = true;
+            }
+            0x2c => {
+                att.child_number = bin_net_i32(val);
+                matched = true;
+            }
+            0x2d => {
+                att.action = bin_net_text(val);
+                matched = true;
+            }
+            0x2e => {
+                att.params = bin_net_text(val);
+                matched = true;
+            }
+            0x2f => {
+                att.title = bin_net_text(val);
+                matched = true;
+            }
+            0x30 => {
+                att.href = bin_net_text(val);
+                matched = true;
+            }
+            0x31 => {
+                att.thumb = bin_net_text(val);
+                matched = true;
+            }
+            0x32 => {
+                att.description = bin_net_text(val);
+                matched = true;
+            }
+            0x42 => {
+                att.remains = bin_net_text(val);
+                matched = true;
+            }
+            _ => {}
+        }
+    }
+    matched.then_some(att)
+}
+
+fn parse_bin_net_quote(buf: &[u8]) -> Option<ParsedProtoQuote> {
+    let entries = iter_bin_net_tlv(buf)?;
+    let mut q = ParsedProtoQuote::default();
+    let mut matched = false;
+    for (key, val) in entries {
+        match key {
+            0x57 => {
+                if let Some(cid) = bin_net_u64(val) {
+                    q.cli_msg_id = cid;
+                    matched = true;
+                }
+            }
+            0x58 => {
+                if let Some(s) = bin_net_text(val) {
+                    q.from_d = s;
+                    matched = true;
+                }
+            }
+            0x56 => {
+                if let Some(s) = bin_net_text(val) {
+                    q.msg = s;
+                    matched = true;
+                }
+            }
+            0x5a => {
+                if let Some(s) = bin_net_text(val) {
+                    q.owner_id = s;
+                    matched = true;
+                }
+            }
+            0x08 | 0x59 => {
+                if let Some(s) = bin_net_text(val) {
+                    q.global_msg_id = s;
+                    matched = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    matched.then_some(q)
+}
+
+/// Decode Sync V1 `ChatContent.BinNet` big-endian `[u32 key][u32 len][bytes]` TLV metadata.
+pub fn parse_sync_v1_bin_net(buf: &[u8]) -> Option<(Vec<ParsedProtoAttach>, Option<ParsedProtoQuote>)> {
+    if buf.is_empty() {
+        return None;
+    }
+    let is_compressed = (buf.len() >= 4
+        && buf[0] == 0x28
+        && buf[1] == 0xb5
+        && buf[2] == 0x2f
+        && buf[3] == 0xfd)
+        || (buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b)
+        || (buf.len() >= 2 && buf[0] == 0x78 && matches!(buf[1], 0x9c | 0x01 | 0xda));
+    let owned = if is_compressed {
+        try_decompress_sync_payload_with_limit(buf, 4 * 1024 * 1024).ok()?
+    } else {
+        Vec::new()
+    };
+    let data = if is_compressed { owned.as_slice() } else { buf };
+    let entries = iter_bin_net_tlv(data)?;
+    let mut attaches = Vec::new();
+    let mut quote = None;
+    for (key, val) in &entries {
+        if *key == 0x06 {
+            if let Some(att) = parse_bin_net_attach(val) {
+                attaches.push(att);
+            } else if let Some(inner) = iter_bin_net_tlv(val) {
+                for (_, item) in inner {
+                    if let Some(att) = parse_bin_net_attach(item) {
+                        attaches.push(att);
+                    }
+                }
+            }
+        } else if *key == 0x0b && quote.is_none() {
+            quote = parse_bin_net_quote(val);
+        }
+    }
+    if attaches.is_empty() && entries.iter().any(|(k, _)| matches!(*k, 0x28..=0x32)) {
+        if let Some(att) = parse_bin_net_attach(data) {
+            attaches.push(att);
+        }
+    }
+    (!attaches.is_empty() || quote.is_some()).then_some((attaches, quote))
+}
+
 fn parse_message(buf: &[u8]) -> Option<ParsedProtoMsg> {
     let mut msg = ParsedProtoMsg::default();
     let mut offset = 0;
@@ -2544,6 +3142,111 @@ pub(crate) fn format_sync_v2_call_text(
     (text, is_video, dur_secs)
 }
 
+fn proto_attach_has_media(att: &ParsedProtoAttach) -> bool {
+    if att.href.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || att.thumb.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || att.id.is_some()
+        || att.action.as_deref().is_some_and(|a| {
+            let a = a.trim();
+            a.contains("recommened.") || a.contains("recommended.")
+        })
+    {
+        return true;
+    }
+    parse_json_obj(att.params.as_deref()).is_some_and(|p| {
+        [
+            "hd", "hdUrl", "href", "normalUrl", "oriUrl", "rawUrl", "fileUrl", "fUrl", "url",
+            "thumbUrl", "thumb", "m4a", "voice",
+        ]
+        .iter()
+        .any(|k| {
+            p.get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    })
+}
+
+fn pick_proto_http_url<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .find(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://")))
+}
+
+fn is_http_media_url(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn apply_proto_photo_meta(
+    raw_meta: &mut serde_json::Map<String, serde_json::Value>,
+    att_href: Option<&str>,
+    att_thumb: Option<&str>,
+    params_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    raw_meta.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
+    if let Some(p_obj) = params_obj {
+        if !raw_meta.contains_key("link_url") {
+            if let Some(u) = pick_proto_http_url(
+                p_obj,
+                &[
+                    "normalUrl",
+                    "oriUrl",
+                    "rawUrl",
+                    "href",
+                    "url",
+                    "thumbUrl",
+                    "thumb",
+                ],
+            ) {
+                raw_meta.insert("link_url".into(), serde_json::json!(u));
+            }
+        }
+        if !raw_meta.contains_key("link_thumb") {
+            if let Some(th) = pick_proto_http_url(p_obj, &["thumb", "thumbUrl", "hd"]) {
+                raw_meta.insert("link_thumb".into(), serde_json::json!(th));
+            }
+        }
+        if let Some(hd) = pick_proto_http_url(p_obj, &["hd", "hdUrl"]) {
+            if let Some(original) = att_href.filter(|u| {
+                *u != hd
+                    && att_thumb.is_some_and(|thumb| !thumb.is_empty() && thumb != *u)
+                    && crate::chat::is_safe_external_image_url(u)
+            }) {
+                raw_meta.insert("photo_original_url".into(), serde_json::json!(original));
+            }
+            if !raw_meta.contains_key("link_thumb") {
+                if let Some(prev_url) = raw_meta.get("link_url").cloned() {
+                    raw_meta.insert("link_thumb".into(), prev_url);
+                }
+            }
+            raw_meta.insert("link_url".into(), serde_json::json!(hd));
+        }
+    }
+    if !raw_meta.contains_key("link_url") {
+        if let Some(th) = raw_meta.get("link_thumb").cloned() {
+            raw_meta.insert("link_url".into(), th);
+        }
+    }
+    if !raw_meta.contains_key("link_thumb") {
+        if let Some(u) = raw_meta.get("link_url").cloned() {
+            raw_meta.insert("link_thumb".into(), u);
+        }
+    }
+}
+
+fn select_primary_proto_attach(attaches: &[ParsedProtoAttach]) -> Option<ParsedProtoAttach> {
+    attaches
+        .iter()
+        .find(|att| proto_attach_has_media(att))
+        .cloned()
+        .or_else(|| attaches.first().cloned())
+}
+
 fn is_sync_v2_call_attach(att: &ParsedProtoAttach, content: &str) -> bool {
     if let Some(act) = att.action.as_deref().map(str::trim) {
         if matches!(
@@ -2682,7 +3385,7 @@ fn extract_sync_v2_oa_card(
     crate::chat::extract_oa_rich_card(msg_type_str, Some(&single))
 }
 
-fn decode_sync_v2_proto_message(
+pub fn decode_sync_v2_proto_message(
     m: ParsedProtoMsg,
     thread_id: &str,
     uin: &str,
@@ -2735,7 +3438,7 @@ fn decode_sync_v2_proto_message(
     let attaches = m.attaches;
     let raw_content_snapshot = text.clone();
     let mut raw_meta = serde_json::Map::new();
-    let att_opt = attaches.first().cloned();
+    let att_opt = select_primary_proto_attach(&attaches);
     let mut is_call_bubble = false;
 
     if let Some(ref att) = att_opt {
@@ -2757,7 +3460,12 @@ fn decode_sync_v2_proto_message(
             }
         } else {
             let params_obj = parse_json_obj(att.params.as_deref());
-            if let Some(href) = att.href.as_deref().filter(|h| !h.is_empty()) {
+            if let Some(href) = att
+                .href
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| is_http_media_url(h))
+            {
                 raw_meta.insert("link_url".into(), serde_json::json!(href));
             }
             if let Some(title) = att
@@ -2767,7 +3475,12 @@ fn decode_sync_v2_proto_message(
             {
                 raw_meta.insert("link_title".into(), serde_json::json!(title));
             }
-            if let Some(thumb) = att.thumb.as_deref().filter(|t| !t.is_empty()) {
+            if let Some(thumb) = att
+                .thumb
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| is_http_media_url(t))
+            {
                 raw_meta.insert("link_thumb".into(), serde_json::json!(thumb));
             }
             if let Some(desc) = att.description.as_deref().filter(|d| !d.is_empty()) {
@@ -2792,32 +3505,34 @@ fn decode_sync_v2_proto_message(
                 }
             }
 
+            let att_is_device_image = crate::chat::is_device_local_image_uri(&text)
+                || att
+                    .href
+                    .as_deref()
+                    .is_some_and(crate::chat::is_device_local_image_uri)
+                || att
+                    .thumb
+                    .as_deref()
+                    .is_some_and(crate::chat::is_device_local_image_uri);
+
             match m.msg_type {
-                2 | 3 | 4 | 23 | 31 => {
-                    raw_meta.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
-                    if let Some(hd) = params_obj
-                        .as_ref()
-                        .and_then(|p| p.get("hd"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        if let Some(original) = att.href.as_deref().filter(|u| {
-                            *u != hd
-                                && att.thumb.as_deref().is_some_and(|thumb| {
-                                    !thumb.is_empty() && thumb != *u
-                                })
-                                && crate::chat::is_safe_external_image_url(u)
-                        }) {
-                            raw_meta.insert("photo_original_url".into(), serde_json::json!(original));
-                        }
-                        if !raw_meta.contains_key("link_thumb") {
-                            if let Some(orig) = raw_meta.get("link_url").cloned() {
-                                raw_meta.insert("link_thumb".into(), orig);
-                            }
-                        }
-                        raw_meta.insert("link_url".into(), serde_json::json!(hd));
+                mt if matches!(mt, 2 | 3 | 4 | 23 | 31)
+                    || (mt != 22 && att_is_device_image)
+                    || (matches!(mt, 0 | 1)
+                        && crate::chat::is_photo_prefix_text(&text)
+                        && !crate::chat::is_file_prefix_text(&text)) =>
+                {
+                    if !matches!(mt, 2 | 3 | 4 | 23 | 31) {
+                        msg_type_str = "chat.photo";
                     }
+                    apply_proto_photo_meta(
+                        &mut raw_meta,
+                        att.href.as_deref(),
+                        att.thumb.as_deref(),
+                        params_obj.as_ref(),
+                    );
                     if text.trim().is_empty()
+                        || crate::chat::is_device_local_media_uri(&text)
                         || (text.len() > 20 && !text.contains(' ') && !text.starts_with('['))
                     {
                         text = "[Hình ảnh]".into();
@@ -2953,18 +3668,70 @@ fn decode_sync_v2_proto_message(
                 }
                 22 => {
                     raw_meta.insert("link_src".into(), serde_json::json!("Tập tin Zalo"));
-                    let title = raw_meta
-                        .get("link_title")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(text.trim());
-                    text = if title.is_empty() {
-                        "[Tập tin]".into()
-                    } else if title.starts_with("[Tập tin]") {
-                        title.to_string()
+                    if let Some(ref p_obj) = params_obj {
+                        let p_val = serde_json::Value::Object(p_obj.clone());
+                        if !raw_meta.contains_key("link_url") {
+                            if let Some(u) = ["href", "fileUrl", "fUrl", "url"]
+                                .iter()
+                                .filter_map(|k| p_obj.get(*k).and_then(|v| v.as_str()))
+                                .map(str::trim)
+                                .find(|s| {
+                                    !s.is_empty()
+                                        && (s.starts_with("http://") || s.starts_with("https://"))
+                                })
+                            {
+                                raw_meta.insert("link_url".into(), serde_json::json!(u));
+                            }
+                        }
+                        if !raw_meta.contains_key("link_title") {
+                            if let Some(fname) = p_obj
+                                .get("fileName")
+                                .or_else(|| p_obj.get("mediaTitle"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                raw_meta.insert("link_title".into(), serde_json::json!(fname));
+                            }
+                        }
+                        if let Some(sz) = crate::chat::extract_file_size_from_value(&p_val) {
+                            raw_meta.insert("file_size".into(), serde_json::json!(sz));
+                        }
+                    }
+                    if let (Some(t_val), Some(fext)) = (
+                        raw_meta
+                            .get("link_title")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        params_obj
+                            .as_ref()
+                            .and_then(|p| p.get("fileExt"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().trim_start_matches('.')),
+                    ) {
+                        if !fext.is_empty()
+                            && crate::chat::attachment_file_extension(&t_val).is_empty()
+                        {
+                            raw_meta.insert(
+                                "link_title".into(),
+                                serde_json::json!(format!("{t_val}.{fext}")),
+                            );
+                        }
+                    }
+                    let resolved = crate::chat::resolve_attachment_file_name(
+                        raw_meta.get("link_title").and_then(|v| v.as_str()),
+                        &text,
+                        raw_meta
+                            .get("link_url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                    );
+                    if resolved != "tap_tin_zalo" {
+                        raw_meta.insert("link_title".into(), serde_json::json!(resolved.clone()));
+                        text = format!("[Tập tin] {resolved}");
                     } else {
-                        format!("[Tập tin] {title}")
-                    };
+                        text = "[Tập tin]".into();
+                    }
                 }
                 26 => {
                     let q = params_obj
@@ -2990,11 +3757,49 @@ fn decode_sync_v2_proto_message(
         }
     } else {
         match m.msg_type {
-            3 | 4 | 31 | 2 | 23 if text.trim().is_empty() => text = "[Hình ảnh]".into(),
+            3 | 4 | 31 | 2 | 23 => {
+                if text.trim().is_empty() {
+                    text = "[Hình ảnh]".into();
+                }
+                if !crate::chat::is_file_prefix_text(&text) {
+                    raw_meta.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
+                }
+            }
+            0 | 1
+                if (crate::chat::is_photo_prefix_text(&text)
+                    || crate::chat::is_device_local_image_uri(&text))
+                    && !crate::chat::is_file_prefix_text(&text) =>
+            {
+                msg_type_str = "chat.photo";
+                raw_meta.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
+                if crate::chat::is_device_local_media_uri(&text) {
+                    text = "[Hình ảnh]".into();
+                }
+            }
             6 => text = "[Tin nhắn thoại]".into(),
             10 if text.trim().is_empty() => text = "[Nhãn dán]".into(),
             19 | 25 => text = "[Video]".into(),
-            22 if text.trim().is_empty() => text = "[Tập tin]".into(),
+            22 => {
+                raw_meta.insert("link_src".into(), serde_json::json!("Tập tin Zalo"));
+                let resolved = crate::chat::resolve_attachment_file_name(None, &text, "");
+                if resolved != "tap_tin_zalo" {
+                    raw_meta.insert("link_title".into(), serde_json::json!(resolved.clone()));
+                    text = format!("[Tập tin] {resolved}");
+                } else {
+                    text = "[Tập tin]".into();
+                }
+            }
+            0 | 1 if crate::chat::is_file_prefix_text(&text) => {
+                msg_type_str = "share.file";
+                raw_meta.insert("link_src".into(), serde_json::json!("Tập tin Zalo"));
+                let resolved = crate::chat::resolve_attachment_file_name(None, &text, "");
+                if resolved != "tap_tin_zalo" {
+                    raw_meta.insert("link_title".into(), serde_json::json!(resolved.clone()));
+                    text = format!("[Tập tin] {resolved}");
+                } else {
+                    text = "[Tập tin]".into();
+                }
+            }
             36 => text = "[Tin nhắn đã thu hồi]".into(),
             _ => {}
         }
@@ -3145,10 +3950,6 @@ pub(crate) fn backfill_sync_v2_partition_quotes(
     }
 }
 
-pub async fn import_sync_v2_messages(s: &Session, url: &str, is_last: bool) -> Result<usize> {
-    import_sync_v2_messages_inner(s, url, None, is_last).await
-}
-
 pub(crate) async fn import_sync_v2_messages_inner(
     s: &Session,
     url: &str,
@@ -3156,22 +3957,8 @@ pub(crate) async fn import_sync_v2_messages_inner(
     is_last: bool,
 ) -> Result<usize> {
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 messages: HTTP {}", resp.status());
-    }
-
-    let bytes = resp.bytes().await?;
+    let bytes =
+        download_zalo_sync_bytes(s, url, "v2 messages", MAX_SYNC_DOWNLOAD_BYTES).await?;
     // wasmtime host (không cần Node.js). Multi-chunk: decrypt + unpack từng
     // chunk, nối protobuf bytes lại (đúng luồng HistoryCodec mẫu).
     let host = crate::zproto_host::ZprotoHost::load()?;
@@ -3305,4 +4092,276 @@ pub(crate) async fn import_sync_v2_messages_inner(
     // không còn file temp sync_v2_*.bin/json của helper JS.
 
     Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_sync_v2_ignores_device_content_uri_and_extracts_http_urls() {
+        let m = ParsedProtoMsg {
+            global_id: "500001".to_string(),
+            client_id: 42,
+            sender_id: "1001".to_string(),
+            timestamp: 1_700_000_000_000,
+            msg_type: 1,
+            content: "content://media/external/images/media/1000004975".to_string(),
+            attaches: vec![ParsedProtoAttach {
+                params: Some(
+                    r#"{"hd":"https://photo-zpcloud.zdn.vn/hd.jpg","thumb":"https://photo-zpcloud.zdn.vn/th.jpg"}"#
+                        .to_string(),
+                ),
+                href: Some("content://media/external/images/media/1000004975".to_string()),
+                thumb: Some("content://media/external/images/media/1000004975".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sm = decode_sync_v2_proto_message(m, "thread_1", "1001", "Tôi", "Bạn");
+        assert_eq!(sm.msg_type, "chat.photo");
+        assert_eq!(sm.text, "[Hình ảnh]");
+        let raw: serde_json::Value = serde_json::from_str(&sm.raw_json).unwrap();
+        assert_eq!(
+            raw.get("link_url").and_then(|v| v.as_str()),
+            Some("https://photo-zpcloud.zdn.vn/hd.jpg")
+        );
+        assert_eq!(
+            raw.get("link_thumb").and_then(|v| v.as_str()),
+            Some("https://photo-zpcloud.zdn.vn/th.jpg")
+        );
+        assert_eq!(
+            raw.get("link_src").and_then(|v| v.as_str()),
+            Some("Hình ảnh Zalo")
+        );
+    }
+
+    #[test]
+    fn validate_zalo_sync_url_allows_official_https_hosts_and_rejects_untrusted() {
+        for ok in [
+            "https://f48-zpc.zdn.vn/sync/v2/batch.bin?sig=abc",
+            "https://zcld.chat.zalo.me/api/sync/download",
+            "https://zalo.me/sync/item",
+            "https://tt-files-wpa.zaloapp.com/backup.crypt",
+            "https://zalo-api.zadn.vn/sync/meta",
+            "https://f1.dlfl.vn/backup.db.crypt",
+        ] {
+            assert!(
+                validate_zalo_sync_url(ok).is_ok(),
+                "expected allowlisted sync url: {ok}"
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "http://f48-zpc.zdn.vn/backup.crypt",
+            "ftp://f48-zpc.zdn.vn/backup.crypt",
+            "https://evil.example/backup.crypt",
+            "https://evilzalo.me/backup.crypt",
+            "https://zalo.me.evil.example/backup.crypt",
+            "https://evil.example\\.zadn.vn/backup.crypt",
+            "https://f48-zpc.zdn.vn\\.evil.example/backup.crypt",
+            "https://evil.example/?next=https://f48-zpc.zdn.vn/backup.crypt&cdn=dlfl.vn",
+            "https://evil.example/#zalo.me",
+            "https://user:pass@f48-zpc.zdn.vn/backup.crypt",
+            "https://zalo.me@evil.example/backup.crypt",
+            "https://127.0.0.1/backup.crypt",
+            "https://[::1]/backup.crypt",
+            "https://.zdn.vn/backup.crypt",
+            "https://f48-zpc.zdn.vn./backup.crypt",
+            "https://f48-zpc.zdn.vn/a\nb",
+        ] {
+            assert!(
+                validate_zalo_sync_url(bad).is_err(),
+                "expected rejected sync url: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_sync_v1_aes_key_rejects_short_keys_without_panicking() {
+        assert!(derive_sync_v1_aes_key(&[]).is_err());
+        assert!(derive_sync_v1_aes_key(&[0xAB; 15]).is_err());
+
+        let exact = derive_sync_v1_aes_key(&[0x0A; 16]).expect("16-byte key should succeed");
+        assert_eq!(&exact, b"0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A");
+
+        let mut longer = vec![0x01; 16];
+        longer.extend_from_slice(&[0xFF; 16]);
+        let derived = derive_sync_v1_aes_key(&longer).expect("32-byte key should succeed");
+        assert_eq!(&derived, b"01010101010101010101010101010101");
+    }
+
+    #[test]
+    fn bounded_writer_caps_xz_decompression_and_allows_within_limit() {
+        use std::io::Write;
+
+        let mut writer = BoundedWriter::new(8);
+        assert_eq!(writer.write(b"12345").unwrap(), 5);
+        assert_eq!(writer.write(b"678").unwrap(), 3);
+        assert_eq!(writer.write(b"").unwrap(), 0);
+        assert!(writer.write(b"9").is_err());
+        assert_eq!(writer.into_inner(), b"12345678");
+
+        let raw = vec![0x42u8; 4096];
+        let mut compressed = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(&raw), &mut compressed).unwrap();
+
+        let mut ok_out = BoundedWriter::new(raw.len());
+        lzma_rs::xz_decompress(&mut std::io::Cursor::new(&compressed), &mut ok_out).unwrap();
+        assert_eq!(ok_out.into_inner(), raw);
+
+        let mut small_out = BoundedWriter::new(1024);
+        assert!(
+            lzma_rs::xz_decompress(&mut std::io::Cursor::new(&compressed), &mut small_out).is_err()
+        );
+    }
+
+    #[test]
+    fn checked_entry_range_detects_overflow_and_truncation() {
+        assert_eq!(checked_entry_range(10, 5, 20).unwrap(), Some(15));
+        assert_eq!(checked_entry_range(10, 11, 20).unwrap(), None);
+        assert!(checked_entry_range(usize::MAX - 3, 10, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_up_on_early_return() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_sync_guard_test_{}_{}",
+            std::process::id(),
+            crate::param_cipher::random_hex(6)
+        ));
+        let nested_file = dir.join("12345.db");
+        let run = || -> Result<()> {
+            let guard = TempDirGuard(dir.clone());
+            std::fs::create_dir_all(guard.path())?;
+            std::fs::write(&nested_file, b"plaintext sqlite")?;
+            assert!(nested_file.is_file());
+            anyhow::bail!("simulated early error");
+        };
+        assert!(run().is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn create_private_temp_dir_and_write_private_atomic_store_valid_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_sync_priv_test_{}_{}",
+            std::process::id(),
+            crate::param_cipher::random_hex(8)
+        ));
+        let guard = TempDirGuard(dir.clone());
+        create_private_temp_dir(guard.path()).unwrap();
+
+        let db_path = guard.path().join("12345.db");
+        let payload = b"SQLite format 3\0sync-v1-test";
+        crate::data_dir::write_private_atomic(&db_path, payload).unwrap();
+
+        assert_eq!(std::fs::read(&db_path).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(guard.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&db_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn upsert_messages_in_tx_commits_batch_and_rolls_back_on_error() {
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let make_msg = |id: &str, ts: i64| crate::store::StoredMessage {
+            msg_id: id.to_string(),
+            thread_id: "t1".to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Alice".to_string(),
+            text: format!("msg {id}"),
+            msg_type: "webchat".to_string(),
+            ts,
+            is_outgoing: false,
+            raw_json: String::new(),
+        };
+
+        let batch = vec![make_msg("m1", 100), make_msg("m2", 200), make_msg("m1", 100)];
+        let inserted = upsert_messages_in_tx(&mut store, &batch).unwrap();
+        assert_eq!(inserted, 2);
+        assert_eq!(store.messages_for("t1", 10).unwrap().len(), 2);
+
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_on_bad_msg BEFORE INSERT ON messages
+                 WHEN NEW.msg_id = 'bad'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected failure');
+                 END;",
+            )
+            .unwrap();
+        let failing_batch = vec![make_msg("m3", 300), make_msg("bad", 400)];
+        assert!(upsert_messages_in_tx(&mut store, &failing_batch).is_err());
+        let rows = store.messages_for("t1", 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|m| m.msg_id != "m3"));
+    }
+
+    #[tokio::test]
+    async fn sync_http_client_blocks_redirects_outside_allowlisted_zalo_domains() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret_hit = std::sync::Arc::new(AtomicBool::new(false));
+        let secret_hit_srv = std::sync::Arc::clone(&secret_hit);
+
+        let targets = [
+            "https://evil.example/exfil".to_string(),
+            "http://f42.dlfl.vn/downgrade".to_string(),
+            "https://user:pass@cdn.zdn.vn/leak".to_string(),
+            format!("http://{addr}/secret"),
+        ];
+        let count = targets.len();
+        let server = tokio::spawn(async move {
+            for target in targets {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /secret ") {
+                    secret_hit_srv.store(true, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = zalo_sync_http_client(None).unwrap();
+        for idx in 0..count {
+            let res = client
+                .get(format!("http://{addr}/hop-{idx}"))
+                .header("Cookie", "zpw_sek=secret")
+                .send()
+                .await;
+            assert!(res.is_err(), "sync redirect case {idx} must be blocked");
+        }
+        server.await.unwrap();
+        assert!(!secret_hit.load(Ordering::SeqCst));
+    }
 }

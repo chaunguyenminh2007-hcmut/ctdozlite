@@ -15,6 +15,8 @@ pub const CURRENT_VERSION: u32 = 1;
 pub const DEFAULT_ITERATIONS: u32 = 100_000;
 /// Minimum accepted PBKDF2-HMAC-SHA256 iteration count when loading persisted config.
 pub const MIN_ITERATIONS: u32 = 10_000;
+/// Maximum accepted PBKDF2-HMAC-SHA256 iteration count to prevent UI-thread CPU exhaustion.
+pub const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 /// CSPRNG salt length in bytes.
 pub const SALT_LEN: usize = 16;
 /// Number of consecutive failed verification attempts before cooldown begins.
@@ -257,15 +259,28 @@ impl AppLockConfig {
             .clamp(0, LOCKOUT_SECS)
     }
 
+    /// Clamp stored `lockout_until_unix` to at most `now_unix + LOCKOUT_SECS` (preventing
+    /// backward wall-clock jumps from leaving lockout stuck) and return remaining seconds.
+    pub fn clamp_lockout_until(&mut self, now_unix: i64) -> i64 {
+        if self.lockout_until_unix <= 0 {
+            return 0;
+        }
+        let max_until = now_unix.saturating_add(LOCKOUT_SECS);
+        if self.lockout_until_unix > max_until {
+            self.lockout_until_unix = max_until;
+        }
+        self.remaining_lockout_secs(now_unix)
+    }
+
     /// Verify a candidate passcode, updating persisted lockout counters in place.
     pub fn verify_attempt(&mut self, candidate: &str, now_unix: i64) -> VerifyOutcome {
-        let rem = self.remaining_lockout_secs(now_unix);
+        let rem = self.clamp_lockout_until(now_unix);
         if rem > 0 {
             return VerifyOutcome::LockedOut {
                 remaining_secs: rem,
             };
         }
-        if self.enabled && self.iterations >= MIN_ITERATIONS {
+        if self.enabled && (MIN_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&self.iterations) {
             if let (Ok(salt), Ok(expected)) = (
                 STANDARD.decode(&self.salt_b64),
                 STANDARD.decode(&self.hash_b64),
@@ -330,7 +345,7 @@ impl AppLockConfig {
                     .with_context(|| format!("Cannot read app lock config {}", path.display()));
             }
         };
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(&raw)
             .with_context(|| format!("Invalid app lock config JSON {}", path.display()))?;
         if cfg.version != CURRENT_VERSION {
             bail!("Unsupported app lock config version: {}", cfg.version);
@@ -338,6 +353,12 @@ impl AppLockConfig {
         if cfg.iterations < MIN_ITERATIONS {
             bail!(
                 "App lock iterations {} below minimum {MIN_ITERATIONS}",
+                cfg.iterations
+            );
+        }
+        if cfg.iterations > MAX_PBKDF2_ITERATIONS {
+            bail!(
+                "App lock iterations {} exceeds maximum {MAX_PBKDF2_ITERATIONS}",
                 cfg.iterations
             );
         }
@@ -350,6 +371,7 @@ impl AppLockConfig {
         if cfg.enabled && (salt.is_empty() || hash.len() != 32) {
             bail!("Enabled app lock config is missing valid salt or 32-byte hash");
         }
+        cfg.clamp_lockout_until(crate::login::unix_now());
         Ok(Some(cfg))
     }
 
@@ -489,4 +511,89 @@ pub fn verify_hidden_pin_digest(pin: &str, salt_b64: &str, hash_b64: &str) -> bo
 /// Return whether hidden-chat PIN protection is configured and active.
 pub fn hidden_chat_requires_pin(pin_enabled: bool, salt_b64: &str, hash_b64: &str) -> bool {
     pin_enabled && !salt_b64.trim().is_empty() && !hash_b64.trim().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_and_verify_reject_excessive_pbkdf2_iterations() {
+        let mut cfg = AppLockConfig::create_enabled(PasscodeMode::Pin4, "1234").unwrap();
+        cfg.iterations = u32::MAX;
+
+        let path = std::env::temp_dir().join(format!(
+            "ctdozlite_applock_iter_test_{}_{}.json",
+            std::process::id(),
+            crate::param_cipher::random_hex(6)
+        ));
+        cfg.save_to_path(&path).unwrap();
+        let loaded = AppLockConfig::load_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.is_err());
+
+        let outcome = cfg.verify_attempt("1234", 1_000);
+        assert_eq!(
+            outcome,
+            VerifyOutcome::Wrong {
+                remaining_attempts: MAX_FAILED_ATTEMPTS - 1
+            }
+        );
+
+        cfg.iterations = MAX_PBKDF2_ITERATIONS + 1;
+        assert_eq!(
+            cfg.verify_attempt("1234", 1_001),
+            VerifyOutcome::Wrong {
+                remaining_attempts: MAX_FAILED_ATTEMPTS - 2
+            }
+        );
+    }
+
+    #[test]
+    fn backward_clock_jump_clamps_stored_lockout_until_unix() {
+        let mut cfg = AppLockConfig::create_enabled(PasscodeMode::Pin4, "2468").unwrap();
+        let initial_now = 10_000;
+        for _ in 0..MAX_FAILED_ATTEMPTS - 1 {
+            assert!(matches!(
+                cfg.verify_attempt("0000", initial_now),
+                VerifyOutcome::Wrong { .. }
+            ));
+        }
+        assert_eq!(
+            cfg.verify_attempt("0000", initial_now),
+            VerifyOutcome::LockedOut {
+                remaining_secs: LOCKOUT_SECS
+            }
+        );
+        assert_eq!(cfg.lockout_until_unix, initial_now + LOCKOUT_SECS);
+
+        let jumped_now = initial_now - 3_600;
+        assert_eq!(
+            cfg.verify_attempt("2468", jumped_now),
+            VerifyOutcome::LockedOut {
+                remaining_secs: LOCKOUT_SECS
+            }
+        );
+        assert_eq!(cfg.lockout_until_unix, jumped_now + LOCKOUT_SECS);
+        assert_eq!(cfg.remaining_lockout_secs(jumped_now + 10), LOCKOUT_SECS - 10);
+        assert_eq!(cfg.remaining_lockout_secs(jumped_now + LOCKOUT_SECS), 0);
+        assert_eq!(
+            cfg.verify_attempt("2468", jumped_now + LOCKOUT_SECS),
+            VerifyOutcome::Unlocked
+        );
+        assert_eq!(cfg.lockout_until_unix, 0);
+
+        let now = crate::login::unix_now();
+        cfg.lockout_until_unix = now.saturating_add(3_600);
+        let path = std::env::temp_dir().join(format!(
+            "ctdozlite_applock_clock_test_{}_{}.json",
+            std::process::id(),
+            crate::param_cipher::random_hex(6)
+        ));
+        cfg.save_to_path(&path).unwrap();
+        let loaded = AppLockConfig::load_from_path(&path).unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.lockout_until_unix <= crate::login::unix_now().saturating_add(LOCKOUT_SECS));
+        assert!(loaded.lockout_until_unix >= now);
+    }
 }

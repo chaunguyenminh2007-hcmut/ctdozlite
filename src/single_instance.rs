@@ -10,10 +10,83 @@
 //! event (`Local\ctdozlite-show-<hash>`) created by the primary. On other targets this module
 //! is a no-op and every launch runs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
+/// Environment flag set when spawning an updated portable binary so the replacement waits briefly
+/// for the exiting primary instance to finish releasing the lock.
+pub const UPDATE_RESTART_ENV: &str = "CTDOZLITE_UPDATE_RESTART";
+
+struct ActiveInstance {
+    dir: PathBuf,
+    guard: InstanceGuard,
+}
+
+static ACTIVE_GUARD: Mutex<Option<ActiveInstance>> = Mutex::new(None);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Store the primary [`InstanceGuard`] so an in-place updater can drop it before spawning the
+/// replacement executable.
+pub fn install_active_guard(dir: PathBuf, guard: InstanceGuard) {
+    let mut slot = ACTIVE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(ActiveInstance { dir, guard });
+}
+
+/// Start the show-request listener on the installed primary guard, if any.
+pub fn spawn_active_show_listener(on_show: impl Fn() + Send + 'static) {
+    let mut slot = ACTIVE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = slot.as_mut() {
+        active.guard.spawn_show_listener(on_show);
+    }
+}
+
+/// Release the installed primary [`InstanceGuard`] immediately and return its data directory so a
+/// failed update restart can call [`reacquire_active_guard`].
+pub fn release_active_guard() -> Option<PathBuf> {
+    let active = ACTIVE_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
+    let dir = active.dir;
+    drop(active.guard);
+    Some(dir)
+}
+
+/// Re-acquire and re-install the primary [`InstanceGuard`] for `dir` (for example on update
+/// rollback). Returns `Ok(true)` when re-acquired, `Ok(false)` when another process already holds
+/// the lock.
+///
+/// # Errors
+/// Propagates non-contention OS lock errors from [`acquire`].
+pub fn reacquire_active_guard(dir: &Path) -> std::io::Result<bool> {
+    match acquire(dir)? {
+        Acquired::Primary(guard) => {
+            install_active_guard(dir.to_path_buf(), guard);
+            Ok(true)
+        }
+        Acquired::AlreadyRunning => Ok(false),
+    }
+}
+
+/// Like [`acquire`], retrying [`Acquired::AlreadyRunning`] until `wait` elapses.
+///
+/// # Errors
+/// Propagates the first non-contention OS lock error from [`acquire`].
+pub fn acquire_with_retry(dir: &Path, wait: std::time::Duration) -> std::io::Result<Acquired> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match acquire(dir)? {
+            Acquired::Primary(guard) => return Ok(Acquired::Primary(guard)),
+            Acquired::AlreadyRunning => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(Acquired::AlreadyRunning);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
 
 /// Consume any pending show request recorded for the GUI thread.
 pub fn take_show_request() -> bool {
@@ -456,6 +529,85 @@ mod tests {
     fn notify_running_fails_when_nobody_listens() {
         let dir = temp_dir("silent");
         assert!(notify_running(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    #[cfg(any(unix, windows))]
+    use super::*;
+    #[cfg(any(unix, windows))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(any(unix, windows))]
+    use std::time::Duration;
+
+    #[cfg(any(unix, windows))]
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ctdz-si-ho-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn active_guard_release_allows_replacement_and_rollback_reacquire() {
+        let dir = temp_dir("handoff");
+        let Acquired::Primary(first) = acquire(&dir).unwrap() else {
+            panic!("initial acquire must succeed");
+        };
+        install_active_guard(dir.clone(), first);
+        assert!(matches!(acquire(&dir).unwrap(), Acquired::AlreadyRunning));
+
+        let released = release_active_guard();
+        assert_eq!(released.as_deref(), Some(dir.as_path()));
+        assert!(release_active_guard().is_none());
+
+        let replacement = acquire(&dir).unwrap();
+        assert!(
+            matches!(replacement, Acquired::Primary(_)),
+            "replacement process must acquire immediately after release"
+        );
+        assert!(
+            !reacquire_active_guard(&dir).unwrap(),
+            "reacquire must report false while replacement holds lock"
+        );
+
+        drop(replacement);
+        assert!(
+            reacquire_active_guard(&dir).unwrap(),
+            "rollback must re-acquire lock once replacement is gone"
+        );
+        assert!(matches!(acquire(&dir).unwrap(), Acquired::AlreadyRunning));
+
+        let _ = release_active_guard();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn acquire_with_retry_waits_for_releasing_primary() {
+        let dir = temp_dir("retry");
+        let Acquired::Primary(first) = acquire(&dir).unwrap() else {
+            panic!("initial acquire must succeed");
+        };
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(first);
+        });
+        let acquired = acquire_with_retry(&dir, Duration::from_secs(3)).unwrap();
+        releaser.join().unwrap();
+        assert!(
+            matches!(acquired, Acquired::Primary(_)),
+            "retry acquire must succeed once previous primary releases lock"
+        );
+        drop(acquired);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

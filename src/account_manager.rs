@@ -95,19 +95,6 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
     Ok(true)
 }
 
-/// Copy the live `session.json` over the snapshot of `uin` when it is newer.
-///
-/// The profile name, avatar and phone number are filled in after login, so a snapshot
-/// taken earlier would keep labelling the account by its id. Returns `true` when the
-/// snapshot was (re)written.
-///
-/// # Errors
-/// Returns an error when the live session cannot be read or the snapshot cannot be written.
-pub fn refresh_session_snapshot(uin: &str) -> Result<bool> {
-    let _wipe_guard = lock_credential_wipe();
-    refresh_session_snapshot_unlocked(Path::new("."), uin)
-}
-
 /// Legacy shared image cache, still used while no account is signed in.
 const SHARED_MEDIA_CACHE_DIR: &str = "stickers_cache";
 
@@ -282,16 +269,6 @@ fn parse_xdg_download_dir(contents: &str, home: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Folder that receives files downloaded by `uin`, nested under the user's download root
-/// so attachments of different accounts never mix.
-pub fn account_download_dir(base: &Path, uin: &str) -> PathBuf {
-    if is_safe_uin(uin) {
-        base.join(uin)
-    } else {
-        base.to_path_buf()
-    }
-}
-
 /// True when `path` is an isolated per-account session snapshot (`accounts/<uin>.json`),
 /// excluding thread cache snapshots (`*_threads.json`) and subdirectories.
 fn is_account_credential_snapshot_file(path: &Path) -> bool {
@@ -358,11 +335,6 @@ pub fn wipe_all_saved_session_credentials_in(data_dir: &Path) -> Result<usize> {
         }
     }
     Ok(removed)
-}
-
-/// Wipe all saved session credentials and `app_lock.json` in the active data directory.
-pub fn wipe_all_saved_session_credentials() -> Result<usize> {
-    wipe_all_saved_session_credentials_in(Path::new("."))
 }
 
 /// List all saved accounts in the `accounts/` directory.
@@ -560,27 +532,49 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
     )
 }
 
-/// Switch to a target account:
-/// 1. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
-/// 2. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
-/// 3. Restores `accounts/<target_uin>.json` into `session.json`
-pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
+/// Account switch helper parameterized by `data_dir` and active-UIN setter so unit tests
+/// stay isolated from process CWD and global `ACTIVE_UIN`.
+fn switch_to_account_in_with<F>(
+    data_dir: &Path,
+    current_uin: &str,
+    target_uin: &str,
+    set_active_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&str),
+{
     if !is_safe_uin(target_uin) {
         anyhow::bail!("Target UIN không hợp lệ");
     }
-    if is_safe_uin(current_uin) {
-        let _ = save_current_account_snapshot(current_uin);
-    }
-    remove_legacy_shared_caches();
-
-    let target_session = session_snapshot_path(target_uin);
-    if !target_session.exists() {
+    let _wipe_guard = lock_credential_wipe();
+    let target_session = session_snapshot_path_in(data_dir, target_uin);
+    if !target_session.is_file() {
         anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
     }
-    let text = std::fs::read_to_string(&target_session)?;
-    crate::data_dir::write_private_atomic(Path::new("session.json"), text.as_bytes())?;
-    set_active_uin(target_uin);
+    let preloaded_text = if current_uin != target_uin {
+        Some(std::fs::read_to_string(&target_session)?)
+    } else {
+        None
+    };
+    if is_safe_uin(current_uin) {
+        let _ = save_current_account_snapshot_unlocked(data_dir, current_uin);
+    }
+    let text = match preloaded_text {
+        Some(t) => t,
+        None => std::fs::read_to_string(&target_session)?,
+    };
+    crate::data_dir::write_private_atomic(&data_dir.join("session.json"), text.as_bytes())?;
+    remove_legacy_shared_caches_in(data_dir);
+    set_active_fn(target_uin);
     Ok(())
+}
+
+/// Switch to a target account under a single [`CREDENTIAL_WIPE_LOCK`] hold:
+/// 1. Verifies `accounts/<target_uin>.json` exists on disk before modifying any state
+/// 2. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
+/// 3. Restores `accounts/<target_uin>.json` into `session.json` and removes stale legacy root caches
+pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
+    switch_to_account_in_with(Path::new("."), current_uin, target_uin, set_active_uin)
 }
 
 /// Remove `path` recursively if present, returning `Ok(true)` if removed and `Ok(false)` when absent.
@@ -634,4 +628,65 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
     let res = delete_saved_account_in(Path::new("."), uin);
     crate::background_accounts::request_reconcile();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_to_nonexistent_account_preserves_session_and_legacy_caches() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_acct_switch_test_{}_{}",
+            std::process::id(),
+            crate::param_cipher::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("accounts")).unwrap();
+
+        let cur_session = r#"{"login":{"uin":"111000111"}}"#;
+        std::fs::write(root.join("session.json"), cur_session).unwrap();
+        std::fs::write(root.join("threads_cache.json"), b"cached_threads").unwrap();
+        std::fs::write(root.join("zalo_history.db"), b"legacy_db").unwrap();
+
+        let mut active = "111000111".to_string();
+        let err = switch_to_account_in_with(&root, "111000111", "999999999", |u| {
+            active = u.to_string();
+        });
+        assert!(err.is_err());
+        assert_eq!(active, "111000111");
+        assert_eq!(
+            std::fs::read_to_string(root.join("session.json")).unwrap(),
+            cur_session
+        );
+        assert_eq!(
+            std::fs::read(root.join("threads_cache.json")).unwrap(),
+            b"cached_threads"
+        );
+        assert_eq!(
+            std::fs::read(root.join("zalo_history.db")).unwrap(),
+            b"legacy_db"
+        );
+        assert!(!root.join("accounts").join("111000111.json").exists());
+
+        let target_session = r#"{"login":{"uin":"222000222"}}"#;
+        std::fs::write(root.join("accounts").join("222000222.json"), target_session).unwrap();
+        switch_to_account_in_with(&root, "111000111", "222000222", |u| {
+            active = u.to_string();
+        })
+        .unwrap();
+        assert_eq!(active, "222000222");
+        assert_eq!(
+            std::fs::read_to_string(root.join("session.json")).unwrap(),
+            target_session
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("accounts").join("111000111.json")).unwrap(),
+            cur_session
+        );
+        assert!(!root.join("threads_cache.json").exists());
+        assert!(!root.join("zalo_history.db").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

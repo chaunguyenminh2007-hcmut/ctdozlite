@@ -23,14 +23,15 @@ use aes_gcm::AesGcm;
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
-use generic_array::typenum::U16;
+use aes::cipher::generic_array::typenum::U16;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{COOKIE, ORIGIN, USER_AGENT};
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderMap, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::session::Session;
@@ -39,12 +40,8 @@ use crate::session::Session;
 
 pub const CMD_AUTHEN: u16 = 1;
 pub const CMD_PING: u16 = 2;
-pub const CMD_PING_ACTIVE: u16 = 4;
 pub const SUB_KEEP_CONNECTION: u8 = 1;
-pub const SUB_KEEP_ACTIVE: u8 = 2;
 
-pub const CMD_CTRL_PUSH_CTRL: u16 = 601;
-pub const CMD_CTRL_ACTION: u16 = 602;
 pub const CMD_CTRL_PULL_CTRL: u16 = 603;
 pub const CMD_CTRL_PULL_VOIP: u16 = 604;
 
@@ -206,23 +203,19 @@ pub fn decode_frame(buf: &[u8]) -> Option<(u8, u16, u8, Value)> {
 
 /// `decodeURIComponent` for the AES branch, tolerating raw `+`/`/`/`=` base64.
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    crate::crypto::percent_decode(s, false)
+}
+
+/// Hard ceiling (16 MiB) on decompressed WebSocket payloads to block zip bombs.
+const MAX_WS_INFLATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Build a `WebSocketConfig` capping incoming frames and assembled messages at `MAX_WS_INFLATE_BYTES`.
+#[allow(clippy::field_reassign_with_default)]
+fn bounded_ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_INFLATE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_INFLATE_BYTES);
+    cfg
 }
 
 /// Inflate a decrypted payload.
@@ -237,8 +230,12 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
         trace(format!("inflate input {} bytes head={head}", buf.len()));
     }
     let attempts: [(&str, fn(&[u8]) -> Box<dyn Read + '_>); 2] = [
-        ("gzip", |b| Box::new(flate2::read::GzDecoder::new(b))),
-        ("zlib", |b| Box::new(flate2::read::ZlibDecoder::new(b))),
+        ("gzip", |b| {
+            Box::new(flate2::read::GzDecoder::new(b).take((MAX_WS_INFLATE_BYTES + 1) as u64))
+        }),
+        ("zlib", |b| {
+            Box::new(flate2::read::ZlibDecoder::new(b).take((MAX_WS_INFLATE_BYTES + 1) as u64))
+        }),
     ];
     let order: [usize; 2] = if buf.starts_with(&[0x1f, 0x8b]) {
         [0, 1]
@@ -249,7 +246,11 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
     for idx in order {
         let (name, make) = attempts[idx];
         let mut out = Vec::new();
-        match make(buf).read_to_end(&mut out) {
+        let read_res = make(buf).read_to_end(&mut out);
+        if out.len() > MAX_WS_INFLATE_BYTES {
+            bail!("websocket payload exceeds {MAX_WS_INFLATE_BYTES} bytes after decompression");
+        }
+        match read_res {
             Ok(_) if !out.is_empty() => {
                 trace(format!("inflate ok via {name}: {} -> {} bytes", buf.len(), out.len()));
                 return Ok(out);
@@ -259,7 +260,13 @@ fn inflate(buf: &[u8]) -> Result<Vec<u8>> {
         }
     }
     let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(buf).read_to_end(&mut out)?;
+    let read_res = flate2::read::DeflateDecoder::new(buf)
+        .take((MAX_WS_INFLATE_BYTES + 1) as u64)
+        .read_to_end(&mut out);
+    if out.len() > MAX_WS_INFLATE_BYTES {
+        bail!("websocket payload exceeds {MAX_WS_INFLATE_BYTES} bytes after decompression");
+    }
+    read_res?;
     if out.is_empty() {
         return Err(last_err.unwrap_or_else(|| anyhow!("empty inflate output")));
     }
@@ -322,14 +329,6 @@ pub struct WsEvent {
 }
 
 impl WsEvent {
-    /// `true` for anything that may carry a VoIP invite (`601` push, `604` pull page).
-    pub fn is_voip_ish(&self) -> bool {
-        matches!(
-            self.cmd,
-            CMD_CTRL_PUSH_CTRL | CMD_CTRL_ACTION | CMD_CTRL_PULL_CTRL | CMD_CTRL_PULL_VOIP
-        )
-    }
-
     /// `true` for real-time or offline chat message frames (`501`, `521`, `510`, `511`, `515`, `570`, …).
     pub fn is_chat_ish(&self) -> bool {
         matches!(
@@ -350,15 +349,20 @@ impl WsEvent {
 }
 
 fn build_url(sess: &Session, endpoint_idx: usize) -> String {
-    let endpoints = &sess.domains.ws;
+    let trusted_endpoints: Vec<&String> = sess
+        .domains
+        .ws
+        .iter()
+        .filter(|u| crate::session::is_trusted_zalo_wss_url(u))
+        .collect();
     let base = std::env::var("ZCALL_WS")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            if endpoints.is_empty() {
+            if trusted_endpoints.is_empty() {
                 None
             } else {
-                Some(endpoints[endpoint_idx % endpoints.len()].clone())
+                Some(trusted_endpoints[endpoint_idx % trusted_endpoints.len()].clone())
             }
         })
         .unwrap_or_else(|| "wss://ws1-msg.chat.zalo.me".to_string());
@@ -542,6 +546,26 @@ fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<W
     rx
 }
 
+/// Attach session credentials only when `url` is a trusted `wss://` Zalo endpoint.
+fn attach_ws_handshake_headers(
+    headers: &mut HeaderMap,
+    url: &str,
+    zpw_sek: Option<&str>,
+) -> Result<()> {
+    if crate::session::is_trusted_zalo_wss_url(url) {
+        if let Some(sek) = zpw_sek.filter(|s| !s.is_empty()) {
+            headers.insert(
+                COOKIE,
+                HeaderValue::from_str(&format!("zpw_sek={sek}; _zlang=vi"))?,
+            );
+            headers.insert("zpw_sek", HeaderValue::from_str(sek)?);
+        }
+    }
+    headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
+    headers.insert(USER_AGENT, HeaderValue::from_static(UA));
+    Ok(())
+}
+
 async fn run_once(
     sess: &Session,
     tx: &mpsc::UnboundedSender<WsEvent>,
@@ -553,20 +577,10 @@ async fn run_once(
     trace(format!("connect {url}"));
 
     let mut req = url.clone().into_client_request()?;
-    {
-        let h = req.headers_mut();
-        if let Some(sek) = sess.zpw_sek.as_deref().filter(|s| !s.is_empty()) {
-            h.insert(
-                COOKIE,
-                HeaderValue::from_str(&format!("zpw_sek={sek}; _zlang=vi"))?,
-            );
-            h.insert("zpw_sek", HeaderValue::from_str(sek)?);
-        }
-        h.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
-        h.insert(USER_AGENT, HeaderValue::from_static(UA));
-    }
+    attach_ws_handshake_headers(req.headers_mut(), &url, sess.zpw_sek.as_deref())?;
 
-    let (mut ws, resp) = match connect_async(req).await {
+    let (mut ws, resp) =
+        match connect_async_with_config(req, Some(bounded_ws_config()), false).await {
         Ok(pair) => pair,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let mut detail = format!("handshake status {}", resp.status());
@@ -759,12 +773,116 @@ async fn run_once(
                     || cmd == CMD_SYNC_ACK_DELETE
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
                 {
-                    crate::logger::log_sync(&format!("WS về cmd={cmd}: {}", payload.to_string().chars().take(400).collect::<String>()));
+                    let err_code = payload
+                        .get("error_code")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    crate::logger::log_sync(&format!("WS về cmd={cmd} error_code={err_code}"));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
                     return Ok("receiver dropped".into());
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn inflate_roundtrips_gzip_zlib_and_raw_deflate() {
+        let raw = b"hello ctdozlite websocket payload ".repeat(64);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(inflate(&gz_bytes).unwrap(), raw);
+
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(&raw).unwrap();
+        let zl_bytes = zl.finish().unwrap();
+        assert_eq!(inflate(&zl_bytes).unwrap(), raw);
+
+        let mut df = DeflateEncoder::new(Vec::new(), Compression::default());
+        df.write_all(&raw).unwrap();
+        let df_bytes = df.finish().unwrap();
+        assert_eq!(inflate(&df_bytes).unwrap(), raw);
+    }
+
+    #[test]
+    fn inflate_rejects_gzip_bomb_over_limit() {
+        let raw = vec![0u8; MAX_WS_INFLATE_BYTES + 1024];
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let gz_bomb = gz.finish().unwrap();
+
+        let err = inflate(&gz_bomb).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("websocket payload exceeds 16777216 bytes after decompression"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ws_handshake_headers_attach_zpw_sek_only_for_trusted_wss_zalo_hosts() {
+        let mut trusted = HeaderMap::new();
+        attach_ws_handshake_headers(
+            &mut trusted,
+            "wss://ws1-msg.chat.zalo.me/?zpw_ver=697",
+            Some("tok_secret"),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted.get(COOKIE).and_then(|v| v.to_str().ok()),
+            Some("zpw_sek=tok_secret; _zlang=vi")
+        );
+        assert_eq!(
+            trusted.get("zpw_sek").and_then(|v| v.to_str().ok()),
+            Some("tok_secret")
+        );
+
+        for untrusted in [
+            "ws://ws1-msg.chat.zalo.me/?zpw_ver=697",
+            "wss://evil.example/?zpw_ver=697",
+            "wss://evilzalo.me/?zpw_ver=697",
+            "wss://user:pass@ws1-msg.chat.zalo.me/",
+            "ws://127.0.0.1:9000/",
+        ] {
+            let mut h = HeaderMap::new();
+            attach_ws_handshake_headers(&mut h, untrusted, Some("tok_secret")).unwrap();
+            assert!(h.get(COOKIE).is_none(), "cookie leaked to {untrusted}");
+            assert!(h.get("zpw_sek").is_none(), "zpw_sek leaked to {untrusted}");
+        }
+    }
+
+    #[test]
+    fn build_url_skips_plaintext_and_untrusted_session_ws_endpoints() {
+        if std::env::var_os("ZCALL_WS").is_some() {
+            return;
+        }
+        let mut sess = Session::new(false, false, false).unwrap();
+        sess.domains.ws = vec![
+            "ws://ws1-msg.chat.zalo.me".into(),
+            "wss://evil.example".into(),
+            "wss://ws3-msg.chat.zalo.me".into(),
+        ];
+        assert!(build_url(&sess, 0).starts_with("wss://ws3-msg.chat.zalo.me/?"));
+
+        sess.domains.ws = vec!["ws://ws1-msg.chat.zalo.me".into(), "wss://evil.example".into()];
+        assert!(build_url(&sess, 0).starts_with("wss://ws1-msg.chat.zalo.me/?"));
+    }
+
+    #[test]
+    fn bounded_ws_config_caps_frame_and_message_at_16_mib() {
+        let cfg = bounded_ws_config();
+        assert_eq!(cfg.max_message_size, Some(MAX_WS_INFLATE_BYTES));
+        assert_eq!(cfg.max_frame_size, Some(MAX_WS_INFLATE_BYTES));
+        assert_eq!(MAX_WS_INFLATE_BYTES, 16 * 1024 * 1024);
     }
 }

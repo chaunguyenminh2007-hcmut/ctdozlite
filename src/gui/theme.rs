@@ -1,5 +1,15 @@
 use super::*;
 
+/// Return `true` when the configured UI language selects English.
+pub(crate) fn is_english(lang: &str) -> bool {
+    lang.eq_ignore_ascii_case("english") || lang.eq_ignore_ascii_case("en")
+}
+
+/// Select `en_text` when `en` is true, otherwise `vi`.
+pub(crate) fn tr<'a>(en: bool, vi: &'a str, en_text: &'a str) -> &'a str {
+    if en { en_text } else { vi }
+}
+
 // ---------------------------------------------------------------------------
 // Semantic Design System Tokens (UI/UX Pro Max — Minimalism & Swiss Style)
 // ---------------------------------------------------------------------------
@@ -178,30 +188,35 @@ impl ThemePalette {
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.noninteractive.rounding = r;
+        visuals.widgets.noninteractive.expansion = 0.0;
 
         visuals.widgets.inactive.bg_fill = self.bg_elevated;
         visuals.widgets.inactive.weak_bg_fill = self.bg_elevated;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.inactive.rounding = r;
+        visuals.widgets.inactive.expansion = 0.0;
 
         visuals.widgets.hovered.bg_fill = self.bg_hover;
         visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, self.primary);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.primary);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.hovered.rounding = r;
+        visuals.widgets.hovered.expansion = 0.0;
 
         visuals.widgets.active.bg_fill = self.bg_selected;
         visuals.widgets.active.weak_bg_fill = self.bg_selected;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.primary);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.active.rounding = r;
+        visuals.widgets.active.expansion = 0.0;
 
         visuals.widgets.open.bg_fill = self.bg_hover;
         visuals.widgets.open.weak_bg_fill = self.bg_hover;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.primary);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.primary);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.open.rounding = r;
+        visuals.widgets.open.expansion = 0.0;
 
         visuals.menu_rounding = Rounding::same(10.0);
         visuals.window_stroke = Stroke::new(1.0_f32, self.border);
@@ -643,6 +658,32 @@ fn paint_circular_image(
     )));
 }
 
+fn unit_circle_table(n_pts: u32) -> &'static [(f32, f32)] {
+    use std::sync::OnceLock;
+    static T32: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    static T48: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    static T64: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    static T96: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    static T128: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+
+    fn build_table(count: u32) -> Vec<(f32, f32)> {
+        (0..=count)
+            .map(|i| {
+                let angle = (i as f32) / (count as f32) * std::f32::consts::TAU;
+                angle.sin_cos()
+            })
+            .collect()
+    }
+
+    match n_pts {
+        32 => T32.get_or_init(|| build_table(32)).as_slice(),
+        48 => T48.get_or_init(|| build_table(48)).as_slice(),
+        64 => T64.get_or_init(|| build_table(64)).as_slice(),
+        96 => T96.get_or_init(|| build_table(96)).as_slice(),
+        _ => T128.get_or_init(|| build_table(128)).as_slice(),
+    }
+}
+
 /// Textured disc with a one-physical-pixel feathered rim. egui anti-aliases its own shapes
 /// but not textured meshes, so without the rim the edge of every avatar is jagged.
 fn circular_image_mesh(
@@ -656,18 +697,29 @@ fn circular_image_mesh(
     let feather = 1.0 / pixels_per_point.max(0.5);
     let inner_r = (radius - feather * 0.5).max(0.0);
     let outer_r = radius + feather * 0.5;
-    // Enough segments that the polygon stays round on large profile avatars.
-    let n_pts = ((radius * pixels_per_point) as u32).clamp(32, 128);
+    let raw_pts = ((radius * pixels_per_point) as u32).clamp(32, 128);
+    let n_pts = if raw_pts <= 32 {
+        32
+    } else if raw_pts <= 48 {
+        48
+    } else if raw_pts <= 64 {
+        64
+    } else if raw_pts <= 96 {
+        96
+    } else {
+        128
+    };
+    let trig = unit_circle_table(n_pts);
 
     let mut mesh = egui::Mesh::with_texture(texture);
+    mesh.vertices.reserve(1 + 2 * (n_pts as usize + 1));
+    mesh.indices.reserve(9 * (n_pts as usize));
     mesh.vertices.push(egui::epaint::Vertex {
         pos: center,
         uv: Pos2::new((uv_min.x + uv_max.x) * 0.5, (uv_min.y + uv_max.y) * 0.5),
         color: Color32::WHITE,
     });
-    for i in 0..=n_pts {
-        let angle = (i as f32) / (n_pts as f32) * std::f32::consts::TAU;
-        let (sin_a, cos_a) = angle.sin_cos();
+    for &(sin_a, cos_a) in trig {
         let uv = Pos2::new(
             uv_min.x + (cos_a * 0.5 + 0.5) * (uv_max.x - uv_min.x),
             uv_min.y + (sin_a * 0.5 + 0.5) * (uv_max.y - uv_min.y),
@@ -680,7 +732,6 @@ fn circular_image_mesh(
             });
         }
     }
-    // Vertex layout: 0 = centre, then (inner_i, outer_i) pairs at 1 + 2i and 2 + 2i.
     for i in 0..n_pts {
         let inner = 1 + 2 * i;
         let outer = inner + 1;
@@ -949,7 +1000,6 @@ pub mod lucide {
     pub const IMAGE: &str = "\u{e0f6}";
     pub const PAPERCLIP: &str = "\u{e12d}";
     pub const CHECK: &str = "\u{e06c}";
-    pub const CHECK_CHECK: &str = "\u{e38e}";
     pub const MESSAGE_SQUARE: &str = "\u{e117}";
     pub const USERS: &str = "\u{e1a4}";
     pub const USER_PLUS: &str = "\u{e1a2}";
@@ -960,7 +1010,6 @@ pub mod lucide {
     pub const COPY: &str = "\u{e09e}";
     pub const STAR: &str = "\u{e176}";
     pub const GLOBE: &str = "\u{e0e8}";
-    pub const LINK: &str = "\u{e102}";
     pub const EXTERNAL_LINK: &str = "\u{e0b9}";
     pub const X: &str = "\u{e1b2}";
     pub const PLUS: &str = "\u{e13d}";
@@ -988,7 +1037,6 @@ pub mod lucide {
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
     pub const FORWARD: &str = "\u{e229}";
-    pub const SHARE_2: &str = "\u{e156}";
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
@@ -1129,22 +1177,6 @@ pub(super) fn draw_icon_play(
         Pos2::new(center.x - r * 0.55, center.y + r * 0.85),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
-/// Draw a crisp vector pause icon (two vertical bars).
-pub(super) fn draw_icon_pause(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    color: Color32,
-) {
-    let bar_w = (size * 0.18).clamp(2.0, 4.0);
-    let bar_h = (size * 0.65).max(6.0);
-    let gap = (size * 0.22).max(3.0);
-    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
-    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
-    painter.rect_filled(b1, Rounding::same(1.0), color);
-    painter.rect_filled(b2, Rounding::same(1.0), color);
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
@@ -1425,21 +1457,31 @@ pub(super) fn render_toggle_switch(
     }
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-    let bg = if *value {
-        pal.primary
-    } else if pal.is_dark {
+    let anim_t = ui.ctx().style().animation_time;
+    let t = if anim_t > 0.0 {
+        ui.ctx()
+            .animate_bool_with_time(resp.id, *value, anim_t.min(0.14))
+    } else if *value {
+        1.0
+    } else {
+        0.0
+    };
+
+    let off_bg = if pal.is_dark {
         Color32::from_rgb(58, 63, 75)
     } else {
         Color32::from_rgb(203, 213, 225)
     };
+    let lerp_u8 = |a: u8, b: u8| egui::lerp((a as f32)..=(b as f32), t).round() as u8;
+    let bg = Color32::from_rgb(
+        lerp_u8(off_bg.r(), pal.primary.r()),
+        lerp_u8(off_bg.g(), pal.primary.g()),
+        lerp_u8(off_bg.b(), pal.primary.b()),
+    );
     ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
 
     let knob_radius = 7.5_f32;
-    let knob_x = if *value {
-        rect.right() - 10.0
-    } else {
-        rect.left() + 10.0
-    };
+    let knob_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
     ui.painter().circle_filled(
         Pos2::new(knob_x, rect.center().y),
         knob_radius,
@@ -1480,7 +1522,7 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     build_fonts(ctx, font_choice, with_cjk);
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
     setup_custom_fonts_with_choice(ctx, "default");
 }
@@ -1645,6 +1687,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     // If a custom or system font is selected, place it at index 0.
     // Index 1 (or 0 for default) is bundled_sans, guaranteeing full Vietnamese diacritic coverage.
+    let default_prop_tail = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     let prop = fonts
         .families
         .entry(egui::FontFamily::Proportional)
@@ -1693,6 +1740,11 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         semibold.push("cjk_font".to_owned());
     }
     semibold.push("lucide_font".to_owned());
+    for fallback in default_prop_tail {
+        if !semibold.contains(&fallback) {
+            semibold.push(fallback);
+        }
+    }
 
     ctx.set_fonts(fonts);
 }
@@ -1833,4 +1885,22 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
         [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
         Stroke::new(1.0_f32, pal.border),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i18n_helpers_detect_english_and_select_translation() {
+        assert!(is_english("English"));
+        assert!(is_english("english"));
+        assert!(is_english("EN"));
+        assert!(is_english("en"));
+        assert!(!is_english("Tiếng Việt"));
+        assert!(!is_english("vi"));
+        assert!(!is_english(""));
+        assert_eq!(tr(false, "Cài đặt", "Settings"), "Cài đặt");
+        assert_eq!(tr(true, "Cài đặt", "Settings"), "Settings");
+    }
 }

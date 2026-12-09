@@ -5,7 +5,16 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use crate::net_policy::extract_http_host_port;
+pub use crate::net_policy::{
+    is_allowed_zinstant_url, is_authoritative_photo_url, is_non_image_attachment_url,
+    is_public_ip, is_safe_external_image_url, is_safe_external_url, is_zalo_photo_cdn_url,
+    parse_clean_https_url,
+};
 use crate::session::{obj, Session};
+
+mod upload;
+pub use upload::*;
 
 /// Single sub-article or list item inside an OA or MiniApp rich card.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -209,6 +218,12 @@ pub struct ChatMessage {
     /// reserve the final size before the thumbnail loads, so the list does not jump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_size: Option<[u32; 2]>,
+    /// File byte size for attachments (`share.file` / `chat.file` / `chat.video.msg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    /// Verified local path of an attachment sent from or downloaded to this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
     /// Bản dịch hiển thị dưới tin gốc (session-only, không persist).
     #[serde(skip)]
     pub translation: Option<String>,
@@ -230,7 +245,13 @@ impl ChatMessage {
             self.delivery,
             self.history_source.clone(),
         );
-        if incoming.kind != crate::message_model::MessageKind::Unknown {
+        if incoming.kind != crate::message_model::MessageKind::Unknown
+            && (matches!(
+                self.kind,
+                crate::message_model::MessageKind::Unknown
+                    | crate::message_model::MessageKind::Text
+            ) || incoming.kind != crate::message_model::MessageKind::Text)
+        {
             self.kind = incoming.kind;
         }
         // A system notice's text is built by the parser (e.g. poll votes); a stale label
@@ -270,11 +291,21 @@ impl ChatMessage {
         if gained_media_size {
             self.media_size = incoming.media_size;
         }
+        let mut gained_file_meta = false;
+        if self.file_size.is_none() && incoming.file_size.is_some() {
+            self.file_size = incoming.file_size;
+            gained_file_meta = true;
+        }
+        if self.local_path.is_none() && incoming.local_path.is_some() {
+            self.local_path = incoming.local_path.clone();
+            gained_file_meta = true;
+        }
         self.delivery = self.delivery.merge(incoming.delivery);
         gained_media_group
             || notice_text_changed
             || gained_oa_card
             || gained_media_size
+            || gained_file_meta
             || previous_mentions != self.resolved_mention_uids
             || before
                 != (
@@ -568,100 +599,98 @@ impl ChatMessage {
 
     /// Repair cached media metadata without changing captions or signed URL bytes.
     pub fn hydrate_media_metadata(&mut self) -> bool {
-        if self.text == "[Tin nhắn đã thu hồi]" {
+        if self.text == "[Tin nhắn đã thu hồi]" || self.text.trim() == VANISH_EXPIRED_TEXT {
             return false;
         }
         let before = (
+            self.kind,
             self.link_url.clone(),
             self.link_thumb.clone(),
+            self.photo_original_url.clone(),
             self.link_src.clone(),
         );
         let source_kind = self.history_source.as_ref().and_then(|source| {
+            let is_archive = source.get("meta").is_some();
             let kind = source
                 .get("msgType")
                 .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
             match kind {
-                Some(2) | Some(11) => Some("Hình ảnh Zalo"),
+                Some(2) | Some(11) | Some(32) => Some("Hình ảnh Zalo"),
+                Some(3) if is_archive => Some("Hình ảnh Zalo"),
+                Some(4) | Some(31) if is_archive => Some("Hình ảnh Zalo"),
                 Some(3) => Some("Thoại Zalo"),
                 Some(4) | Some(13) => Some("Sticker Zalo"),
-                Some(18) => Some("Video Zalo"),
-                Some(19) => Some("Tập tin Zalo"),
+                Some(18) if !is_archive => Some("Video Zalo"),
+                Some(19) if is_archive => Some("Video Zalo"),
+                Some(19) | Some(22) => Some("Tập tin Zalo"),
                 _ => None,
             }
         });
         if let Some(source) = &self.history_source {
-            if let Some(attachment) = source
+            if let Some(attachs) = source
                 .get("meta")
                 .and_then(|m| m.get("attachsList"))
                 .and_then(Value::as_array)
-                .and_then(|a| a.first())
             {
-                let (url, _, _, thumb, _) = extract_link_info(attachment);
-                if self.link_url.is_none() {
-                    self.link_url = url;
-                }
-                if self.link_thumb.is_none() {
-                    self.link_thumb = thumb;
+                for attachment in attachs {
+                    let (url, _, _, thumb, _) = extract_link_info(attachment);
+                    if self.link_url.is_none() {
+                        self.link_url = url;
+                    }
+                    if self.link_thumb.is_none() {
+                        self.link_thumb = thumb;
+                    }
+                    if self.photo_original_url.is_none() {
+                        self.photo_original_url = extract_photo_original_url(
+                            attachment,
+                            self.link_url.as_deref(),
+                            self.link_thumb.as_deref(),
+                        );
+                    }
                 }
             }
         }
-        let label_kind = match self.text.trim() {
-            "[Photo]" | "[Hình ảnh]" => Some("Hình ảnh Zalo"),
-            "[Video]" => Some("Video Zalo"),
-            _ => None,
+        let label_kind = if is_photo_prefix_text(&self.text) {
+            Some("Hình ảnh Zalo")
+        } else if self.text.trim() == "[Video]" {
+            Some("Video Zalo")
+        } else if is_file_prefix_text(&self.text) {
+            Some("Tập tin Zalo")
+        } else {
+            None
         };
         if let Some(kind) = source_kind.or(label_kind) {
             self.link_src = Some(kind.into());
-            if kind == "Hình ảnh Zalo" && self.link_thumb.is_none() {
-                self.link_thumb = self.link_url.clone();
+            if kind == "Hình ảnh Zalo" {
+                if self.link_url.is_none() {
+                    self.link_url = self.link_thumb.clone();
+                }
+                if self.link_thumb.is_none() {
+                    self.link_thumb = self.link_url.clone();
+                }
+                if matches!(
+                    self.kind,
+                    crate::message_model::MessageKind::Text
+                        | crate::message_model::MessageKind::Unknown
+                ) {
+                    self.kind = crate::message_model::MessageKind::Photo;
+                }
+            } else if kind == "Tập tin Zalo"
+                && matches!(
+                    self.kind,
+                    crate::message_model::MessageKind::Text
+                        | crate::message_model::MessageKind::Unknown
+                )
+            {
+                self.kind = crate::message_model::MessageKind::File;
             }
         }
         before
             != (
+                self.kind,
                 self.link_url.clone(),
                 self.link_thumb.clone(),
-                self.link_src.clone(),
-            )
-    }
-
-    /// Fill independently missing card fields when an existing URL already exists.
-    /// The parser layer wires this helper in the dependent protocol change.
-    #[allow(dead_code)]
-    fn merge_media_metadata(&mut self, incoming: &Self) -> bool {
-        if self.text == "[Tin nhắn đã thu hồi]" {
-            return false;
-        }
-        let before = (
-            self.link_url.clone(),
-            self.link_title.clone(),
-            self.link_desc.clone(),
-            self.link_thumb.clone(),
-            self.link_src.clone(),
-        );
-        if self.link_title.is_none() {
-            self.link_title = incoming.link_title.clone();
-        }
-        if self.link_desc.is_none() {
-            self.link_desc = incoming.link_desc.clone();
-        }
-        if self.link_thumb.is_none() {
-            self.link_thumb = incoming.link_thumb.clone();
-        }
-        if self.link_src.is_none()
-            || matches!(
-                incoming.link_src.as_deref(),
-                Some("Hình ảnh Zalo" | "Video Zalo")
-            )
-        {
-            self.link_src = incoming.link_src.clone().or_else(|| self.link_src.clone());
-        }
-        self.hydrate_media_metadata();
-        before
-            != (
-                self.link_url.clone(),
-                self.link_title.clone(),
-                self.link_desc.clone(),
-                self.link_thumb.clone(),
+                self.photo_original_url.clone(),
                 self.link_src.clone(),
             )
     }
@@ -681,15 +710,6 @@ impl ChatMessage {
                 "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={sid}&size=130"
             ))
         }
-    }
-
-    pub fn sticker_cache_key(&self) -> Option<String> {
-        let sid = self.sticker_id?;
-        if sid == 0 {
-            return None;
-        }
-        let cid = self.sticker_cate_id.unwrap_or(0);
-        Some(format!("stk_{cid}_{sid}"))
     }
 }
 
@@ -795,31 +815,6 @@ impl VanishSetting {
     }
 }
 
-/// Đọc cấu hình vanish của thread. `None` = tắt.
-pub fn vanish_of(thread: &Thread) -> Option<&VanishSetting> {
-    thread.vanish.as_ref().filter(|v| v.enabled())
-}
-
-/// Đặt chế độ tự xoá cho thread. `duration_sec <= 0` = tắt.
-/// Trả về `true` khi cấu hình thực sự đổi.
-pub fn set_thread_vanish(thread: &mut Thread, duration_sec: i64, now_sec: i64) -> bool {
-    if duration_sec <= 0 {
-        let changed = thread.vanish.as_ref().is_some_and(|v| v.enabled());
-        thread.vanish = None;
-        return changed;
-    }
-    let changed = thread
-        .vanish
-        .as_ref()
-        .map(|v| (v.duration_sec, v.started_at_sec))
-        != Some((duration_sec, now_sec));
-    thread.vanish = Some(VanishSetting {
-        duration_sec,
-        started_at_sec: now_sec,
-    });
-    changed
-}
-
 /// Tin có đang hiển thị dưới dạng đã biến mất không.
 pub fn is_vanished_message(msg: &ChatMessage) -> bool {
     msg.text.trim() == VANISH_EXPIRED_TEXT
@@ -846,32 +841,9 @@ pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     msg.oa_card = None;
     msg.media_group = None;
     msg.media_size = None;
+    msg.file_size = None;
+    msg.local_path = None;
     true
-}
-
-/// Quét 1 thread, lật mọi tin đã hết hạn tại `now_ms`.
-/// Trả về id các tin vừa lật (để persist + báo GUI).
-pub fn sweep_thread_vanish(thread: &mut Thread, now_ms: i64) -> Vec<String> {
-    let Some(v) = vanish_of(thread) else {
-        return Vec::new();
-    };
-    let duration_ms = v.duration_sec.saturating_mul(1000);
-    let start_ms = v.started_at_sec.saturating_mul(1000);
-    let mut expired = Vec::new();
-    for m in thread.messages.iter_mut() {
-        if is_vanished_message(m) {
-            continue;
-        }
-        let ts = crate::clock::normalize_ts_ms(m.ts);
-        if ts < start_ms {
-            continue;
-        }
-        if now_ms.saturating_sub(ts) >= duration_ms {
-            apply_vanish_expiry(m);
-            expired.push(m.id.clone());
-        }
-    }
-    expired
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -922,202 +894,6 @@ pub struct SidebarMember {
     pub avatar: Option<String>,
     #[serde(default)]
     pub role: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarFontStyle {
-    Regular,
-    Semibold,
-}
-
-impl Thread {
-    pub fn sidebar_font_style(&self) -> SidebarFontStyle {
-        if self.unread.has_badge() {
-            SidebarFontStyle::Semibold
-        } else {
-            SidebarFontStyle::Regular
-        }
-    }
-
-    pub fn refresh_sidebar_presentation(&mut self) {
-        if let Some(message) = self
-            .messages
-            .iter()
-            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-        {
-            let ts = crate::clock::normalize_ts_ms(message.ts);
-            if ts >= crate::clock::normalize_ts_ms(self.presentation.last_message_ts) {
-                let sender_id = sidebar_sender_id(message)
-                    .or_else(|| {
-                        (message.id == self.presentation.last_message_id
-                            && ts
-                                == crate::clock::normalize_ts_ms(self.presentation.last_message_ts))
-                        .then(|| self.presentation.last_sender_id.clone())
-                    })
-                    .unwrap_or_default();
-                let keep_resolved = message.id == self.presentation.last_message_id
-                    && ts == crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    && sender_id == self.presentation.last_sender_id
-                    && !self.presentation.last_sender.is_empty()
-                    && !self
-                        .presentation
-                        .last_sender
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                    && message.sender.bytes().all(|b| b.is_ascii_digit());
-                self.presentation.last_message_ts = message.ts;
-                self.presentation.last_message_id = message.id.clone();
-                if !keep_resolved {
-                    self.presentation.last_sender = message.sender.clone();
-                }
-                self.presentation.last_sender_id = sender_id;
-                self.presentation.last_outgoing = message.is_outgoing;
-            }
-        }
-    }
-
-    pub fn sidebar_preview(&self) -> String {
-        let latest = self
-            .messages
-            .iter()
-            .max_by_key(|m| crate::clock::normalize_ts_ms(m.ts))
-            .filter(|m| {
-                crate::clock::normalize_ts_ms(m.ts)
-                    > crate::clock::normalize_ts_ms(self.presentation.last_message_ts)
-                    || self.presentation.last_sender.is_empty()
-            });
-        let (sender, outgoing) = latest
-            .map(|m| (m.sender.as_str(), m.is_outgoing))
-            .unwrap_or((
-                &self.presentation.last_sender,
-                self.presentation.last_outgoing,
-            ));
-        let sender = self
-            .presentation
-            .members
-            .iter()
-            .find(|member| member.id == sender && !member.name.trim().is_empty())
-            .map(|member| member.name.as_str())
-            .unwrap_or(sender);
-        let text = self.preview.replace('\n', " ");
-        if text.is_empty() {
-            return text;
-        }
-        if outgoing {
-            if text.starts_with("Bạn: ") {
-                text
-            } else {
-                format!("Bạn: {text}")
-            }
-        } else if self.is_group
-            && !sender.trim().is_empty()
-            && !sender.trim().chars().all(|c| c.is_ascii_digit())
-        {
-            let prefix = format!("{}: ", sender.trim());
-            if text.starts_with(&prefix) {
-                text
-            } else {
-                format!("{prefix}{text}")
-            }
-        } else {
-            text
-        }
-    }
-
-    pub fn sidebar_activity_ts(&self) -> i64 {
-        self.messages
-            .iter()
-            .map(|m| crate::clock::normalize_ts_ms(m.ts))
-            .chain(std::iter::once(crate::clock::normalize_ts_ms(
-                self.presentation.last_message_ts,
-            )))
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub fn sidebar_timestamp(&self, now_ms: i64) -> String {
-        let ts = self.sidebar_activity_ts();
-        if ts > 0 {
-            crate::clock::sidebar_time_at(ts, now_ms)
-        } else {
-            self.time.clone()
-        }
-    }
-
-    /// Parse only group roster metadata observed in the original getmg-v2 consumer.
-    pub fn apply_group_sidebar_metadata(&mut self, info: &Value) {
-        if let Some(count) = info
-            .get("totalMember")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        {
-            self.presentation.member_count = Some(count);
-        }
-        let mut ids = Vec::new();
-        if let Some(list) = info.get("memVerList").and_then(Value::as_array) {
-            for item in list.iter().filter_map(Value::as_str) {
-                let id = item.split('_').next().unwrap_or_default();
-                if !id.is_empty() && !ids.iter().any(|s| s == id) {
-                    ids.push(id.to_owned());
-                }
-            }
-        } else if let Some(map) = info.get("memberVerMap").and_then(Value::as_object) {
-            ids.extend(map.keys().cloned());
-        }
-        let mut leaders = Vec::new();
-        if let Some(creator) = pick_str(info, &["creatorId"]) {
-            leaders.push(creator);
-        }
-        if let Some(admins) = info.get("adminIds").and_then(Value::as_array) {
-            leaders.extend(admins.iter().filter_map(Value::as_str).map(str::to_owned));
-        }
-        let mut ordered = Vec::new();
-        for id in leaders.into_iter().chain(ids.iter().cloned()) {
-            if ids.contains(&id) && !ordered.contains(&id) {
-                ordered.push(id);
-            }
-        }
-        ids = ordered;
-        let top = info.get("topMember").and_then(Value::as_array);
-        if let Some(top) = top {
-            for profile in top {
-                if let Some(id) = pick_str(profile, &["id", "userId", "uid"]) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
-        if !ids.is_empty() {
-            let previous = std::mem::take(&mut self.presentation.members);
-            self.presentation.members =
-                ids.into_iter()
-                    .map(|id| {
-                        let profile = top.and_then(|list| {
-                            list.iter().find(|p| {
-                                pick_str(p, &["id", "userId", "uid"]).as_ref() == Some(&id)
-                            })
-                        });
-                        let mut member = previous.iter().find(|m| m.id == id).cloned().unwrap_or(
-                            SidebarMember {
-                                id,
-                                ..Default::default()
-                            },
-                        );
-                        if let Some(profile) = profile {
-                            if let Some(name) =
-                                pick_str(profile, &["displayName", "zaloName", "name"])
-                            {
-                                member.name = name;
-                            }
-                            if let Some(avatar) = pick_str(profile, &["avatar", "avt"]) {
-                                member.avatar = Some(avatar);
-                            }
-                        }
-                        member
-                    })
-                    .collect();
-        }
-    }
 }
 
 pub fn sidebar_sender_id(message: &ChatMessage) -> Option<String> {
@@ -1607,6 +1383,127 @@ pub fn adopt_thread_name(target: &mut Thread, name: String, is_contact_name: boo
     }
 }
 
+fn backfill_incoming_media_and_card_fields(
+    existing: &mut ChatMessage,
+    incoming: &mut ChatMessage,
+) {
+    if existing.link_url.as_deref().is_some_and(is_device_local_media_uri) {
+        existing.link_url = None;
+    }
+    if existing.link_thumb.as_deref().is_some_and(is_device_local_media_uri) {
+        existing.link_thumb = None;
+    }
+    if existing
+        .photo_original_url
+        .as_deref()
+        .is_some_and(is_device_local_media_uri)
+    {
+        existing.photo_original_url = None;
+    }
+    if incoming.link_url.as_deref().is_some_and(is_device_local_media_uri) {
+        incoming.link_url = None;
+    }
+    if incoming.link_thumb.as_deref().is_some_and(is_device_local_media_uri) {
+        incoming.link_thumb = None;
+    }
+    if incoming
+        .photo_original_url
+        .as_deref()
+        .is_some_and(is_device_local_media_uri)
+    {
+        incoming.photo_original_url = None;
+    }
+    if is_device_local_image_uri(&existing.text)
+        && !existing.text.starts_with("[Đã thu hồi]")
+        && existing.text.trim() != "[Tin nhắn đã thu hồi]"
+    {
+        existing.text = if !incoming.text.is_empty() && !is_device_local_media_uri(&incoming.text)
+        {
+            incoming.text.clone()
+        } else {
+            "[Hình ảnh]".to_string()
+        };
+        if matches!(
+            existing.kind,
+            crate::message_model::MessageKind::Text
+                | crate::message_model::MessageKind::Unknown
+        ) {
+            existing.kind = crate::message_model::MessageKind::Photo;
+        }
+        if existing.link_src.is_none() {
+            existing.link_src = Some("Hình ảnh Zalo".to_string());
+        }
+    }
+    if existing.sticker_id.is_none() && incoming.sticker_id.is_some() {
+        existing.sticker_id = incoming.sticker_id;
+        existing.sticker_cate_id = incoming.sticker_cate_id;
+        existing.sticker_type = incoming.sticker_type;
+    }
+    if existing.link_url.is_none() && incoming.link_url.is_some() {
+        existing.link_url = incoming.link_url.take();
+        if let Some(t) = incoming.link_title.take() {
+            if existing.link_title.is_none() {
+                existing.link_title = Some(t);
+            }
+        }
+        if let Some(d) = incoming.link_desc.take() {
+            if existing.link_desc.is_none() {
+                existing.link_desc = Some(d);
+            }
+        }
+        if let Some(th) = incoming.link_thumb.take() {
+            if existing.link_thumb.is_none() {
+                existing.link_thumb = Some(th);
+            }
+        }
+        if let Some(src) = incoming.link_src.take() {
+            existing.link_src = Some(src);
+        }
+        if !incoming.text.is_empty()
+            && !existing.text.starts_with("[Đã thu hồi]")
+            && existing.text.trim() != "[Tin nhắn đã thu hồi]"
+        {
+            existing.text = std::mem::take(&mut incoming.text);
+        }
+    } else {
+        if existing.link_title.is_none() && incoming.link_title.is_some() {
+            existing.link_title = incoming.link_title.take();
+        }
+        if existing.link_desc.is_none() && incoming.link_desc.is_some() {
+            existing.link_desc = incoming.link_desc.take();
+        }
+        if existing.link_thumb.is_none() && incoming.link_thumb.is_some() {
+            existing.link_thumb = incoming.link_thumb.take();
+        }
+        if existing.link_src.is_none() && incoming.link_src.is_some() {
+            existing.link_src = incoming.link_src.take();
+        }
+    }
+    if existing.photo_original_url.is_none() && incoming.photo_original_url.is_some() {
+        existing.photo_original_url = incoming.photo_original_url.take();
+    }
+    if existing.file_size.is_none() && incoming.file_size.is_some() {
+        existing.file_size = incoming.file_size;
+    }
+    if existing.local_path.is_none() && incoming.local_path.is_some() {
+        existing.local_path = incoming.local_path.take();
+    }
+    if existing.kind == crate::message_model::MessageKind::Text
+        && incoming.kind != crate::message_model::MessageKind::Text
+        && incoming.kind != crate::message_model::MessageKind::Recall
+    {
+        existing.kind = incoming.kind;
+    }
+    if existing.oa_card.is_none() && incoming.oa_card.is_some() {
+        existing.oa_card = incoming.oa_card.take();
+        if existing.kind == crate::message_model::MessageKind::Text
+            && incoming.kind != crate::message_model::MessageKind::Text
+        {
+            existing.kind = incoming.kind;
+        }
+    }
+}
+
 /// Merge `incoming` thread into `target`. When `incoming_id_is_authoritative` is `true`,
 /// `target.id` is migrated to `incoming.id` so actions (chat/VoIP call) always target the active session's `userId`.
 pub fn merge_thread_into(
@@ -1651,7 +1548,7 @@ pub fn merge_thread_into(
         identities.insert(message, index);
     }
 
-    for msg in incoming.messages {
+    for mut msg in incoming.messages {
         if msg.text == "sendBubbleMessage" {
             continue;
         }
@@ -1671,34 +1568,10 @@ pub fn merge_thread_into(
             let is_undo_msg = msg.text.trim() == "[Tin nhắn đã thu hồi]";
             if msg.ts > 0 && existing_msg.ts != msg.ts && (!is_undo_msg || existing_msg.ts == 0) {
                 existing_msg.ts = msg.ts;
-                existing_msg.time = msg.time;
+                existing_msg.time = msg.time.clone();
             }
             apply_recall_merge(existing_msg, &msg.text);
-            // Anti-recall: Retain sticker, link_url, link_thumb so user can still view recalled photos & media!
-            if existing_msg.sticker_id.is_none() && msg.sticker_id.is_some() {
-                existing_msg.sticker_id = msg.sticker_id;
-                existing_msg.sticker_cate_id = msg.sticker_cate_id;
-                existing_msg.sticker_type = msg.sticker_type;
-            }
-            if existing_msg.link_url.is_none() && msg.link_url.is_some() {
-                existing_msg.link_url = msg.link_url;
-                existing_msg.link_title = msg.link_title;
-                existing_msg.link_desc = msg.link_desc;
-                existing_msg.link_thumb = msg.link_thumb;
-                existing_msg.link_src = msg.link_src;
-                if !msg.text.is_empty()
-                    && !existing_msg.text.starts_with("[Đã thu hồi]")
-                    && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
-                {
-                    existing_msg.text = msg.text;
-                }
-            }
-            if existing_msg.kind == crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Text
-                && msg.kind != crate::message_model::MessageKind::Recall
-            {
-                existing_msg.kind = msg.kind;
-            }
+            backfill_incoming_media_and_card_fields(existing_msg, &mut msg);
             if existing_msg.history_source.is_none() && msg.history_source.is_some() {
                 existing_msg.history_source = msg.history_source;
             }
@@ -1860,6 +1733,7 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
             if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
                 deduplicate_threads(&mut threads, None);
                 repair_poll_notices(&mut threads);
+                repair_cached_media_messages(&mut threads);
                 return threads;
             }
         }
@@ -1870,6 +1744,7 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
             if let Ok(mut threads) = serde_json::from_str::<Vec<Thread>>(&text) {
                 deduplicate_threads(&mut threads, None);
                 repair_poll_notices(&mut threads);
+                repair_cached_media_messages(&mut threads);
                 return threads;
             }
         }
@@ -1915,6 +1790,70 @@ pub(crate) fn poll_notice_text(content: &Value, actor: &str) -> Option<String> {
         None if question.is_empty() => format!("{name} đã cập nhật một cuộc bình chọn"),
         None => format!("{name} đã cập nhật cuộc bình chọn: {question}"),
     })
+}
+
+/// Repair cached media messages whose URLs or `MessageKind::Photo`/`File` were missed
+/// by older builds, using `hydrate_media_metadata` and stored `wire_ref.fields`.
+fn repair_cached_media_messages(threads: &mut [Thread]) {
+    for msg in threads.iter_mut().flat_map(|t| t.messages.iter_mut()) {
+        if msg.text.trim() == "[Tin nhắn đã thu hồi]" || msg.text.trim() == VANISH_EXPIRED_TEXT {
+            continue;
+        }
+        let _ = msg.hydrate_media_metadata();
+        let needs_reparse = ((msg.link_url.is_none() && msg.link_thumb.is_none())
+            || matches!(
+                msg.kind,
+                crate::message_model::MessageKind::Text
+                    | crate::message_model::MessageKind::Unknown
+            ))
+            && !msg.wire_ref.fields.is_empty();
+        if needs_reparse {
+            let raw_obj = Value::Object(
+                msg.wire_ref
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+            if let Some(parsed) = parse_chat_message(&raw_obj) {
+                let _ = msg.merge_message_metadata(&parsed);
+                if msg.link_url.is_none() && parsed.link_url.is_some() {
+                    msg.link_url = parsed.link_url;
+                }
+                if msg.link_thumb.is_none() && parsed.link_thumb.is_some() {
+                    msg.link_thumb = parsed.link_thumb;
+                }
+                if msg.photo_original_url.is_none() && parsed.photo_original_url.is_some() {
+                    msg.photo_original_url = parsed.photo_original_url;
+                }
+                if msg.link_title.is_none() && parsed.link_title.is_some() {
+                    msg.link_title = parsed.link_title;
+                }
+                if msg.link_desc.is_none() && parsed.link_desc.is_some() {
+                    msg.link_desc = parsed.link_desc;
+                }
+                if msg.link_src.is_none() && parsed.link_src.is_some() {
+                    msg.link_src = parsed.link_src;
+                }
+                if msg.sticker_id.is_none() && parsed.sticker_id.is_some() {
+                    msg.sticker_id = parsed.sticker_id;
+                    msg.sticker_cate_id = parsed.sticker_cate_id;
+                    msg.sticker_type = parsed.sticker_type;
+                }
+            }
+        }
+        if matches!(
+            msg.kind,
+            crate::message_model::MessageKind::Text | crate::message_model::MessageKind::Unknown
+        ) && is_photo_prefix_text(&msg.text)
+            && !is_file_prefix_text(&msg.text)
+        {
+            msg.kind = crate::message_model::MessageKind::Photo;
+            if msg.link_src.is_none() {
+                msg.link_src = Some("Hình ảnh Zalo".to_string());
+            }
+        }
+    }
 }
 
 /// Cached threads saved before poll events were parsed hold them as "[Hình ảnh]" text.
@@ -1982,17 +1921,12 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
             let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
             let _ = std::fs::remove_file("threads_cache.json");
         } else {
-            let _ = std::fs::write("threads_cache.json", &text);
+            let _ = crate::data_dir::write_private_atomic(
+                std::path::Path::new("threads_cache.json"),
+                text.as_bytes(),
+            );
         }
     }
-}
-
-/// Snapshot of the thread list for an instant first paint. Only the newest
-/// `PRELOAD_MSGS` messages per thread are kept: full history lives in SQLite, and
-/// rewriting every message as pretty JSON on each change cost more than the SQLite write.
-pub fn save_threads_cache(threads: &[Thread]) {
-    let uin = active_uin_resolved().unwrap_or_default();
-    save_threads_cache_for(&uin, threads);
 }
 
 /// `/api/social/friend/getfriends` — the friend list.
@@ -2173,12 +2107,19 @@ pub(crate) fn next_client_message_id() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    let previous = LAST_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-            Some(now.max(last.saturating_add(1)))
-        })
-        .unwrap_or_else(|last| last);
-    now.max(previous.saturating_add(1))
+    let mut previous = LAST_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(previous.saturating_add(1));
+        match LAST_ID.compare_exchange_weak(
+            previous,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => previous = observed,
+        }
+    }
 }
 
 /// Convert inline Markdown (`**bold**`, `__underline__`, `~~strikethrough~~`, `*italic*`) and
@@ -2449,212 +2390,6 @@ pub(crate) async fn send_group_message_with_client_id(
     Ok(resp)
 }
 
-/// Format a byte count into a human-readable size string (e.g. `"1.4 MB"`, `"320 KB"`).
-pub fn format_file_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-/// Compute the lowercase hex MD5 checksum of a file on disk by streaming in 64 KiB chunks.
-pub fn md5_hex_file(path: &std::path::Path) -> std::io::Result<String> {
-    use md5::{Digest, Md5};
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut h = Md5::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    let out = h.finalize();
-    Ok(out.iter().fold(String::with_capacity(32), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{b:02x}");
-        acc
-    }))
-}
-
-/// Read up to `max_len` bytes from `file` into `buf`, looping across short reads until
-/// either `max_len` bytes are collected or EOF is reached.
-pub fn read_file_chunk(
-    file: &mut std::fs::File,
-    buf: &mut Vec<u8>,
-    max_len: usize,
-) -> std::io::Result<usize> {
-    use std::io::Read;
-
-    buf.clear();
-    if buf.capacity() < max_len {
-        buf.reserve(max_len - buf.capacity());
-    }
-    buf.resize(max_len, 0);
-    let mut total = 0usize;
-    while total < max_len {
-        let n = file.read(&mut buf[total..])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    buf.truncate(total);
-    Ok(total)
-}
-
-/// How long `send_attachment` waits for the `file_done` control event of an async file upload.
-const FILE_DONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-/// How long an unclaimed `file_done` event is kept for a waiter that registers late.
-const FILE_DONE_EARLY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Async file uploads waiting for their `act_type: "file_done"` control event, keyed by `fileId`.
-///
-/// `asyncfile/upload` only returns a `fileId`; Zalo pushes the final `fileUrl` later over the
-/// WebSocket (`cmd 601`) or `lp_control`, and `asyncfile/msg` is rejected without it.
-#[derive(Default)]
-struct FileDoneRegistry {
-    waiters: std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>,
-    /// Events that arrived before their waiter registered (`fileId` -> (`fileUrl`, received at)).
-    early: std::collections::HashMap<String, (String, std::time::Instant)>,
-}
-
-static FILE_DONE_REGISTRY: std::sync::LazyLock<std::sync::Mutex<FileDoneRegistry>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(FileDoneRegistry::default()));
-
-/// Set once any control-event consumer (WebSocket or `lp_control` poll) feeds `file_done` events,
-/// so front-ends without one (TUI) skip the wait instead of stalling for `FILE_DONE_TIMEOUT`.
-static FILE_DONE_LISTENER_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn file_id_key(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-/// Parse `act_type: "file_done"` items (`{fileId, data: {url}}`) into `(fileId, fileUrl)` pairs.
-pub fn extract_file_done_controls(data_node: &Value) -> Vec<(String, String)> {
-    let mut candidates: Vec<&Value> = Vec::new();
-    if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
-        candidates.extend(arr.iter());
-    } else if let Some(arr) = data_node.as_array() {
-        for item in arr {
-            if let Some(sub) = item.get("controls").and_then(Value::as_array) {
-                candidates.extend(sub.iter());
-            } else {
-                candidates.push(item);
-            }
-        }
-    } else {
-        candidates.push(data_node);
-    }
-
-    let mut out = Vec::new();
-    for item in candidates {
-        let c = item.get("content").unwrap_or(item);
-        if c.get("act_type").and_then(Value::as_str) != Some("file_done") {
-            continue;
-        }
-        let raw_data = c.get("data").unwrap_or(&Value::Null);
-        let parsed_data: Value;
-        let d = if let Some(s) = raw_data.as_str() {
-            parsed_data = serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
-            &parsed_data
-        } else {
-            raw_data
-        };
-        let Some(file_id) = c
-            .get("fileId")
-            .or_else(|| d.get("fileId"))
-            .and_then(file_id_key)
-        else {
-            continue;
-        };
-        let Some(url) = pick_str(d, &["url", "fileUrl"]) else {
-            continue;
-        };
-        out.push((file_id, url));
-    }
-    out
-}
-
-/// Resolve pending async file uploads from a decrypted control payload (WebSocket `cmd 601` or
-/// `lp_control`). Unclaimed events are kept briefly for uploads whose waiter registers late.
-pub fn dispatch_file_done_controls(data_node: &Value) {
-    FILE_DONE_LISTENER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-    let events = extract_file_done_controls(data_node);
-    if events.is_empty() {
-        return;
-    }
-    let Ok(mut reg) = FILE_DONE_REGISTRY.lock() else {
-        crate::logger::log_error("chat::file_done", "registry mutex poisoned");
-        return;
-    };
-    reg.early
-        .retain(|_, (_, at)| at.elapsed() < FILE_DONE_EARLY_TTL);
-    for (file_id, url) in events {
-        match reg.waiters.remove(&file_id) {
-            Some(tx) => {
-                let _ = tx.send(url);
-            }
-            None => {
-                reg.early.insert(file_id, (url, std::time::Instant::now()));
-            }
-        }
-    }
-}
-
-fn register_file_done_waiter(file_id: &str) -> tokio::sync::oneshot::Receiver<String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    match FILE_DONE_REGISTRY.lock() {
-        Ok(mut reg) => match reg.early.remove(file_id) {
-            Some((url, _)) => {
-                let _ = tx.send(url);
-            }
-            None => {
-                reg.waiters.insert(file_id.to_string(), tx);
-            }
-        },
-        // Dropping `tx` makes the receiver resolve immediately with an error.
-        Err(_) => crate::logger::log_error("chat::file_done", "registry mutex poisoned"),
-    }
-    rx
-}
-
-/// Wait up to `timeout` for the `file_done` event of `file_id`; `None` on timeout.
-async fn wait_for_file_done(file_id: &str, timeout: std::time::Duration) -> Option<String> {
-    let rx = register_file_done_waiter(file_id);
-    let res = tokio::time::timeout(timeout, rx).await;
-    if let Ok(mut reg) = FILE_DONE_REGISTRY.lock() {
-        reg.waiters.remove(file_id);
-    }
-    res.ok().and_then(Result::ok)
-}
-
-/// Upload and send a photo, video, or general file attachment to a 1-1 or group conversation.
-///
-/// Implements Zalo PC 26.10.11's two-stage chunked upload (`photo_original/upload` -> `photo_original/send`
-/// for images; `asyncfile/upload` -> `asyncfile/msg` for videos/files) with automatic fallback to
-/// single-shot `message/photo` (`11152`) and `message/sharefile_full` (`11146`).
-pub async fn send_attachment(
-    s: &Session,
-    to_id: &str,
-    is_group: bool,
-    file_path: &std::path::Path,
-    caption: &str,
-) -> Result<(Value, ChatMessage)> {
-    send_attachment_ext(s, to_id, is_group, file_path, caption, true).await
-}
-
 /// Album ("group layout") membership for one photo in a multi-photo send.
 ///
 /// Field names follow zca-js `sendMessage.ts` (Zalo Web); see
@@ -2750,918 +2485,6 @@ impl MediaGroupLayout {
             json!(json!({ "groupMediaMsg": { "groupLayoutId": self.id } }).to_string()),
         );
     }
-}
-
-pub(crate) fn probe_mp4_metadata(bytes: &[u8]) -> Option<(u64, u32, u32)> {
-    fn read_be_u32(b: &[u8], off: usize) -> Option<u32> {
-        let s = b.get(off..off + 4)?;
-        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-    fn read_be_u64(b: &[u8], off: usize) -> Option<u64> {
-        let s = b.get(off..off + 8)?;
-        Some(u64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-    fn iter_boxes(buf: &[u8], mut f: impl FnMut([u8; 4], &[u8])) {
-        let mut pos = 0usize;
-        while pos + 8 <= buf.len() {
-            let Some(size32) = read_be_u32(buf, pos) else {
-                break;
-            };
-            let fourcc = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
-            let (hdr, total) = if size32 == 1 {
-                let Some(ext) = read_be_u64(buf, pos + 8) else {
-                    break;
-                };
-                (16usize, usize::try_from(ext).unwrap_or(buf.len() - pos))
-            } else if size32 == 0 {
-                (8usize, buf.len() - pos)
-            } else {
-                (8usize, size32 as usize)
-            };
-            if total < hdr {
-                break;
-            }
-            let end = pos.saturating_add(total).min(buf.len());
-            if let Some(payload) = buf.get(pos + hdr..end) {
-                f(fourcc, payload);
-            }
-            if end <= pos {
-                break;
-            }
-            pos = end;
-        }
-    }
-
-    let mut duration_ms = 0u64;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    iter_boxes(bytes, |fourcc, payload| {
-        if &fourcc == b"moov" {
-            iter_boxes(payload, |sub_id, sub_payload| {
-                if &sub_id == b"mvhd" && !sub_payload.is_empty() {
-                    let ver = sub_payload[0];
-                    if ver == 0 {
-                        if let (Some(ts), Some(dur)) =
-                            (read_be_u32(sub_payload, 12), read_be_u32(sub_payload, 16))
-                        {
-                            if ts > 0 {
-                                duration_ms = (dur as u64).saturating_mul(1000) / ts as u64;
-                            }
-                        }
-                    } else if ver == 1 {
-                        if let (Some(ts), Some(dur)) =
-                            (read_be_u32(sub_payload, 20), read_be_u64(sub_payload, 24))
-                        {
-                            if ts > 0 {
-                                duration_ms = dur.saturating_mul(1000) / ts as u64;
-                            }
-                        }
-                    }
-                } else if &sub_id == b"trak" && width == 0 && height == 0 {
-                    iter_boxes(sub_payload, |trak_id, trak_payload| {
-                        if &trak_id == b"tkhd" && !trak_payload.is_empty() && width == 0 {
-                            let ver = trak_payload[0];
-                            let off = if ver == 0 { 76 } else { 88 };
-                            if let (Some(w_fx), Some(h_fx)) = (
-                                read_be_u32(trak_payload, off),
-                                read_be_u32(trak_payload, off + 4),
-                            ) {
-                                let w = w_fx >> 16;
-                                let h = h_fx >> 16;
-                                if w > 0 && h > 0 {
-                                    width = w;
-                                    height = h;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-    });
-
-    if width > 0 && height > 0 || duration_ms > 0 {
-        Some((duration_ms, width, height))
-    } else {
-        None
-    }
-}
-
-/// Scan top-level MP4 boxes on disk without reading huge `mdat` payloads into RAM,
-/// loading only the `moov` box (bounded at 8 MiB) for metadata parsing.
-fn probe_mp4_metadata_from_file(path: &std::path::Path) -> Option<(u64, u32, u32)> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
-    let mut file = std::fs::File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let mut pos = 0u64;
-    let mut header = [0u8; 8];
-    let mut ext_hdr = [0u8; 8];
-
-    while pos.saturating_add(8) <= file_len {
-        file.seek(SeekFrom::Start(pos)).ok()?;
-        file.read_exact(&mut header).ok()?;
-        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        let fourcc = [header[4], header[5], header[6], header[7]];
-        let (hdr_len, total_len) = if size32 == 1 {
-            if pos.saturating_add(16) > file_len {
-                break;
-            }
-            file.read_exact(&mut ext_hdr).ok()?;
-            (16u64, u64::from_be_bytes(ext_hdr))
-        } else if size32 == 0 {
-            (8u64, file_len.saturating_sub(pos))
-        } else {
-            (8u64, size32 as u64)
-        };
-        if total_len < hdr_len {
-            break;
-        }
-        let end = pos.saturating_add(total_len).min(file_len);
-        let box_len = end.saturating_sub(pos);
-        if &fourcc == b"moov" && box_len <= MAX_MOOV_BYTES {
-            file.seek(SeekFrom::Start(pos)).ok()?;
-            let mut moov_buf = vec![0u8; box_len as usize];
-            file.read_exact(&mut moov_buf).ok()?;
-            return probe_mp4_metadata(&moov_buf);
-        }
-        if end <= pos {
-            break;
-        }
-        pos = end;
-    }
-    None
-}
-
-fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
-    if let Some((dur, w, h)) = probe_mp4_metadata_from_file(path) {
-        return (
-            dur,
-            if w > 0 { w } else { 1280 },
-            if h > 0 { h } else { 720 },
-        );
-    }
-    let mut cmd = std::process::Command::new("ffprobe");
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-    ])
-    .arg(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            let mut nums = txt.lines().filter_map(|l| l.trim().parse::<f64>().ok());
-            let w = nums.next().map(|v| v as u32).unwrap_or(0);
-            let h = nums.next().map(|v| v as u32).unwrap_or(0);
-            let dur = nums.next().map(|v| (v * 1000.0).max(0.0) as u64).unwrap_or(0);
-            if w > 0 || h > 0 || dur > 0 {
-                return (
-                    dur,
-                    if w > 0 { w } else { 1280 },
-                    if h > 0 { h } else { 720 },
-                );
-            }
-        }
-    }
-    (0, 1280, 720)
-}
-
-fn generate_video_thumbnail_jpeg(
-    video_path: &std::path::Path,
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
-    for ss in ["00:00:00.5", "0"] {
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-y", "-ss", ss, "-i"])
-            .arg(video_path)
-            .args([
-                "-vframes",
-                "1",
-                "-vf",
-                "scale=640:-2",
-                "-f",
-                "image2",
-                "-vcodec",
-                "mjpeg",
-                "-q:v",
-                "4",
-                "pipe:1",
-            ]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() && !out.stdout.is_empty() {
-                return Some(out.stdout);
-            }
-        }
-    }
-
-    let (tw, th) = if height > width { (270u32, 480u32) } else { (480u32, 270u32) };
-    let mut img = image::RgbImage::from_pixel(tw, th, image::Rgb([24, 30, 42]));
-    let cx = (tw / 2) as i32;
-    let cy = (th / 2) as i32;
-    let half_h = 26i32;
-    for dy in -half_h..=half_h {
-        let span = ((half_h - dy.abs()) * 42) / half_h.max(1);
-        for dx in -12..=(-12 + span) {
-            let px = cx + dx;
-            let py = cy + dy;
-            if px >= 0 && px < tw as i32 && py >= 0 && py < th as i32 {
-                img.put_pixel(px as u32, py as u32, image::Rgb([238, 242, 248]));
-            }
-        }
-    }
-    let mut buf = Vec::new();
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
-        .ok()?;
-    Some(buf)
-}
-
-async fn upload_video_thumbnail(
-    s: &Session,
-    file_host: &str,
-    clean_target: &str,
-    is_group: bool,
-    target_type: u8,
-    client_id: u64,
-    jpeg_bytes: &[u8],
-) -> Option<String> {
-    let upload_ep = if is_group {
-        "/api/group/photo_original/upload"
-    } else {
-        "/api/message/photo_original/upload"
-    };
-    let mut m = serde_json::Map::new();
-    m.insert("totalChunk".into(), json!(1));
-    m.insert("fileName".into(), json!("video_thumb.jpg"));
-    m.insert("clientId".into(), json!(client_id.saturating_add(1)));
-    m.insert("totalSize".into(), json!(jpeg_bytes.len() as u64));
-    m.insert("imei".into(), json!(s.imei));
-    m.insert("isE2EE".into(), json!(0));
-    m.insert("jxl".into(), json!(0));
-    m.insert("chunkId".into(), json!(1));
-    if is_group {
-        m.insert("grid".into(), json!(clean_target));
-    } else {
-        m.insert("toid".into(), json!(clean_target));
-    }
-    let params = s.encoded_params(&Value::Object(m)).ok()?;
-    let url = format!(
-        "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-        s.common_params()
-    );
-    let up_raw = s
-        .post_multipart(&url, "chunkContent", "video_thumb.jpg", "image/jpeg", jpeg_bytes)
-        .await
-        .ok()?;
-    let dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-    let data_node = dec.get("data").unwrap_or(&dec);
-    pick_str(data_node, &["normalUrl", "thumbUrl", "hdUrl", "oriUrl", "url"])
-}
-
-pub(crate) fn build_native_video_forward_params(
-    clean_target: &str,
-    is_group: bool,
-    client_id: u64,
-    imei: &str,
-    video_url: &str,
-    thumb_url: &str,
-    duration_ms: u64,
-    width: u32,
-    height: u32,
-    file_size: u64,
-    caption: &str,
-) -> Value {
-    let msg_info = json!({
-        "videoUrl": video_url,
-        "thumbUrl": thumb_url,
-        "duration": duration_ms,
-        "width": width,
-        "height": height,
-        "fileSize": file_size,
-        "properties": {
-            "color": -1,
-            "size": -1,
-            "type": 1003,
-            "subType": 0,
-            "ext": {
-                "sSrcType": -1,
-                "sSrcStr": "",
-                "msg_warning_type": 0
-            }
-        },
-        "title": caption.trim(),
-    });
-    let mut params = serde_json::Map::new();
-    if is_group {
-        params.insert("grid".into(), json!(clean_target));
-        params.insert("visibility".into(), json!(0));
-    } else {
-        params.insert("toId".into(), json!(clean_target));
-    }
-    params.insert("clientId".into(), json!(client_id.to_string()));
-    params.insert("ttl".into(), json!(0));
-    params.insert("zsource".into(), json!(704));
-    params.insert("msgType".into(), json!(5));
-    params.insert("msgInfo".into(), json!(msg_info.to_string()));
-    params.insert("imei".into(), json!(imei));
-    Value::Object(params)
-}
-
-/// [`send_attachment`] with an explicit HD flag and no album membership.
-pub async fn send_attachment_ext(
-    s: &Session,
-    to_id: &str,
-    is_group: bool,
-    file_path: &std::path::Path,
-    caption: &str,
-    is_original_hd: bool,
-) -> Result<(Value, ChatMessage)> {
-    send_attachment_in_layout(s, to_id, is_group, file_path, caption, is_original_hd, None).await
-}
-
-/// Upload and send one attachment; when `layout` is set and the file is a photo sent via
-/// `photo_original/send`, it joins that album. Videos, files and the single-shot photo
-/// fallback ignore `layout`.
-///
-/// # Errors
-/// Returns an error when not logged in, the file is unreadable or empty, or every upload
-/// and send path fails.
-pub async fn send_attachment_in_layout(
-    s: &Session,
-    to_id: &str,
-    is_group: bool,
-    file_path: &std::path::Path,
-    caption: &str,
-    is_original_hd: bool,
-    layout: Option<&MediaGroupLayout>,
-) -> Result<(Value, ChatMessage)> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    let mut upload_file = std::fs::File::open(file_path)?;
-    let total_size = upload_file.metadata()?.len();
-    if total_size == 0 {
-        anyhow::bail!("Tập tin rỗng (0 byte)");
-    }
-    let file_name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("attachment.bin")
-        .to_string();
-    let ext = file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let is_image = matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-    );
-    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v");
-
-    let file_host = if s.domains.file.is_empty() {
-        "https://tt-files-wpa.zaloapp.com"
-    } else {
-        s.domains.file.trim_end_matches('/')
-    };
-    let clean_target = if is_group {
-        to_id
-            .trim_start_matches("group_")
-            .trim_start_matches('g')
-            .trim_start_matches('G')
-    } else {
-        to_id
-    };
-    let client_id = next_client_message_id();
-    let chunk_size: usize = 1_048_576;
-    let total_chunks = total_size.div_ceil(chunk_size as u64).max(1);
-    let target_type = if is_group { 11 } else { 2 };
-
-    if is_image {
-        let (width, height) = image::image_dimensions(file_path).unwrap_or((800, 600));
-        let mime = match ext.as_str() {
-            "png" => "image/png",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            _ => "image/jpeg",
-        };
-        let upload_ep = if is_group {
-            "/api/group/photo_original/upload"
-        } else {
-            "/api/message/photo_original/upload"
-        };
-
-        let mut last_up_dec = Value::Null;
-        let mut chunk_buf = Vec::new();
-        for chunk_id in 1..=total_chunks {
-            let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-            if read_len == 0 {
-                break;
-            }
-            let mut m = serde_json::Map::new();
-            m.insert("totalChunk".into(), json!(total_chunks));
-            m.insert("fileName".into(), json!(file_name));
-            m.insert("clientId".into(), json!(client_id));
-            m.insert("totalSize".into(), json!(total_size));
-            m.insert("imei".into(), json!(s.imei));
-            m.insert("isE2EE".into(), json!(0));
-            m.insert("jxl".into(), json!(0));
-            m.insert("chunkId".into(), json!(chunk_id));
-            if is_group {
-                m.insert("grid".into(), json!(clean_target));
-            } else {
-                m.insert("toid".into(), json!(clean_target));
-            }
-            let params = s.encoded_params(&Value::Object(m))?;
-            let url = format!(
-                "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
-            );
-            let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-                .await?;
-            last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        }
-
-        let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
-        let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
-        let normal_url =
-            pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
-        let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-        let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-        let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
-            .unwrap_or_else(|| normal_url.clone());
-
-        // Only `photo_original/send` carries album fields; the single-shot fallback does not.
-        let mut joined_album = false;
-        let send_resp = if let Some(pid) = photo_id.filter(|_| !normal_url.is_empty()) {
-            let send_ep = if is_group {
-                "/api/group/photo_original/send"
-            } else {
-                "/api/message/photo_original/send"
-            };
-            let pid_val = pid
-                .parse::<u64>()
-                .map(|n| json!(n))
-                .unwrap_or_else(|_| json!(pid));
-            let mut send_obj = serde_json::Map::new();
-            send_obj.insert("photoId".into(), pid_val);
-            send_obj.insert("clientId".into(), json!(client_id));
-            send_obj.insert("desc".into(), json!(caption));
-            send_obj.insert("width".into(), json!(width));
-            send_obj.insert("height".into(), json!(height));
-            send_obj.insert("rawUrl".into(), json!(normal_url));
-            send_obj.insert("hdUrl".into(), json!(hd_url));
-            send_obj.insert("thumbUrl".into(), json!(thumb_url));
-            send_obj.insert(
-                "oriUrl".into(),
-                json!(if is_original_hd {
-                    &ori_url
-                } else {
-                    &normal_url
-                }),
-            );
-            send_obj.insert("normalUrl".into(), json!(normal_url));
-            send_obj.insert(
-                "hdSize".into(),
-                json!(if is_original_hd { total_size } else { 0 }),
-            );
-            send_obj.insert("isHD".into(), json!(if is_original_hd { 1 } else { 0 }));
-            send_obj.insert("hd".into(), json!(if is_original_hd { 1 } else { 0 }));
-            send_obj.insert(
-                "isOriginal".into(),
-                json!(if is_original_hd { 1 } else { 0 }),
-            );
-            send_obj.insert("zsource".into(), json!(-1));
-            send_obj.insert("jcp".into(), json!("{\"convertible\":true}"));
-            send_obj.insert("imei".into(), json!(s.imei));
-            if let Some(layout) = layout {
-                layout.apply_to(&mut send_obj);
-                joined_album = true;
-            }
-            if is_group {
-                send_obj.insert("grid".into(), json!(clean_target));
-                send_obj.insert("visibility".into(), json!(0));
-            } else {
-                send_obj.insert("toid".into(), json!(clean_target));
-            }
-            let params = s.encoded_params(&Value::Object(send_obj))?;
-            let url = format!("{file_host}{send_ep}?{}", s.common_params());
-            let r = s.post_form(&url, format!("params={params}")).await?;
-            s.maybe_decrypt(r, s.session_key_bytes()).await
-        } else {
-            // Fallback: single-shot `/api/message/photo` or `/api/group/sendpt`
-            let single_ep = if is_group {
-                "/api/group/sendpt"
-            } else {
-                "/api/message/photo"
-            };
-            let mut body_obj = serde_json::Map::new();
-            body_obj.insert("clientId".into(), json!(client_id));
-            body_obj.insert("desc".into(), json!(caption));
-            body_obj.insert("width".into(), json!(width));
-            body_obj.insert("height".into(), json!(height));
-            body_obj.insert("imei".into(), json!(s.imei));
-            if is_group {
-                body_obj.insert("grid".into(), json!(clean_target));
-                body_obj.insert("visibility".into(), json!(0));
-            } else {
-                body_obj.insert("toid".into(), json!(clean_target));
-            }
-            let params = s.encoded_params(&Value::Object(body_obj))?;
-            let url = format!(
-                "{file_host}{single_ep}?{}&params={params}&type={target_type}",
-                s.common_params()
-            );
-            let fallback_bytes = std::fs::read(file_path)?;
-            let r = s
-                .post_multipart(&url, "fileContent", &file_name, mime, &fallback_bytes)
-                .await?;
-            s.maybe_decrypt(r, s.session_key_bytes()).await
-        };
-
-        if let Some(code) = send_resp.get("error_code").and_then(Value::as_i64) {
-            if code != 0 {
-                let msg = send_resp
-                    .get("error_message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(crate::session::SessionError::new(code, msg).into());
-            }
-        }
-
-        let final_thumb = if !thumb_url.is_empty() {
-            thumb_url
-        } else {
-            format!("local://{}", file_path.display())
-        };
-        let final_url = if is_original_hd && !ori_url.is_empty() {
-            ori_url
-        } else if !hd_url.is_empty() {
-            hd_url
-        } else if !normal_url.is_empty() {
-            normal_url
-        } else {
-            file_path.display().to_string()
-        };
-        // Pre-populate `<media cache>/thumb_<md5>.png` with the local image bytes so the GUI
-        // renders the sent photo immediately without an extra network round-trip.
-        let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
-        // Best effort: a failed cache write only costs one thumbnail re-download.
-        let _ = std::fs::copy(
-            file_path,
-            crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png")),
-        );
-
-        let msg_id = send_resp
-            .get("data")
-            .and_then(|d| pick_str(d, &["msgId"]))
-            .unwrap_or_else(|| format!("out_{client_id}"));
-        let now_str = crate::ui::clock();
-        let display_text = if !caption.trim().is_empty() {
-            caption.trim().to_string()
-        } else {
-            "[Hình ảnh]".to_string()
-        };
-        let clean_title = if file_name.starts_with("clipboard_")
-            || file_name.starts_with("msedge_")
-            || file_name.starts_with("ctdozlite_")
-        {
-            format!(
-                "Hình ảnh ({width}×{height} · {})",
-                format_file_size(total_size)
-            )
-        } else {
-            format!(
-                "{file_name} ({width}×{height} · {})",
-                format_file_size(total_size)
-            )
-        };
-        let cm = ChatMessage {
-            id: msg_id,
-            client_message_id: client_id.to_string(),
-            sender: "Tôi".into(),
-            text: display_text.clone(),
-            time: now_str,
-            is_outgoing: true,
-            ts: client_id as i64,
-            delivery: crate::message_model::DeliveryState::ServerAccepted,
-            link_url: Some(final_url),
-            link_title: Some(clean_title),
-            link_desc: if caption.trim().is_empty() {
-                None
-            } else {
-                Some(caption.trim().to_string())
-            },
-            link_thumb: Some(final_thumb),
-            link_src: Some("Hình ảnh Zalo".into()),
-            media_group: layout.filter(|_| joined_album).cloned(),
-            media_size: Some([width, height]).filter(|&[w, h]| w > 0 && h > 0),
-            ..Default::default()
-        };
-        return Ok((send_resp, cm));
-    }
-
-    // Video / Audio / Document / Archive upload (`asyncfile/upload` -> `asyncfile/msg`)
-    // Zalo server processes the uploaded file asynchronously and emits a WebSocket notification
-    // (`cmd = 601`, `subCmd = 0`, `act_type = "file_done"`) containing the CDN fileUrl.
-    // That fileUrl is mandatory for `/api/message/asyncfile/msg` (or `/api/group/asyncfile/msg`).
-    let mime = match ext.as_str() {
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "txt" | "md" | "log" => "text/plain",
-        _ => "application/octet-stream",
-    };
-    let checksum = md5_hex_file(file_path)?;
-    let upload_ep = if is_group {
-        "/api/group/asyncfile/upload"
-    } else {
-        "/api/message/asyncfile/upload"
-    };
-
-    let mut last_up_dec = Value::Null;
-    let mut chunk_buf = Vec::new();
-    for chunk_id in 1..=total_chunks {
-        let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
-        if read_len == 0 {
-            break;
-        }
-        let mut m = serde_json::Map::new();
-        m.insert("totalChunk".into(), json!(total_chunks));
-        m.insert("fileName".into(), json!(file_name));
-        m.insert("clientId".into(), json!(client_id));
-        m.insert("totalSize".into(), json!(total_size));
-        m.insert("imei".into(), json!(s.imei));
-        m.insert("isE2EE".into(), json!(0));
-        m.insert("chunkId".into(), json!(chunk_id));
-        if is_group {
-            m.insert("grid".into(), json!(clean_target));
-        } else {
-            m.insert("toid".into(), json!(clean_target));
-        }
-        let params = s.encoded_params(&Value::Object(m))?;
-        let url = format!(
-            "{file_host}{upload_ep}?{}&params={params}&type={target_type}",
-            s.common_params()
-        );
-        let up_raw = s
-            .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
-            .await
-            .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
-        last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
-        if let Some(code) = last_up_dec.get("error_code").and_then(Value::as_i64) {
-            if code != 0 {
-                let msg = last_up_dec
-                    .get("error_message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                return Err(crate::session::SessionError::new(code, msg).into());
-            }
-        }
-    }
-
-    let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
-    let file_id = pick_str(data_node, &["fileId", "clientFileId"]).filter(|id| id != "-1");
-    let client_file_id = data_node
-        .get("clientFileId")
-        .cloned()
-        .unwrap_or_else(|| json!(client_id));
-    let mut file_url = pick_str(data_node, &["fileUrl", "url", "normalUrl"]).unwrap_or_default();
-    if file_url.is_empty() && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(fid) = file_id.as_deref() {
-            match wait_for_file_done(fid, FILE_DONE_TIMEOUT).await {
-                Some(url) => file_url = url,
-                None => crate::logger::log_error(
-                    "chat::send_attachment",
-                    &format!("no file_done event for fileId {fid} within {FILE_DONE_TIMEOUT:?}"),
-                ),
-            }
-        }
-    }
-
-    if is_video && !file_url.is_empty() {
-        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path);
-        let thumb_url = match generate_video_thumbnail_jpeg(file_path, vid_w, vid_h) {
-            Some(jpeg) => upload_video_thumbnail(
-                s,
-                file_host,
-                clean_target,
-                is_group,
-                target_type,
-                client_id,
-                &jpeg,
-            )
-            .await
-            .unwrap_or_default(),
-            None => String::new(),
-        };
-        let fwd_ep = if is_group {
-            "/api/group/forward"
-        } else {
-            "/api/message/forward"
-        };
-        let fwd_params = build_native_video_forward_params(
-            clean_target,
-            is_group,
-            client_id,
-            &s.imei,
-            &file_url,
-            &thumb_url,
-            duration_ms,
-            vid_w,
-            vid_h,
-            total_size,
-            caption,
-        );
-        if let Ok(enc) = s.encoded_params(&fwd_params) {
-            let fwd_url = format!("{file_host}{fwd_ep}?{}", s.common_params());
-            match s.post_form(&fwd_url, format!("params={enc}")).await {
-                Ok(raw) => {
-                    let fwd_resp = s.maybe_decrypt(raw, s.session_key_bytes()).await;
-                    let code = fwd_resp
-                        .get("error_code")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(-1);
-                    if code == 0 {
-                        let msg_id = fwd_resp
-                            .get("data")
-                            .and_then(|d| pick_str(d, &["msgId"]))
-                            .unwrap_or_else(|| format!("out_{client_id}"));
-                        let display_text = if !caption.trim().is_empty() {
-                            caption.trim().to_string()
-                        } else {
-                            format!("[Video] {file_name}")
-                        };
-                        let cm = ChatMessage {
-                            id: msg_id,
-                            client_message_id: client_id.to_string(),
-                            sender: "Tôi".into(),
-                            text: display_text,
-                            time: crate::ui::clock(),
-                            is_outgoing: true,
-                            ts: client_id as i64,
-                            delivery: crate::message_model::DeliveryState::ServerAccepted,
-                            kind: crate::message_model::MessageKind::Video,
-                            link_url: Some(file_url),
-                            link_thumb: (!thumb_url.is_empty()).then_some(thumb_url),
-                            link_title: Some(file_name.clone()),
-                            link_desc: (!caption.trim().is_empty())
-                                .then(|| caption.trim().to_string()),
-                            link_src: Some("Video Zalo".into()),
-                            media_size: Some([vid_w, vid_h]).filter(|&[w, h]| w > 0 && h > 0),
-                            ..Default::default()
-                        };
-                        return Ok((fwd_resp, cm));
-                    }
-                    crate::logger::log_error(
-                        "chat::send_video_forward",
-                        &format!("forward returned error_code={code}: {fwd_resp:?}"),
-                    );
-                }
-                Err(e) => {
-                    crate::logger::log_error(
-                        "chat::send_video_forward",
-                        &format!("forward request failed: {e}"),
-                    );
-                }
-            }
-        }
-    }
-
-    let send_resp = if let Some(fid) = file_id {
-        let msg_ep = if is_group {
-            "/api/group/asyncfile/msg"
-        } else {
-            "/api/message/asyncfile/msg"
-        };
-        let mut msg_obj = serde_json::Map::new();
-        msg_obj.insert("fileId".into(), json!(fid));
-        msg_obj.insert("checksum".into(), json!(checksum));
-        msg_obj.insert("checksumSha".into(), json!(""));
-        msg_obj.insert("extention".into(), json!(ext));
-        msg_obj.insert("extension".into(), json!(ext));
-        msg_obj.insert("totalSize".into(), json!(total_size));
-        msg_obj.insert("fileName".into(), json!(file_name));
-        msg_obj.insert("clientId".into(), client_file_id);
-        msg_obj.insert("fType".into(), json!(if is_video { 2 } else { 1 }));
-        msg_obj.insert("fileCount".into(), json!(0));
-        msg_obj.insert("fdata".into(), json!("{}"));
-        if is_group {
-            msg_obj.insert("grid".into(), json!(clean_target));
-        } else {
-            msg_obj.insert("toid".into(), json!(clean_target));
-        }
-        msg_obj.insert("fileUrl".into(), json!(file_url));
-        msg_obj.insert("zsource".into(), json!(-1));
-        msg_obj.insert("ttl".into(), json!(0));
-
-        let params = s.encoded_params(&Value::Object(msg_obj))?;
-        let url = format!("{file_host}{msg_ep}?{}", s.common_params());
-        let r = s.post_form(&url, format!("params={params}")).await?;
-        s.maybe_decrypt(r, s.session_key_bytes()).await
-    } else {
-        json!({ "error_code": -1, "error_message": "Không nhận được fileId từ máy chủ Zalo" })
-    };
-
-    if send_resp
-        .get("error_code")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1)
-        != 0
-    {
-        eprintln!("[send_attachment] asyncfile/msg failed: {send_resp:?}");
-    }
-
-    if let Some(code) = send_resp.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = send_resp
-                .get("error_message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            return Err(crate::session::SessionError::new(code, msg).into());
-        }
-    }
-
-    let final_url = if !file_url.is_empty() {
-        file_url
-    } else {
-        send_resp
-            .get("data")
-            .and_then(|d| pick_str(d, &["fileUrl", "url", "href"]))
-            .unwrap_or_default()
-    };
-    let msg_id = send_resp
-        .get("data")
-        .and_then(|d| pick_str(d, &["msgId"]))
-        .unwrap_or_else(|| format!("out_{client_id}"));
-    let kind_label = if is_video { "Video" } else { "Tập tin" };
-    let display_text = if !caption.trim().is_empty() {
-        caption.trim().to_string()
-    } else {
-        format!("[{kind_label}] {file_name}")
-    };
-    let cm = ChatMessage {
-        id: msg_id,
-        client_message_id: client_id.to_string(),
-        sender: "Tôi".into(),
-        text: display_text,
-        time: crate::ui::clock(),
-        is_outgoing: true,
-        ts: client_id as i64,
-        delivery: crate::message_model::DeliveryState::ServerAccepted,
-        kind: if is_video {
-            crate::message_model::MessageKind::Video
-        } else {
-            crate::message_model::MessageKind::File
-        },
-        link_url: if final_url.is_empty() {
-            None
-        } else {
-            Some(final_url)
-        },
-        link_title: Some(file_name),
-        link_desc: if caption.trim().is_empty() {
-            None
-        } else {
-            Some(caption.trim().to_string())
-        },
-        link_src: Some(format!("{kind_label} Zalo")),
-        ..Default::default()
-    };
-    Ok((send_resp, cm))
 }
 /// Gửi tin nhắn thoại thu sẵn (`Zalo PC 26.11.10`: `sendVoice` — 1-1 `POST
 /// `{file}/api/message/voicemp3` (cmd 11148), nhóm `POST {file}/api/group/sendmp3`
@@ -3760,20 +2583,20 @@ pub async fn send_voice_message(
         .and_then(|d| pick_str(d, &["fileUrl", "url", "normalUrl", "href"]))
         .unwrap_or_default()
         .is_empty();
-    if need_url && FILE_DONE_LISTENER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+    if need_url {
         let fid = send_resp
             .get("data")
             .and_then(|d| pick_str(d, &["fileId"]).filter(|id| id != "-1"))
             .unwrap_or_default();
         if !fid.is_empty() {
-            if let Some(url) = wait_for_file_done(&fid, FILE_DONE_TIMEOUT).await {
+            if let Some(url) = upload::await_or_listen_file_done(s, &fid, upload::FILE_DONE_TIMEOUT).await {
                 if let Some(obj) = send_resp.get_mut("data").and_then(Value::as_object_mut) {
                     obj.insert("fileUrl".into(), Value::String(url));
                 }
             } else {
                 crate::logger::log_error(
                     "chat::send_voice",
-                    &format!("no file_done event for fileId {fid} within {FILE_DONE_TIMEOUT:?}"),
+                    &format!("no file_done event for fileId {fid} within {:?}", upload::FILE_DONE_TIMEOUT),
                 );
             }
         }
@@ -3824,11 +2647,6 @@ pub fn parse_voice_send_response(
         link_src: Some("Thoại Zalo".into()),
         ..Default::default()
     })
-}
-/// Đoán ngôn ngữ nguồn để dịch (target mặc định vi). Trả None khi text đã
-/// đúng ngôn ngữ đích hoặc quá ngắn/không có chữ → không cần dịch.
-pub fn guess_translate_source(text: &str) -> Option<&'static str> {
-    translate_source_for_target(text, "vi")
 }
 
 /// So sánh mã ngôn ngữ user nhập (case/space-insensitive, rỗng = vi).
@@ -4102,27 +2920,108 @@ fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
 
 /// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags directly from a webpage URL.
 pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(3800))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(url)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
-        )
-        .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    scrape_opengraph_metadata_with_proxy(url, None).await
+}
+
+/// Scrape OpenGraph / Twitter Card / HTML `<meta>` tags from an external URL with SSRF
+/// protections, manual redirect validation (up to 3 hops), DNS rebinding pinning, optional
+/// session proxy routing, and bounded response streaming.
+pub async fn scrape_opengraph_metadata_with_proxy(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Option<LinkMetadata> {
+    const MAX_OG_BYTES: usize = 131_072;
+    const MAX_REDIRECTS: usize = 3;
+
+    let mut current_url = url.trim().to_string();
+    let mut final_resp: Option<reqwest::Response> = None;
+
+    for hop in 0..=MAX_REDIRECTS {
+        if !is_safe_external_url(&current_url) {
+            return None;
+        }
+        let (host, port) = extract_http_host_port(&current_url)?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(3800))
+            .redirect(reqwest::redirect::Policy::none());
+
+        if let Some(proxy) = proxy_url.map(str::trim).filter(|p| !p.is_empty()) {
+            let norm_proxy = crate::session::normalize_proxy_url(proxy).ok().flatten()?;
+            let mut rx_proxy = reqwest::Proxy::all(&norm_proxy).ok()?;
+            if let Ok(parsed_proxy) = reqwest::Url::parse(&norm_proxy) {
+                let user = parsed_proxy.username();
+                if !user.is_empty() {
+                    rx_proxy = rx_proxy.basic_auth(user, parsed_proxy.password().unwrap_or(""));
+                }
+            }
+            builder = builder.proxy(rx_proxy);
+        } else if host.parse::<std::net::IpAddr>().is_err() {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), port))
+                    .await
+                    .ok()?
+                    .collect();
+            if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+                return None;
+            }
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+
+        let client = builder.build().ok()?;
+        let resp = client
+            .get(&current_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+            )
+            .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8")
+            .send()
+            .await
+            .ok()?;
+
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return None;
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)?
+                .to_str()
+                .ok()?
+                .trim();
+            current_url = resp.url().join(loc).ok()?.to_string();
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return None;
+        }
+        final_resp = Some(resp);
+        break;
     }
-    let bytes = resp.bytes().await.ok()?;
-    let take_len = bytes.len().min(131_072);
-    let html = String::from_utf8_lossy(&bytes[..take_len]);
+
+    let mut resp = final_resp?;
+    let initial_cap = resp
+        .content_length()
+        .map(|len| len.min(MAX_OG_BYTES as u64) as usize)
+        .unwrap_or(8192)
+        .min(MAX_OG_BYTES);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while bytes.len() < MAX_OG_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_OG_BYTES - bytes.len();
+                let take = chunk.len().min(remaining);
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() >= MAX_OG_BYTES {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    let html = String::from_utf8_lossy(&bytes);
 
     let mut og_title = String::new();
     let mut og_desc = String::new();
@@ -4157,7 +3056,7 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
                     og_desc = content;
                 }
                 "og:image" | "twitter:image" | "lark:url:video_cover_image_url"
-                    if og_thumb.is_empty() && content.starts_with("http") =>
+                    if og_thumb.is_empty() && is_safe_external_image_url(&content) =>
                 {
                     og_thumb = content;
                 }
@@ -4180,14 +3079,15 @@ pub async fn scrape_opengraph_metadata(url: &str) -> Option<LinkMetadata> {
         }
     }
 
-    let domain = url
+    let trimmed_url = url.trim();
+    let domain = trimmed_url
         .split("://")
         .nth(1)
         .and_then(|r| r.split('/').next())
         .unwrap_or("Liên kết")
         .to_string();
     Some(LinkMetadata {
-        url: url.to_string(),
+        url: trimmed_url.to_string(),
         title: og_title,
         desc: og_desc,
         thumb: og_thumb,
@@ -4206,6 +3106,9 @@ fn is_placeholder_zalo_thumb(thumb: &str) -> bool {
 /// (`cmd 11285`) combined with direct OpenGraph HTML scraping fallback.
 pub async fn parse_link_metadata(s: &Session, raw_url: &str) -> Result<LinkMetadata> {
     let url = raw_url.trim().to_string();
+    if !is_safe_external_url(&url) {
+        anyhow::bail!("Liên kết nội bộ hoặc không hợp lệ");
+    }
     let domain = url
         .split("://")
         .nth(1)
@@ -4267,7 +3170,7 @@ pub async fn parse_link_metadata(s: &Session, raw_url: &str) -> Result<LinkMetad
     }
 
     if meta.title.is_empty() || meta.thumb.is_empty() || meta.desc.is_empty() {
-        if let Some(og) = scrape_opengraph_metadata(&url).await {
+        if let Some(og) = scrape_opengraph_metadata_with_proxy(&url, s.proxy_url.as_deref()).await {
             if meta.title.is_empty() && !og.title.is_empty() {
                 meta.title = og.title;
             }
@@ -4555,6 +3458,54 @@ pub struct StickerItem {
     pub label: String,
 }
 
+const MAX_STICKER_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STICKER_CATALOG_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_STICKER_CATALOG_URL: &str = "https://zalo-api.zadn.vn/api/emoticon/pcweb/getAllCate";
+
+fn normalize_sticker_catalog_url(raw: Option<&str>) -> Result<String> {
+    let candidate = raw
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .unwrap_or(DEFAULT_STICKER_CATALOG_URL);
+    let normalized = if let Some(rest) = candidate
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &candidate[7..])
+    {
+        format!("https://{rest}")
+    } else {
+        candidate.to_string()
+    };
+    if parse_clean_https_url(&normalized).is_none() || !is_safe_external_url(&normalized) {
+        anyhow::bail!("URL kho nhãn dán không hợp lệ hoặc không an toàn");
+    }
+    Ok(normalized)
+}
+
+fn decode_sticker_catalog_payload(
+    raw_bytes: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<String> {
+    if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        use std::io::Read;
+        let limit = (max_decompressed_bytes as u64).saturating_add(1);
+        let mut gz = flate2::read::GzDecoder::new(raw_bytes).take(limit);
+        let mut out = Vec::new();
+        gz.read_to_end(&mut out)?;
+        if out.len() > max_decompressed_bytes {
+            anyhow::bail!(
+                "sticker catalog exceeds {max_decompressed_bytes} bytes after decompression"
+            );
+        }
+        Ok(String::from_utf8(out)?)
+    } else {
+        if raw_bytes.len() > max_decompressed_bytes {
+            anyhow::bail!("sticker catalog exceeds {max_decompressed_bytes} bytes");
+        }
+        Ok(String::from_utf8_lossy(raw_bytes).into_owned())
+    }
+}
+
 /// Fetch the complete Zalo Sticker Store catalog (`getStickerCatsV2` -> `getAllCate` in `compact-app-pc.js:14288962`).
 ///
 /// Returns ~390 official Zalo sticker packs sorted by newest/featured first and caches them to
@@ -4610,23 +3561,16 @@ pub async fn fetch_sticker_store_packs(s: &Session) -> Result<Vec<StickerPackInf
         .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
 
-    let data_url = data
-        .get("dataUrl")
-        .and_then(Value::as_str)
-        .unwrap_or("https://zalo-api.zadn.vn/api/emoticon/pcweb/getAllCate")
-        .replace("http://", "https://");
+    let data_url = normalize_sticker_catalog_url(data.get("dataUrl").and_then(Value::as_str))?;
 
     let cdn_resp = s.http.get(&data_url).send().await?;
-    let raw_bytes = cdn_resp.bytes().await?;
-    let json_text = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
-        use std::io::Read;
-        let mut gz = flate2::read::GzDecoder::new(&raw_bytes[..]);
-        let mut out = String::new();
-        gz.read_to_string(&mut out)?;
-        out
-    } else {
-        String::from_utf8_lossy(&raw_bytes).into_owned()
-    };
+    if !cdn_resp.status().is_success() {
+        anyhow::bail!("tải kho nhãn dán thất bại: HTTP {}", cdn_resp.status());
+    }
+    let raw_bytes =
+        crate::session::read_response_bytes_limited(cdn_resp, MAX_STICKER_CATALOG_BYTES).await?;
+    let json_text =
+        decode_sticker_catalog_payload(&raw_bytes, MAX_STICKER_CATALOG_DECOMPRESSED_BYTES)?;
 
     let arr: Vec<Value> = serde_json::from_str(&json_text)?;
     let mut packs = Vec::with_capacity(arr.len());
@@ -5402,12 +4346,16 @@ pub(crate) fn quote_preview_text(quoted: &ChatMessage) -> String {
     }
     if quoted.kind == crate::message_model::MessageKind::File
         || quoted.link_src.as_deref() == Some("Tập tin Zalo")
-        || raw_text == "[Tập tin]"
-        || raw_text.starts_with("[Tập tin] ")
+        || is_file_prefix_text(raw_text)
     {
-        if raw_text.starts_with("[Tập tin] ") && !raw_text.to_ascii_lowercase().contains("renewmedia")
+        if is_file_prefix_text(raw_text)
+            && !raw_text.to_ascii_lowercase().contains("renewmedia")
         {
-            return raw_text.to_string();
+            let clean = strip_file_prefix_tag(raw_text);
+            if clean.is_empty() {
+                return "[Tập tin]".to_string();
+            }
+            return format!("[Tập tin] {clean}");
         }
         let has_file_meta = quoted.link_title.is_some() || quoted.link_url.is_some();
         if has_file_meta {
@@ -5656,8 +4604,13 @@ fn resolve_quote_text(q: &Value) -> Option<String> {
         ) && meta_val.is_some_and(|v| quote_has_file_params(v, link_url.as_deref())));
     if is_file_quote {
         if let Some(msg) = raw_msg_str.as_deref() {
-            if msg.starts_with("[Tập tin]") && !msg.to_ascii_lowercase().contains("renewmedia") {
-                return Some(msg.to_string());
+            if is_file_prefix_text(msg) && !msg.to_ascii_lowercase().contains("renewmedia") {
+                let clean = strip_file_prefix_tag(msg);
+                return Some(if clean.is_empty() {
+                    "[Tập tin]".to_string()
+                } else {
+                    format!("[Tập tin] {clean}")
+                });
             }
         }
         let title_for_file = meta_obj.and_then(|o| quote_attach_str(o, &["fileName", "name", "title"]));
@@ -6114,17 +5067,6 @@ pub(crate) async fn send_quote_message_with_client_id(
     }
 }
 
-/// Forward a message or sticker to another conversation (`forwardMultiMessage` @ `compact-app-pc.js:14323900`).
-pub async fn forward_message(
-    s: &Session,
-    target_id: &str,
-    target_is_group: bool,
-    msg: &ChatMessage,
-) -> Result<Value> {
-    forward_message_with_client_id(s, target_id, target_is_group, msg, next_client_message_id())
-        .await
-}
-
 /// Filter thread candidates for forwarding by search keyword matching name or ID case-insensitively.
 pub fn filter_forward_candidates<'a>(threads: &'a [Thread], query: &str) -> Vec<&'a Thread> {
     let q = query.trim().to_lowercase();
@@ -6167,8 +5109,13 @@ pub fn forward_content_for_message(msg: &ChatMessage) -> String {
         {
             url.clone()
         } else if let Some(caption) = trimmed
-            .strip_prefix("[Hình ảnh] ")
-            .or_else(|| trimmed.strip_prefix("[Photo] "))
+            .strip_prefix("[Hình ảnh]")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("[Photo]")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
         {
             if caption.trim().is_empty() {
                 url.clone()
@@ -6259,30 +5206,105 @@ pub async fn forward_message_with_client_id(
         }
     }
 
-    // Forward photo if message contains a photo CDN URL
+    let is_file_or_video_fwd = matches!(
+        msg.kind,
+        crate::message_model::MessageKind::File | crate::message_model::MessageKind::Video
+    ) || matches!(
+        msg.link_src.as_deref(),
+        Some("Tập tin Zalo") | Some("Video Zalo")
+    ) || is_file_prefix_text(clean_text);
+    if is_file_or_video_fwd {
+        if let Some(local_p) = msg
+            .local_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(std::path::Path::new)
+            .filter(|p| p.is_file())
+        {
+            if let Ok((resp_v, _)) = send_attachment_in_layout_with_client_id(
+                s,
+                target_id,
+                target_is_group,
+                local_p,
+                "",
+                true,
+                None,
+                Some(now),
+            )
+            .await
+            {
+                return Ok(resp_v);
+            }
+        }
+        if let Some(file_url) = msg
+            .link_url
+            .as_deref()
+            .filter(|u| !is_zalo_photo_cdn_url(u) && is_safe_external_url(u))
+        {
+            if let Some(bytes) = fetch_forward_media_bytes(
+                &s.http,
+                file_url,
+                MAX_FORWARD_FILE_BYTES,
+                FORWARD_DOWNLOAD_TIMEOUT,
+            )
+            .await
+            {
+                let safe_name = resolve_attachment_file_name(
+                    msg.link_title.as_deref(),
+                    clean_text,
+                    file_url,
+                );
+                if let Ok(staged) = stage_forward_temp_file("zalo_fwd_file", &safe_name, &bytes) {
+                    let res = send_attachment_in_layout_with_client_id(
+                        s,
+                        target_id,
+                        target_is_group,
+                        staged.path(),
+                        "",
+                        true,
+                        None,
+                        Some(now),
+                    )
+                    .await;
+                    drop(staged);
+                    if let Ok((resp_v, _)) = res {
+                        return Ok(resp_v);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Forward photo when an image asset URL is present on an authoritative or CDN photo. */
     if let Some(photo_url) = msg
         .link_url
         .as_deref()
-        .filter(|u| is_zalo_photo_cdn_url(u) && is_safe_external_image_url(u))
+        .or(msg.link_thumb.as_deref())
+        .filter(|u| {
+            is_safe_external_image_url(u)
+                && (is_zalo_photo_cdn_url(u)
+                    || ((msg.kind == crate::message_model::MessageKind::Photo
+                        || msg.link_src.as_deref() == Some("Hình ảnh Zalo"))
+                        && reqwest::Url::parse(u)
+                            .ok()
+                            .is_some_and(|p| p.path().to_ascii_lowercase().contains("/renewmedia"))))
+        })
     {
-        if let Ok(resp) = s.http.get(photo_url).send().await {
-            if let Ok(bytes) = resp.bytes().await {
-                if !bytes.is_empty() {
-                    let temp_path = std::env::temp_dir().join(format!("zalo_fwd_{now}.jpg"));
-                    if std::fs::write(&temp_path, &bytes).is_ok() {
-                        let caption = if clean_text == "[Hình ảnh]" {
-                            ""
-                        } else {
-                            clean_text
-                        };
-                        let res =
-                            send_attachment(s, target_id, target_is_group, &temp_path, caption)
-                                .await;
-                        let _ = std::fs::remove_file(&temp_path);
-                        if let Ok((resp_v, _)) = res {
-                            return Ok(resp_v);
-                        }
-                    }
+        if let Some(bytes) = fetch_forward_media_bytes(
+            &s.http,
+            photo_url,
+            MAX_FORWARD_PHOTO_BYTES,
+            FORWARD_DOWNLOAD_TIMEOUT,
+        )
+        .await
+        {
+            if let Ok(staged) = stage_forward_temp_file("zalo_fwd_photo", "photo.jpg", &bytes) {
+                let caption = strip_photo_prefix_tag(clean_text);
+                let res =
+                    send_attachment(s, target_id, target_is_group, staged.path(), caption).await;
+                drop(staged);
+                if let Ok((resp_v, _)) = res {
+                    return Ok(resp_v);
                 }
             }
         }
@@ -6296,82 +5318,387 @@ pub async fn forward_message_with_client_id(
     }
 }
 
+const MAX_FORWARD_FILE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_FORWARD_PHOTO_BYTES: usize = 25 * 1024 * 1024;
+const FORWARD_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// RAII guard that removes a temporary directory and its contents on drop.
+struct TempDirCleanup(std::path::PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// RAII guard that removes a temporary file on drop.
+struct TempFileCleanup(std::path::PathBuf);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Staged temporary media file whose file and private parent directory are removed on drop.
+struct ForwardTempStage {
+    _file_guard: TempFileCleanup,
+    _dir_guard: TempDirCleanup,
+    file_path: std::path::PathBuf,
+}
+
+impl ForwardTempStage {
+    fn path(&self) -> &std::path::Path {
+        &self.file_path
+    }
+}
+
+/// Create a temporary directory with owner-only (`0o700`) permissions on Unix.
+fn create_private_temp_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "temporary directory path is not a regular directory",
+            ));
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Stage forwarded media inside a randomized private directory (`0o700` on Unix) using an atomic private write (`0o600` on Unix).
+fn stage_forward_temp_file(
+    prefix: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<ForwardTempStage> {
+    let mut comps = std::path::Path::new(file_name).components();
+    let is_single_normal =
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+    if !is_single_normal {
+        anyhow::bail!("invalid temporary forward file name");
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "{prefix}_{}",
+        crate::param_cipher::random_hex(8)
+    ));
+    create_private_temp_dir(&temp_dir)?;
+    let dir_guard = TempDirCleanup(temp_dir.clone());
+    let temp_path = temp_dir.join(file_name);
+    let file_guard = TempFileCleanup(temp_path.clone());
+    crate::data_dir::write_private_atomic(&temp_path, bytes)?;
+    Ok(ForwardTempStage {
+        _file_guard: file_guard,
+        _dir_guard: dir_guard,
+        file_path: temp_path,
+    })
+}
+
+async fn fetch_bounded_ok_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let fut = async {
+        let resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = crate::session::read_response_bytes_limited(resp, max_bytes)
+            .await
+            .ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    };
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
+}
+
+async fn fetch_forward_media_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    if !is_safe_external_url(url) {
+        return None;
+    }
+    fetch_bounded_ok_bytes(client, url, max_bytes, timeout).await
+}
+
+const ZALO_EMOTICON_SLASH: &[(&str, &str)] = &[
+    ("/-showlove", "😘"),
+    ("/-coffee", "☕"),
+    ("/-strong", "👍"),
+    ("/-thanks", "🙏"),
+    ("/-break", "💔"),
+    ("/-heart", "❤️"),
+    ("/-loveu", "🤟"),
+    ("/-punch", "👊"),
+    ("/-share", "🤝"),
+    ("/-beer", "🍺"),
+    ("/-bome", "💣"),
+    ("/-cake", "🎂"),
+    ("/-fade", "🥀"),
+    ("/-flag", "🇻🇳"),
+    ("/-rose", "🌹"),
+    ("/-shit", "💩"),
+    ("/-weak", "👎"),
+    ("/-bad", "👎"),
+    ("/-bd", "🔪"),
+    ("/-li", "⚡"),
+    ("/-no", "☝️"),
+    ("/-ok", "👌"),
+    ("/-v", "✌️"),
+];
+
+const ZALO_EMOTICON_SEMI: &[(&str, &str)] = &[
+    (";-)", "😉"),
+    (";-d", "😌"),
+    (";-x", "😣"),
+    (";-s", "😫"),
+    (";-/", "😵"),
+    (";-a", "😳"),
+    (";-!", "💀"),
+    (";xx", "🤕"),
+    (";p", "🤭"),
+    (";g", "🤪"),
+    (";f", "😤"),
+    (";d", "🤔"),
+    (";o", "😒"),
+    (";!", "😰"),
+    (";8", "😩"),
+    (";?", "🤨"),
+];
+
+const ZALO_EMOTICON_COLON: &[(&str, &str)] = &[
+    (":handclap", "👏"),
+    (":wipe", "😅"),
+    (":-bye", "👋"),
+    (":-dig", "🤭"),
+    (":--|", "😥"),
+    (":-((", "😭"),
+    (":((", "😢"),
+    (":))", "😆"),
+    (":')", "😂"),
+    (":-*", "😘"),
+    (":-l", "😒"),
+    (":-<", "😞"),
+    (":-r", "😖"),
+    (":-h", "😡"),
+    (":-f", "😵‍💫"),
+    (":-o", "🥱"),
+    (":-|", "🥵"),
+    (":d", "😀"),
+    (":>", "🤣"),
+    (":)", "🙂"),
+    (":$", "😊"),
+    (":b", "😍"),
+    (":*", "😚"),
+    (":3", "🥰"),
+    (":p", "😜"),
+    (":;", "😎"),
+    (":v", "😄"),
+    (":|", "😐"),
+    (":l", "😣"),
+    (":(", "🙁"),
+    (":!", "😱"),
+    (":q", "😩"),
+    (":o", "😮"),
+    (":x", "🤐"),
+    (":~", "🥴"),
+    (":t", "🤮"),
+    (":z", "😴"),
+    (":+", "😠"),
+];
+
+const ZALO_EMOTICON_OTHER: &[(&str, &str)] = &[
+    ("_()_", "🙏"),
+    (">-|", "😤"),
+    ("&-(", "😰"),
+    ("|-)", "😪"),
+    ("$-)", "🤑"),
+    ("--b", "😓"),
+    ("8*)", "😳"),
+    ("8-)", "😎"),
+    ("8*", "🥺"),
+    ("b-)", "😁"),
+    ("p-(", "🤕"),
+    ("x-)", "😆"),
+];
+
+fn match_zalo_emoticon_prefix(rest: &str) -> Option<(usize, &'static str)> {
+    let first = *rest.as_bytes().first()?;
+    let bucket: &[(&str, &str)] = match first {
+        b'/' => ZALO_EMOTICON_SLASH,
+        b';' => ZALO_EMOTICON_SEMI,
+        b':' => ZALO_EMOTICON_COLON,
+        b'_' | b'>' | b'&' | b'|' | b'$' | b'-' | b'8' | b'b' | b'B' | b'p' | b'P' | b'x'
+        | b'X' => ZALO_EMOTICON_OTHER,
+        _ => return None,
+    };
+    for &(code, emoji) in bucket {
+        if rest.len() >= code.len()
+            && rest.is_char_boundary(code.len())
+            && rest[..code.len()].eq_ignore_ascii_case(code)
+        {
+            return Some((code.len(), emoji));
+        }
+    }
+    None
+}
+
+fn zalo_emoticon_exact(token: &str) -> Option<&'static str> {
+    let (len, emoji) = match_zalo_emoticon_prefix(token)?;
+    (len == token.len()).then_some(emoji)
+}
+
 /// Convert Zalo reaction icon code to visual emoji.
 pub fn icon_to_emoji(icon: &str) -> &'static str {
-    match icon {
+    let trimmed = icon.trim();
+    match trimmed {
         "/-strong" => "👍",
         "/-heart" => "❤️",
         ":>" => "😆",
         ":o" => "😮",
-        ":-((" | ":-(( " => "😢",
+        ":-((" => "😢",
         ":-h" => "😠",
-        _ => "❤️",
+        "" => "👍",
+        other => zalo_emoticon_exact(other).unwrap_or("❤️"),
     }
 }
 
-/// Replace Zalo `/-code` emoticon tokens in message text with emoji for display
-/// (e.g. the quick "like" button sends the text `/-strong`). Only whole whitespace-separated
-/// tokens with a known code are replaced; unknown codes and all other text stay as typed.
-pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
-    fn emoji_for(token: &str) -> Option<&'static str> {
-        Some(match token {
-            "/-strong" => "👍",
-            "/-weak" => "👎",
-            "/-heart" => "❤️",
-            "/-break" => "💔",
-            "/-ok" => "👌",
-            "/-v" => "✌️",
-            "/-rose" => "🌹",
-            _ => return None,
-        })
+fn has_valid_emoticon_boundaries(text: &str, start: usize, len: usize, just_matched: bool) -> bool {
+    let left_ok = start == 0
+        || just_matched
+        || text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '(' | '[' | '{' | '"' | '\'' | ',' | '!' | '?' | '«' | '“' | '‘'
+                    )
+            });
+    if !left_ok {
+        return false;
     }
-    if !text.contains("/-") {
+    let end = start + len;
+    let code = &text[start..end];
+    let next_ch = text[end..].chars().next();
+    if let Some(nc) = next_ch {
+        if code.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric) {
+            if nc.is_alphanumeric() || nc == '_' {
+                return false;
+            }
+            if code.as_bytes().last().is_some_and(u8::is_ascii_digit) && nc == '.' {
+                return false;
+            }
+        }
+        if code.starts_with("/-") && nc == '/' && !text[end..].starts_with("/-") {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_url_token_len(rest: &str) -> Option<usize> {
+    const SCHEMES: [&str; 7] = [
+        "https://",
+        "http://",
+        "ftp://",
+        "file://",
+        "content://",
+        "zalo://",
+        "mailto:",
+    ];
+    let matched = SCHEMES.iter().any(|scheme| {
+        rest.len() >= scheme.len()
+            && rest.is_char_boundary(scheme.len())
+            && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
+    });
+    if !matched {
+        return None;
+    }
+    Some(
+        rest.find(char::is_whitespace)
+            .unwrap_or(rest.len()),
+    )
+}
+
+/// Replace Zalo classic emoticon shortcodes (`;-!`, `:))`, `/-heart`, etc.) with Unicode emoji
+/// for display, supporting concatenated sequences while leaving code blocks, inline code, URLs,
+/// file paths, timestamps, and identifiers untouched.
+pub fn text_emoticons_to_emoji(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_empty() {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut changed = false;
-    let mut convert_words = |segment: &str, out: &mut String| {
-        // `split_inclusive` keeps each separator so spacing and line breaks are preserved.
-        for piece in segment.split_inclusive(char::is_whitespace) {
-            let token = piece.trim_end_matches(char::is_whitespace);
-            match emoji_for(token) {
-                Some(emoji) => {
-                    out.push_str(emoji);
-                    out.push_str(&piece[token.len()..]);
-                    changed = true;
-                }
-                None => out.push_str(piece),
-            }
-        }
-    };
-    // Code is left verbatim so a code block's Copy button returns the original text:
-    // skip fenced ``` blocks and `inline code` spans.
-    let mut in_fence = false;
-    for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            out.push_str(line);
-            continue;
-        }
-        if in_fence {
-            out.push_str(line);
-            continue;
-        }
-        for (i, segment) in line.split('`').enumerate() {
-            if i > 0 {
-                out.push('`');
-            }
-            if i % 2 == 1 {
-                out.push_str(segment);
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
+    let mut just_matched = false;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        if rest.starts_with("```") {
+            let search_from = i + 3;
+            let next_i = if let Some(rel) = text[search_from..].find("```") {
+                search_from + rel + 3
             } else {
-                convert_words(segment, &mut out);
+                text.len()
+            };
+            i = next_i;
+            just_matched = false;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let after_tick = &text[i + 1..];
+            let line_end = after_tick.find('\n').unwrap_or(after_tick.len());
+            if let Some(close_rel) = after_tick[..line_end].find('`') {
+                i = i + 1 + close_rel + 1;
+                just_matched = false;
+                continue;
             }
         }
+        if let Some(url_len) = scan_url_token_len(rest) {
+            i += url_len;
+            just_matched = false;
+            continue;
+        }
+        if let Some((len, emoji)) = match_zalo_emoticon_prefix(rest) {
+            if has_valid_emoticon_boundaries(text, i, len, just_matched) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[flushed..i]);
+                buf.push_str(emoji);
+                i += len;
+                flushed = i;
+                just_matched = true;
+                continue;
+            }
+        }
+        let step = rest.chars().next().map_or(1, char::len_utf8);
+        i += step;
+        just_matched = false;
     }
-    if changed {
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[flushed..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
     }
 }
 
@@ -7624,6 +6951,47 @@ impl PollState {
     }
 }
 
+fn cloud_conv_identity(s: &Session, conv_id: &str) -> Result<(String, bool)> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let clean_id = conv_id
+        .trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G')
+        .to_string();
+    let is_send2me = s
+        .login
+        .as_ref()
+        .map(|l| !l.send2me_id.is_empty() && l.send2me_id == clean_id)
+        .unwrap_or(false);
+    Ok((clean_id, is_send2me))
+}
+
+async fn decode_cloud_messages_response(s: &Session, resp: Value) -> Result<Value> {
+    let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = dec
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(crate::session::SessionError::new(code, msg).into());
+        }
+    }
+    if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
+        let trimmed = d_str.trim();
+        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            if let Ok(parsed_data) = serde_json::from_str::<Value>(trimmed) {
+                dec["data"] = parsed_data;
+            }
+        }
+    }
+    Ok(dec)
+}
+
 /// Fetch cloud message history (`getCM` in `sync-v2-sub-worker.b7bec208c4c8f73e09f8.js:14595433`, cmd `12506` / `12507`).
 ///
 /// [O] Observed in module `1EWQ` (`sync-v2-sub-worker.js:1545933`):
@@ -7636,18 +7004,7 @@ pub async fn get_cloud_messages(
     is_old: bool,
     count: u32,
 ) -> Result<Value> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    let clean_id = conv_id
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G');
-    let is_send2me = s
-        .login
-        .as_ref()
-        .map(|l| !l.send2me_id.is_empty() && l.send2me_id == clean_id)
-        .unwrap_or(false);
+    let (clean_id, is_send2me) = cloud_conv_identity(s, conv_id)?;
     let mut map = serde_json::Map::new();
     map.insert("groupId".into(), json!(clean_id));
     map.insert(
@@ -7673,29 +7030,50 @@ pub async fn get_cloud_messages(
     } else {
         "/api/cm/getrecentv2"
     };
-    let host = if s.domains.cloud_msg.is_empty() {
-        "https://tt-group-cm.api.zaloapp.com"
-    } else {
-        &s.domains.cloud_msg
-    };
-    let url = format!(
-        "{}{ep}?{}&params={params}&nretry=0",
-        host.trim_end_matches('/'),
+    let path_and_query = format!("{ep}?{}&params={params}&nretry=0", s.common_params());
+    let resp = s
+        .get_endpoint("group_cloud_message", &path_and_query)
+        .await?;
+    decode_cloud_messages_response(s, resp).await
+}
+
+/// Fetch a targeted cloud message window around `global_msg_id` (`/api/cm/rgetv2`, cmd `12508`).
+pub async fn get_cloud_messages_jump(
+    s: &Session,
+    conv_id: &str,
+    global_msg_id: &str,
+    msg_jump: bool,
+    count: u32,
+) -> Result<Value> {
+    let (clean_id, is_send2me) = cloud_conv_identity(s, conv_id)?;
+    let mut map = serde_json::Map::new();
+    map.insert("groupId".into(), json!(clean_id));
+    map.insert(
+        "globalMsgId".into(),
+        json!(if global_msg_id.is_empty() || global_msg_id == "0" {
+            "9223372036854775808"
+        } else {
+            global_msg_id
+        }),
+    );
+    map.insert("count".into(), json!(count));
+    map.insert("msgJump".into(), json!(if msg_jump { 1 } else { 0 }));
+    map.insert("msgIds".into(), json!([]));
+    if is_send2me {
+        map.insert("isOA".into(), json!(1));
+    }
+    map.insert("src".into(), json!(-1));
+
+    let body = Value::Object(map);
+    let params = s.encoded_params(&body)?;
+    let path_and_query = format!(
+        "/api/cm/rgetv2?{}&params={params}&nretry=0",
         s.common_params()
     );
-    let resp = s.get(&url).await?;
-    let mut dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    if let Some(d_str) = dec.get("data").and_then(Value::as_str) {
-        let trimmed = d_str.trim();
-        if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-        {
-            if let Ok(parsed_data) = serde_json::from_str::<Value>(trimmed) {
-                dec["data"] = parsed_data;
-            }
-        }
-    }
-    Ok(dec)
+    let resp = s
+        .get_endpoint("group_cloud_message", &path_and_query)
+        .await?;
+    decode_cloud_messages_response(s, resp).await
 }
 
 /// Extract `(has_more, is_old, last_msg_id)` from a `/api/cm/getrecentv2` or `/api/cm/getoldv2` response.
@@ -8009,11 +7387,30 @@ fn normalize_msg_type(it: &Value) -> String {
         .get("msgType")
         .or_else(|| it.get("messageType"))
         .or_else(|| it.get("type"));
+    let is_archive = it.get("meta").is_some();
+    if is_archive {
+        let code = raw.and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        });
+        if let Some(code) = code {
+            return match code {
+                0 => "webchat".into(),
+                20 => "chat.system".into(),
+                26 => "group.poll".into(),
+                36 => "chat.undo".into(),
+                _ => crate::message_model::MessageKind::archive_wire_name(code)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| code.to_string()),
+            };
+        }
+    }
     match raw {
         Some(Value::String(s)) => s.to_ascii_lowercase(),
         Some(Value::Number(n)) => match n.as_i64() {
             Some(1) => "chat.text".into(),
-            Some(2) | Some(11) => "chat.photo".into(),
+            Some(2) | Some(11) | Some(32) => "chat.photo".into(),
             Some(3) => "chat.voice".into(),
             Some(4) | Some(5) | Some(13) => "chat.sticker".into(),
             Some(6) => "chat.contact".into(),
@@ -8023,6 +7420,7 @@ fn normalize_msg_type(it: &Value) -> String {
             Some(18) => "chat.video".into(),
             Some(19) => "chat.file".into(),
             Some(20) | Some(31) => "chat.undo".into(),
+            Some(22) | Some(46) => "share.file".into(),
             Some(25) => "chat.ecard".into(),
             Some(53) => "chat.webcontent.v2".into(),
             _ => n.to_string(),
@@ -8078,94 +7476,6 @@ fn extract_sticker_info(v: &Value) -> Option<(u64, u64, u32)> {
     }
 }
 
-/// Check whether `url` points to an image asset (Zalo photo CDN, local photo, or direct image URL, #72).
-pub fn is_zalo_photo_cdn_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
-    if (!u.starts_with("http://") && !u.starts_with("https://") && !u.starts_with("local://"))
-        || u.contains("/renewmedia")
-    {
-        return false;
-    }
-    let path_part = u.split('?').next().unwrap_or(&u);
-    if [
-        ".doc", ".docx", ".pdf", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".7z", ".tar",
-        ".gz", ".txt", ".csv", ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".m4a", ".wav", ".exe",
-        ".dmg", ".apk",
-    ]
-    .iter()
-    .any(|ext| path_part.ends_with(ext))
-    {
-        return false;
-    }
-    // Direct image file extensions anywhere (kể cả jxl/heic/avif Zalo dùng, #118)
-    if [
-        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".jfif", ".tif", ".tiff",
-        ".tga", ".qoi", ".jxl", ".heic", ".heif", ".avif", ".svg",
-    ]
-    .iter()
-    .any(|ext| path_part.ends_with(ext))
-    {
-        return true;
-    }
-    u.contains("photo-stal")
-        || u.contains("photo-zmp")
-        || u.contains("photo-aka")
-        || u.contains("photo-link-talk")
-        || u.contains("res-zalo")
-        || u.contains("zpsocial")
-        || ((u.contains("zdn.vn") || u.contains("zadn.vn"))
-            && (path_part.contains("/jpg/")
-                || path_part.contains("/png/")
-                || path_part.contains("/webp/")
-                || path_part.contains("/gif/")
-                || path_part.contains("/gr/")
-                || path_part.contains("/no/")
-                || path_part.contains("/jxl/")
-                || u.contains("zpcloud")
-                || u.contains("zpg-r")
-                || u.contains("zfcloud")))
-}
-
-/// Check that a remote URL does not target loopback, private RFC1918, or link-local destinations.
-pub fn is_safe_external_image_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    let without_scheme = if let Some(rest) = lower.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        rest
-    } else {
-        return false;
-    };
-    let host = without_scheme
-        .split(&['/', '?', ':', '#'][..])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "::1"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || (host.starts_with("172.") && {
-            let parts: Vec<&str> = host.split('.').collect();
-            parts
-                .get(1)
-                .and_then(|p| p.parse::<u8>().ok())
-                .map(|b| (16..=31).contains(&b))
-                .unwrap_or(false)
-        })
-    {
-        return false;
-    }
-    true
-}
-
 /// Strip a trailing formatted file-size suffix such as `" (183.1 KB)"` or `" (1.4 MB)"`,
 /// while keeping genuine parenthesized filename suffixes like `"report (final).pdf"` or `"photo (2).jpg"`.
 fn strip_trailing_size_suffix(s: &str) -> &str {
@@ -8211,6 +7521,160 @@ pub fn attachment_file_extension(file_name: &str) -> String {
     ext.to_ascii_lowercase()
 }
 
+/// Return `true` when message text starts with Zalo's localized `[Hình ảnh]` or English `[Photo]` tag.
+pub fn is_photo_prefix_text(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    t.strip_prefix("[Hình ảnh]")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || t.strip_prefix("[Photo]")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// Strip Zalo's `[Hình ảnh]` or `[Photo]` prefix tag and trim whitespace.
+pub fn strip_photo_prefix_tag(s: &str) -> &str {
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    t.strip_prefix("[Hình ảnh]")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        .or_else(|| {
+            t.strip_prefix("[Photo]")
+                .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+        .map(str::trim)
+        .unwrap_or(t)
+}
+
+/// Return `true` when `s` is a phone/device-local content or filesystem URI (never fetchable from PC).
+pub fn is_device_local_media_uri(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    [
+        "content://",
+        "file://",
+        "/storage/emulated/",
+        "/sdcard/",
+        "/data/user/",
+        "/data/data/",
+        "/var/mobile/",
+        "ph://",
+        "assets-library://",
+    ]
+    .iter()
+    .any(|pfx| lower.starts_with(pfx))
+}
+
+/// Return `true` when `s` is a device-local media URI that refers to an image gallery asset.
+pub fn is_device_local_image_uri(s: &str) -> bool {
+    if !is_device_local_media_uri(s) {
+        return false;
+    }
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    let lower = t.to_ascii_lowercase();
+    let clean = lower.split(['?', '#']).next().unwrap_or(&lower);
+    lower.starts_with("ph://")
+        || lower.contains("/images/")
+        || lower.contains("image%")
+        || lower.contains("media/external/images")
+        || lower.contains("/dcim/")
+        || lower.contains("/pictures/")
+        || lower.contains("/screenshots/")
+        || [
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif", ".jxl",
+            ".tif", ".tiff",
+        ]
+        .iter()
+        .any(|ext| clean.ends_with(ext))
+}
+
+/// Return `true` when a photo/file/video message has no usable URL, thumbnail, or local path yet.
+pub fn is_unhydrated_media_stub(msg: &ChatMessage) -> bool {
+    let trimmed = msg.text.trim();
+    if trimmed == "[Tin nhắn đã thu hồi]"
+        || trimmed == VANISH_EXPIRED_TEXT
+        || (msg.is_outgoing && trimmed.starts_with("[Đã thu hồi]"))
+    {
+        return false;
+    }
+    let is_usable_remote =
+        |u: &str| !u.trim().is_empty() && !is_device_local_media_uri(u);
+    let has_any_ref = msg.link_url.as_deref().is_some_and(is_usable_remote)
+        || msg.link_thumb.as_deref().is_some_and(is_usable_remote)
+        || msg
+            .photo_original_url
+            .as_deref()
+            .is_some_and(is_usable_remote)
+        || msg
+            .local_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && !is_device_local_media_uri(p));
+    if has_any_ref {
+        return false;
+    }
+    matches!(
+        msg.kind,
+        crate::message_model::MessageKind::Photo
+            | crate::message_model::MessageKind::File
+            | crate::message_model::MessageKind::Video
+    ) || matches!(
+        msg.link_src.as_deref(),
+        Some("Hình ảnh Zalo" | "Tập tin Zalo" | "Video Zalo")
+    ) || is_photo_prefix_text(&msg.text)
+        || is_file_prefix_text(&msg.text)
+        || is_device_local_media_uri(trimmed)
+}
+
+/// Return `true` when message text starts with Zalo's localized `[Tập tin]` or English `[File]` tag.
+pub fn is_file_prefix_text(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    t == "[Tập tin]"
+        || t.starts_with("[Tập tin]")
+        || t == "[File]"
+        || t.starts_with("[File] ")
+}
+
+/// Strip Zalo's `[Tập tin]`, `[File]`, or `[Chia sẻ]` prefix tag and trim whitespace.
+pub fn strip_file_prefix_tag(s: &str) -> &str {
+    let t = s.trim();
+    let t = t.strip_prefix("[Đã thu hồi]").map(str::trim).unwrap_or(t);
+    t.strip_prefix("[Tập tin]")
+        .or_else(|| t.strip_prefix("[File] "))
+        .or_else(|| (t == "[File]").then_some(""))
+        .or_else(|| t.strip_prefix("[Chia sẻ]"))
+        .map(str::trim)
+        .unwrap_or(t)
+}
+
+/// Parse a non-zero file size (`fileSize`, `totalSize`, `size`) from a JSON payload or its `params`.
+pub(crate) fn extract_file_size_from_value(v: &Value) -> Option<u64> {
+    fn from_num_val(val: &Value) -> Option<u64> {
+        match val {
+            Value::Number(n) => n.as_u64().filter(|&b| b > 0),
+            Value::String(s) => s.trim().parse::<u64>().ok().filter(|&b| b > 0),
+            _ => None,
+        }
+    }
+    for key in ["fileSize", "totalSize", "size", "file_size"] {
+        if let Some(sz) = v.get(key).and_then(from_num_val) {
+            return Some(sz);
+        }
+    }
+    if let Some(p_val) = v.get("params").and_then(parse_embedded_json) {
+        for key in ["fileSize", "totalSize", "size", "file_size"] {
+            if let Some(sz) = p_val.get(key).and_then(from_num_val) {
+                return Some(sz);
+            }
+        }
+    }
+    None
+}
+
 /// Sanitize and resolve the original sender filename for a Zalo file attachment (#74),
 /// ensuring `/renewMedia` URLs never overwrite the sender's real filename.
 pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) -> String {
@@ -8224,18 +7688,18 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
             && !t.starts_with("renewmedia.")
             && !matches!(
                 t,
-                "[Tập tin]" | "[Chia sẻ]" | "[Hình ảnh]" | "[Video]" | "[Tin nhắn]"
+                "[Tập tin]"
+                    | "[File]"
+                    | "[Chia sẻ]"
+                    | "[Hình ảnh]"
+                    | "[Photo]"
+                    | "[Video]"
+                    | "[Tin nhắn]"
             )
     };
 
     fn strip_prefix_tag(s: &str) -> &str {
-        let t = s.trim();
-        let stripped = t
-            .strip_prefix("[Tập tin]")
-            .or_else(|| t.strip_prefix("[Chia sẻ]"))
-            .map(str::trim)
-            .unwrap_or(t);
-        strip_trailing_size_suffix(stripped)
+        strip_trailing_size_suffix(strip_file_prefix_tag(s))
     }
 
     let raw_candidate = title
@@ -8274,7 +7738,7 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
     if trimmed.is_empty() {
         "tap_tin_zalo".to_string()
     } else {
-        trimmed.to_string()
+        crate::storage_manager::sanitize_windows_reserved_name(trimmed)
     }
 }
 
@@ -8307,31 +7771,58 @@ fn extract_link_info(
             (None, None, None, None, None)
         }
         Value::Object(o) => {
-            // href là chính, nhưng nhiều payload ảnh/video chỉ có normalUrl/hdUrl/oriUrl/url/videoUrl
-            // hoặc mỗi thumb (#118) — fallback theo thứ tự để không mất URL.
+            let p_json_opt = o.get("params").and_then(parse_embedded_json);
             let href = [
-                "href", "normalUrl", "hdUrl", "oriUrl", "url", "videoUrl", "playUrl", "thumb",
-                "hd",
+                "href", "fileUrl", "fUrl", "normalUrl", "hdUrl", "oriUrl", "rawUrl", "url",
+                "videoUrl", "playUrl",
             ]
             .iter()
             .filter_map(|k| o.get(*k).and_then(Value::as_str))
             .map(str::trim)
-            .find(|h| {
-                !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://"))
+            .find(|h| !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://")))
+            .or_else(|| {
+                p_json_opt.as_ref().and_then(|pj| {
+                    [
+                        "hd", "hdUrl", "href", "fileUrl", "fUrl", "normalUrl", "oriUrl", "rawUrl",
+                        "url", "thumbUrl", "thumb",
+                    ]
+                    .iter()
+                    .filter_map(|k| pj.get(*k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .find(|h| {
+                        !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://"))
+                    })
+                })
+            })
+            .or_else(|| {
+                ["thumb", "thumbUrl", "hd", "video_thumb"]
+                    .iter()
+                    .filter_map(|k| o.get(*k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .find(|h| {
+                        !h.is_empty() && (h.starts_with("http://") || h.starts_with("https://"))
+                    })
             })
             .map(str::to_string);
             let Some(url) = href else {
                 return (None, None, None, None, None);
             };
-            let thumb = o
-                .get("thumb")
-                .or_else(|| o.get("hd"))
-                .or_else(|| o.get("thumbUrl"))
-                .or_else(|| o.get("video_thumb"))
-                .and_then(Value::as_str)
+            let thumb = ["thumb", "thumbUrl", "video_thumb", "hd"]
+                .iter()
+                .filter_map(|k| o.get(*k).and_then(Value::as_str))
                 .map(str::trim)
-                .filter(|t| {
-                    !t.is_empty() && (t.starts_with("http://") || t.starts_with("https://"))
+                .find(|t| !t.is_empty() && (t.starts_with("http://") || t.starts_with("https://")))
+                .or_else(|| {
+                    p_json_opt.as_ref().and_then(|pj| {
+                        ["thumb", "thumbUrl", "hd"]
+                            .iter()
+                            .filter_map(|k| pj.get(*k).and_then(Value::as_str))
+                            .map(str::trim)
+                            .find(|t| {
+                                !t.is_empty()
+                                    && (t.starts_with("http://") || t.starts_with("https://"))
+                            })
+                    })
                 })
                 .map(str::to_string);
             let mut title = o
@@ -8367,41 +7858,39 @@ fn extract_link_info(
                 || url.to_ascii_lowercase().contains("/video/")
                 || file_ext.as_deref().is_some_and(is_video_file_extension);
 
-            if let Some(params_str) = o.get("params").and_then(Value::as_str) {
-                if let Ok(p_json) = serde_json::from_str::<Value>(params_str.trim()) {
-                    if title.is_none() {
-                        title = p_json
-                            .get("fileName")
-                            .or_else(|| p_json.get("mediaTitle"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                    if file_ext.is_none() {
-                        file_ext = p_json
-                            .get("fileExt")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().trim_start_matches('.').to_string())
-                            .filter(|s| !s.is_empty());
-                    }
-                    if p_json.get("video_width").is_some() || p_json.get("video_height").is_some() {
-                        is_video = true;
-                    }
-                    has_duration |= p_json.get("duration").is_some();
-                    if p_json.get("fileExt").is_some()
-                        || p_json.get("fileSize").is_some()
-                        || p_json.get("checksum").is_some()
-                    {
-                        has_file_params = true;
-                    }
-                    src = p_json
-                        .get("src")
+            if let Some(p_json) = p_json_opt {
+                if title.is_none() {
+                    title = p_json
+                        .get("fileName")
+                        .or_else(|| p_json.get("mediaTitle"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                 }
+                if file_ext.is_none() {
+                    file_ext = p_json
+                        .get("fileExt")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('.').to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if p_json.get("video_width").is_some() || p_json.get("video_height").is_some() {
+                    is_video = true;
+                }
+                has_duration |= p_json.get("duration").is_some();
+                if p_json.get("fileExt").is_some()
+                    || p_json.get("fileSize").is_some()
+                    || p_json.get("checksum").is_some()
+                {
+                    has_file_params = true;
+                }
+                src = p_json
+                    .get("src")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
             }
             let title_ext = title
                 .as_deref()
@@ -8431,9 +7920,6 @@ fn extract_link_info(
             }
             if is_video {
                 src = Some("Video Zalo".to_string());
-                if file_ext.is_none() {
-                    file_ext = Some("mp4".to_string());
-                }
                 if title.is_none()
                     || title
                         .as_deref()
@@ -8459,6 +7945,124 @@ fn extract_link_info(
         }
         _ => (None, None, None, None, None),
     }
+}
+
+fn extract_photo_original_url(
+    v: &Value,
+    resolved_url: Option<&str>,
+    resolved_thumb: Option<&str>,
+) -> Option<String> {
+    let parsed = parse_embedded_json(v)?;
+    let obj = parsed.as_object()?;
+    let params = obj.get("params").and_then(parse_embedded_json);
+    let candidates = [
+        params
+            .as_ref()
+            .and_then(|p| p.get("hd").or_else(|| p.get("hdUrl")))
+            .and_then(Value::as_str),
+        obj.get("hdUrl").or_else(|| obj.get("hd")).and_then(Value::as_str),
+        obj.get("oriUrl").and_then(Value::as_str),
+        obj.get("href").and_then(Value::as_str),
+    ];
+    let out = candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|u| {
+            !u.is_empty()
+                && Some(*u) != resolved_url
+                && Some(*u) != resolved_thumb
+                && is_authoritative_photo_url(u)
+        })
+        .map(str::to_string);
+    out
+}
+
+#[derive(Default)]
+struct MetaAttachmentExtract {
+    link_url: Option<String>,
+    link_title: Option<String>,
+    link_desc: Option<String>,
+    link_thumb: Option<String>,
+    link_src: Option<String>,
+    photo_original_url: Option<String>,
+    sticker_meta: Option<(u64, u64, u32)>,
+    file_size: Option<u64>,
+    media_group: Option<MediaGroupLayout>,
+    media_size: Option<[u32; 2]>,
+    video_size: Option<[u32; 2]>,
+    voice_params: Option<Value>,
+}
+
+fn extract_meta_attachments_link_info(it: &Value) -> MetaAttachmentExtract {
+    let mut out = MetaAttachmentExtract::default();
+    let list_val = it
+        .get("meta")
+        .and_then(parse_embedded_json)
+        .and_then(|m| m.get("attachsList").and_then(parse_embedded_json))
+        .or_else(|| it.get("attachsList").and_then(parse_embedded_json))
+        .or_else(|| it.get("attaches").and_then(parse_embedded_json));
+    let Some(arr) = list_val.as_ref().and_then(Value::as_array) else {
+        return out;
+    };
+    for att in arr {
+        if out.sticker_meta.is_none() {
+            out.sticker_meta = extract_sticker_info(att);
+        }
+        let (u, t, d, th, src) = extract_link_info(att);
+        if out.link_url.is_none() {
+            out.link_url = u;
+        }
+        if out.link_title.is_none() {
+            out.link_title = t;
+        }
+        if out.link_desc.is_none() {
+            out.link_desc = d;
+        }
+        if out.link_thumb.is_none() {
+            out.link_thumb = th;
+        }
+        if out.link_src.is_none() {
+            out.link_src = src;
+        }
+        if out.photo_original_url.is_none() {
+            out.photo_original_url = extract_photo_original_url(
+                att,
+                out.link_url.as_deref(),
+                out.link_thumb.as_deref(),
+            );
+        }
+        if out.file_size.is_none() {
+            out.file_size = extract_file_size_from_value(att);
+        }
+        if out.media_group.is_none() {
+            out.media_group = MediaGroupLayout::from_content(att);
+        }
+        if out.media_size.is_none() {
+            out.media_size = photo_size_from_content(att);
+        }
+        if out.video_size.is_none() {
+            out.video_size = video_size_from_content(att);
+        }
+        if out.voice_params.is_none() {
+            if let Some(mut p) = att.get("params").and_then(parse_embedded_json) {
+                if p.get("m4a").is_some()
+                    || p.get("voice").is_some()
+                    || p.get("waveform").is_some()
+                {
+                    if let Some(obj) = p.as_object_mut() {
+                        if obj.get("href").is_none() {
+                            if let Some(h) = att.get("href").and_then(Value::as_str) {
+                                obj.insert("href".into(), Value::String(h.to_string()));
+                            }
+                        }
+                    }
+                    out.voice_params = Some(p);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_embedded_json(v: &Value) -> Option<Value> {
@@ -8698,23 +8302,6 @@ fn decode_zinstant_data_payload(raw: &Value) -> Option<Value> {
         }
     }
     None
-}
-
-/// True when `url` is an HTTPS URL hosted directly on Zalo's `zadn.vn` CDN.
-pub fn is_allowed_zinstant_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return false;
-    };
-    if rest.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
-    host == "zadn.vn" || host.ends_with(".zadn.vn")
 }
 
 /// Extract structured OA / MiniApp / ZInstant / ECard rich card metadata from a Zalo wire payload.
@@ -9281,16 +8868,41 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     {
         sticker_meta = extract_sticker_info(it);
     }
-    let (link_url, mut link_title, link_desc, mut link_thumb, mut link_src) = raw_content_val
-        .map(extract_link_info)
-        .unwrap_or((None, None, None, None, None));
+    let (mut link_url, mut link_title, mut link_desc, mut link_thumb, mut link_src) =
+        raw_content_val
+            .map(extract_link_info)
+            .unwrap_or((None, None, None, None, None));
+    let mut photo_original_url = raw_content_val.and_then(|rv| {
+        extract_photo_original_url(rv, link_url.as_deref(), link_thumb.as_deref())
+    });
+    let meta_att = extract_meta_attachments_link_info(it);
+    if sticker_meta.is_none() {
+        sticker_meta = meta_att.sticker_meta;
+    }
+    if link_url.is_none() {
+        link_url = meta_att.link_url;
+    }
+    if link_title.is_none() {
+        link_title = meta_att.link_title;
+    }
+    if link_desc.is_none() {
+        link_desc = meta_att.link_desc;
+    }
+    if link_thumb.is_none() {
+        link_thumb = meta_att.link_thumb;
+    }
+    if link_src.is_none() {
+        link_src = meta_att.link_src;
+    }
+    if photo_original_url.is_none() {
+        photo_original_url = meta_att.photo_original_url;
+    }
 
     let mut content = raw_content_val
         .and_then(extract_content_text)
         .unwrap_or_default();
 
-    // Voice & Video ưu tiên trước file: params voice/video có fileSize khiến extract_link_info
-    // gán nhầm "Tập tin Zalo" (tin thoại/video hiện thành [Tập tin] token).
+    /* Voice & Video take precedence over file: params with fileSize must not mislabel them. */
     let is_voice_msg = matches!(msg_type.as_str(), "chat.voice" | "voice" | "3");
     if is_voice_msg {
         link_src = Some("Thoại Zalo".to_string());
@@ -9298,7 +8910,11 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let is_video_msg = !is_voice_msg
         && (matches!(
             msg_type.as_str(),
-            "chat.video" | "video" | "18" | "chat.video.msg"
+            "chat.video"
+                | "video"
+                | "18"
+                | "chat.video.msg"
+                | "chat.video.live.msg"
         ) || link_src.as_deref() == Some("Video Zalo")
             || raw_content_val.and_then(|v| v.get("videoUrl")).is_some()
             || link_url.as_deref().is_some_and(|u| {
@@ -9315,8 +8931,22 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     if is_video_msg {
         link_src = Some("Video Zalo".to_string());
     }
-    let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let oa_card = if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+    let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo");
+    let is_explicit_photo_type = matches!(
+        msg_type.as_str(),
+        "chat.photo" | "photo" | "2" | "11" | "32"
+    );
+    let is_explicit_file_type = matches!(
+        msg_type.as_str(),
+        "chat.file" | "file" | "19" | "share.file"
+    );
+    let oa_card = if !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && !is_explicit_photo_type
+        && !is_explicit_file_type
+        && sticker_meta.is_none()
+    {
         extract_oa_rich_card(&msg_type, raw_content_val)
     } else {
         None
@@ -9332,28 +8962,35 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             && link_src.as_deref() != Some("Hình ảnh Zalo")
             && link_src.as_deref() != Some("Tập tin Zalo")
             && link_src.as_deref() != Some("Video Zalo")
-            && !matches!(
-                msg_type.as_str(),
-                "chat.photo" | "photo" | "2" | "11" | "chat.file" | "file" | "19" | "share.file"
-            )));
+            && !is_explicit_photo_type
+            && !is_explicit_file_type
+            && !is_photo_prefix_text(&content)
+            && !is_file_prefix_text(&content)));
 
-    let is_photo_msg = !is_video_msg
+    let is_photo_msg = !is_voice_msg
+        && !is_video_msg
         && !is_link_card_msg
+        && !is_explicit_file_type
         && oa_card.is_none()
-        && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
+        && (is_explicit_photo_type
             || link_src.as_deref() == Some("Hình ảnh Zalo")
             || link_url.as_deref().is_some_and(is_zalo_photo_cdn_url)
-            || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
+            || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url)
+            || is_photo_prefix_text(&content));
     let is_file_msg = !is_voice_msg
         && !is_video_msg
         && oa_card.is_none()
-        && (matches!(
-            msg_type.as_str(),
-            "chat.file" | "file" | "19" | "share.file"
-        ) || link_src.as_deref() == Some("Tập tin Zalo")
-            || link_url
-                .as_deref()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("/renewmedia")));
+        && (is_explicit_file_type
+            || (!is_photo_msg
+                && (link_src.as_deref() == Some("Tập tin Zalo")
+                    || link_url
+                        .as_deref()
+                        .is_some_and(|u| u.to_ascii_lowercase().contains("/renewmedia"))
+                    || is_file_prefix_text(&content))));
+    let parsed_file_size = raw_content_val
+        .and_then(extract_file_size_from_value)
+        .or(meta_att.file_size)
+        .or_else(|| extract_file_size_from_value(it));
 
     if is_video_msg && sticker_meta.is_none() {
         link_src = Some("Video Zalo".to_string());
@@ -9379,6 +9016,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
     } else if is_photo_msg && !is_file_msg && sticker_meta.is_none() {
         link_src = Some("Hình ảnh Zalo".to_string());
+        if link_url.is_none() {
+            link_url = link_thumb.clone();
+        }
         if link_thumb.is_none() {
             link_thumb = link_url.clone();
         }
@@ -9396,24 +9036,56 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
     } else if is_file_msg && sticker_meta.is_none() {
         link_src = Some("Tập tin Zalo".to_string());
-        if link_url.is_some() || link_title.is_some() {
-            let resolved_name = resolve_attachment_file_name(
-                link_title.as_deref(),
-                &content,
-                link_url.as_deref().unwrap_or_default(),
-            );
-            if link_title.is_none()
-                || link_title
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("renewmedia"))
-            {
-                link_title = Some(resolved_name.clone());
+        if link_title.is_none() {
+            if let Some(rc) = raw_content_val.and_then(parse_embedded_json) {
+                link_title = rc
+                    .get("fileName")
+                    .or_else(|| rc.get("name"))
+                    .or_else(|| rc.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        rc.get("params")
+                            .and_then(parse_embedded_json)
+                            .and_then(|pj| {
+                                pj.get("fileName")
+                                    .or_else(|| pj.get("mediaTitle"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
+                    });
             }
-            let final_title = link_title.as_deref().unwrap_or(&resolved_name);
-            let trimmed_c = content.trim();
-            if !trimmed_c.starts_with("[Tập tin]") {
-                content = format!("[Tập tin] {final_title}");
+        }
+        let resolved_name = resolve_attachment_file_name(
+            link_title.as_deref(),
+            &content,
+            link_url.as_deref().unwrap_or_default(),
+        );
+        let title_needs_clean = link_title.is_none()
+            || link_title
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("renewmedia") || is_file_prefix_text(t));
+        if resolved_name != "tap_tin_zalo" && title_needs_clean {
+            link_title = Some(resolved_name.clone());
+        }
+        let trimmed_c = content.trim();
+        let final_title = link_title.as_deref().unwrap_or(&resolved_name);
+        if resolved_name != "tap_tin_zalo" {
+            let stripped = strip_file_prefix_tag(final_title);
+            let clean_final = if stripped.is_empty() {
+                resolved_name.as_str()
+            } else {
+                stripped
+            };
+            if !trimmed_c.starts_with("[Tập tin]") || is_file_prefix_text(trimmed_c) {
+                content = format!("[Tập tin] {clean_final}");
             }
+        } else if is_file_prefix_text(trimmed_c) || trimmed_c.is_empty() {
+            content = "[Tập tin]".to_string();
         }
     }
     if is_undo_type {
@@ -9473,11 +9145,11 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             "chat.photo" | "photo" | "2" | "11" => "[Hình ảnh]".to_string(),
             "chat.voice" | "voice" | "3" => "[Tin nhắn thoại]".to_string(),
             "chat.video" | "video" | "18" => "[Video]".to_string(),
-            "chat.file" | "file" | "19" => "[Tập tin]".to_string(),
+            "chat.file" | "file" | "19" | "share.file" => "[Tập tin]".to_string(),
             "chat.location" | "location" | "17" | "24" => "[Vị trí]".to_string(),
             "chat.contact" | "contact" | "6" => "[Danh thiếp]".to_string(),
             "chat.undo" | "undo" | "20" | "31" => "[Tin nhắn đã thu hồi]".to_string(),
-            "chat.recommended" | "share.file" => "[Chia sẻ]".to_string(),
+            "chat.recommended" => "[Chia sẻ]".to_string(),
             _ => {
                 let obj = it.get("content").or_else(|| it.get("message"));
                 if let Some(o) = obj {
@@ -9548,13 +9220,13 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             .clone()
             .or_else(|| undo_client_id.clone())
             .or_else(|| {
-                ["msgId", "cliMsgId", "globalMsgId", "lastMsgId", "id"]
+                ["msgId", "cliMsgId", "globalMsgId", "globalId", "lastMsgId", "id"]
                     .iter()
                     .find_map(|key| wire_identity(it.get(*key)))
             })
             .unwrap_or_default()
     } else {
-        ["msgId", "cliMsgId", "globalMsgId", "lastMsgId", "id"]
+        ["msgId", "cliMsgId", "globalMsgId", "globalId", "lastMsgId", "id"]
             .iter()
             .find_map(|key| wire_identity(it.get(*key)))
             .unwrap_or_default()
@@ -9601,6 +9273,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
 
     let ts = it
         .get("ts")
+        .or_else(|| it.get("timestamp"))
         .or_else(|| it.get("cliMsgId"))
         .or_else(|| it.get("sendTime"))
         .or_else(|| it.get("serverTime"))
@@ -9665,22 +9338,22 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         (reacts, summaries)
     };
 
-    // Voice: giữ params (duration/waveform/m4a) vào history_source để bubble
-    // thoại hiển thị duration + waveform + nút chuyển thành chữ.
+    /* Keep voice params (duration/waveform/m4a) in history_source for playback and UI. */
     let history_source = if is_voice_msg {
-        raw_content_val.and_then(|rv| {
-            let params_str = rv.get("params").and_then(Value::as_str)?;
-            let mut params: Value = serde_json::from_str(params_str.trim()).ok()?;
-            if let Some(obj) = params.as_object_mut() {
-                // Giữ cả href để bubble biết URL gốc.
-                if obj.get("href").is_none() {
-                    if let Some(h) = rv.get("href").and_then(Value::as_str) {
-                        obj.insert("href".into(), Value::String(h.to_string()));
+        raw_content_val
+            .and_then(|rv| {
+                let params_str = rv.get("params").and_then(Value::as_str)?;
+                let mut params: Value = serde_json::from_str(params_str.trim()).ok()?;
+                if let Some(obj) = params.as_object_mut() {
+                    if obj.get("href").is_none() {
+                        if let Some(h) = rv.get("href").and_then(Value::as_str) {
+                            obj.insert("href".into(), Value::String(h.to_string()));
+                        }
                     }
                 }
-            }
-            Some(params)
-        })
+                Some(params)
+            })
+            .or(meta_att.voice_params)
     } else {
         None
     };
@@ -9773,20 +9446,28 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_title,
         link_desc,
         link_thumb,
+        photo_original_url,
         link_src,
         oa_card,
         media_group: if is_photo_msg {
-            raw_content_val.and_then(MediaGroupLayout::from_content)
+            raw_content_val
+                .and_then(MediaGroupLayout::from_content)
+                .or(meta_att.media_group)
         } else {
             None
         },
         media_size: if is_photo_msg {
-            raw_content_val.and_then(photo_size_from_content)
+            raw_content_val
+                .and_then(photo_size_from_content)
+                .or(meta_att.media_size)
         } else if is_video_msg {
-            raw_content_val.and_then(video_size_from_content)
+            raw_content_val
+                .and_then(video_size_from_content)
+                .or(meta_att.video_size)
         } else {
             None
         },
+        file_size: parsed_file_size,
         history_source,
 
         ..Default::default()
@@ -10034,7 +9715,7 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                 continue;
             }
 
-            let Some(parsed) = parse_chat_message(m_val) else {
+            let Some(mut parsed) = parse_chat_message(m_val) else {
                 continue;
             };
 
@@ -10112,7 +9793,7 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                         && !parsed.id.is_empty()
                         && !parsed.id.starts_with("out_")
                     {
-                        existing.id = parsed.id;
+                        existing.id = parsed.id.clone();
                     }
                     let is_undo_msg = parsed.text.trim() == "[Tin nhắn đã thu hồi]";
                     if parsed.ts > 0
@@ -10120,35 +9801,10 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                         && (!is_undo_msg || existing.ts == 0)
                     {
                         existing.ts = parsed.ts;
-                        existing.time = parsed.time;
+                        existing.time = parsed.time.clone();
                     }
                     apply_recall_merge(existing, &parsed.text);
-                    if existing.sticker_id.is_none() && parsed.sticker_id.is_some() {
-                        existing.sticker_id = parsed.sticker_id;
-                        existing.sticker_cate_id = parsed.sticker_cate_id;
-                        existing.sticker_type = parsed.sticker_type;
-                    }
-                    if existing.link_url.is_none() && parsed.link_url.is_some() {
-                        existing.link_url = parsed.link_url;
-                        existing.link_title = parsed.link_title;
-                        existing.link_desc = parsed.link_desc;
-                        existing.link_thumb = parsed.link_thumb;
-                        existing.link_src = parsed.link_src;
-                        if !parsed.text.is_empty()
-                            && !existing.text.starts_with("[Đã thu hồi]")
-                            && existing.text.trim() != "[Tin nhắn đã thu hồi]"
-                        {
-                            existing.text = parsed.text;
-                        }
-                    }
-                    if existing.oa_card.is_none() && parsed.oa_card.is_some() {
-                        existing.oa_card = parsed.oa_card;
-                        if existing.kind == crate::message_model::MessageKind::Text
-                            && parsed.kind != crate::message_model::MessageKind::Text
-                        {
-                            existing.kind = parsed.kind;
-                        }
-                    }
+                    backfill_incoming_media_and_card_fields(existing, &mut parsed);
                     if !parsed.reactions.is_empty() {
                         existing.reactions = parsed.reactions;
                     }
@@ -10266,7 +9922,7 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                 }
             }
         }
-        if let Some(m) = parse_chat_message(it) {
+        if let Some(mut m) = parse_chat_message(it) {
             if let Some(row) = identities.find(&thread.messages, &m) {
                 let existing = &mut thread.messages[row];
                 identities.remove(existing, row);
@@ -10280,35 +9936,10 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                 let is_undo_msg = m.text.trim() == "[Tin nhắn đã thu hồi]";
                 if m.ts > 0 && existing.ts != m.ts && (!is_undo_msg || existing.ts == 0) {
                     existing.ts = m.ts;
-                    existing.time = m.time;
+                    existing.time = m.time.clone();
                 }
                 apply_recall_merge(existing, &m.text);
-                if existing.sticker_id.is_none() && m.sticker_id.is_some() {
-                    existing.sticker_id = m.sticker_id;
-                    existing.sticker_cate_id = m.sticker_cate_id;
-                    existing.sticker_type = m.sticker_type;
-                }
-                if existing.link_url.is_none() && m.link_url.is_some() {
-                    existing.link_url = m.link_url;
-                    existing.link_title = m.link_title;
-                    existing.link_desc = m.link_desc;
-                    existing.link_thumb = m.link_thumb;
-                    existing.link_src = m.link_src;
-                    if !m.text.is_empty()
-                        && !existing.text.starts_with("[Đã thu hồi]")
-                        && existing.text.trim() != "[Tin nhắn đã thu hồi]"
-                    {
-                        existing.text = m.text;
-                    }
-                }
-                if existing.oa_card.is_none() && m.oa_card.is_some() {
-                    existing.oa_card = m.oa_card;
-                    if existing.kind == crate::message_model::MessageKind::Text
-                        && m.kind != crate::message_model::MessageKind::Text
-                    {
-                        existing.kind = m.kind;
-                    }
-                }
+                backfill_incoming_media_and_card_fields(existing, &mut m);
                 identities.insert(existing, row);
             } else {
                 identities.insert(&m, thread.messages.len());
@@ -10430,6 +10061,50 @@ pub fn is_system_or_oa_thread(thread_id: &str, thread_name: &str) -> bool {
         "thông báo ",
     ];
     PREFIXES.iter().any(|p| norm.starts_with(p))
+}
+
+/// Returns `true` when `thread` is a 1-1 conversation with a non-friend (stranger or pending
+/// friend request). Excludes groups, empty/`"0"` IDs, My Cloud / self threads, and Official
+/// Accounts or Zalo system accounts (`presentation.is_oa == Some(true)` or
+/// [`is_system_or_oa_thread`]).
+pub fn is_stranger_thread(
+    thread: &Thread,
+    friend_ids: &std::collections::HashSet<String>,
+    friends_loaded: bool,
+    my_uin: &str,
+    status_map: &std::collections::HashMap<String, FriendshipStatus>,
+) -> bool {
+    if thread.is_group {
+        return false;
+    }
+    let tid = thread.id.trim();
+    if tid.is_empty() || tid == "0" {
+        return false;
+    }
+    let self_uin = my_uin.trim();
+    if !self_uin.is_empty() && tid == self_uin {
+        return false;
+    }
+    let name_lower = thread.name.trim().to_lowercase();
+    if name_lower.contains("cloud của tôi")
+        || name_lower == "my cloud"
+        || name_lower.starts_with("my cloud (")
+    {
+        return false;
+    }
+    if thread.presentation.is_oa == Some(true) || is_system_or_oa_thread(tid, &thread.name) {
+        return false;
+    }
+    if let Some(status) = status_map.get(tid) {
+        match status {
+            FriendshipStatus::Friend => return false,
+            FriendshipStatus::Stranger
+            | FriendshipStatus::OutgoingPending
+            | FriendshipStatus::IncomingPending => return true,
+            FriendshipStatus::Unknown => {}
+        }
+    }
+    friends_loaded && !friend_ids.contains(tid)
 }
 
 /// Query `/api/friend/reqstatus` (`cmd 11430`) and return the typed `FriendshipStatus`.
@@ -11055,14 +10730,6 @@ async fn board_get_json(s: &Session, url: &str) -> Result<Value> {
     board_reject_nonzero(dec)
 }
 
-#[allow(dead_code)]
-async fn board_post_json(s: &Session, url: &str, body: &Value) -> Result<Value> {
-    let params = s.encoded_params(body)?;
-    let resp = s.post_form(url, format!("params={params}")).await?;
-    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    board_reject_nonzero(dec)
-}
-
 /// Fetch the pinned board items of a conversation, so pins made elsewhere show up here too.
 ///
 /// Zalo has two generations of this API and which one answers depends on the account/session, so
@@ -11644,43 +11311,6 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
     }
 
     (typing_events, seen_events)
-}
-
-/// Send typing indicator signal to recipient or group (`/api/message/typing` or `/api/group/typing`).
-pub async fn send_typing(s: &Session, to_id: &str, is_group: bool) -> Result<Value> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    let host = if s.domains.conversation.is_empty() {
-        "https://tt-conversation-wpa.zaloapp.com"
-    } else {
-        s.domains.conversation.trim_end_matches('/')
-    };
-    let clean_target = if is_group {
-        to_id
-            .trim_start_matches("group_")
-            .trim_start_matches('g')
-            .trim_start_matches('G')
-    } else {
-        to_id
-    };
-    let ep = if is_group {
-        "/api/group/typing"
-    } else {
-        "/api/message/typing"
-    };
-    let mut m = serde_json::Map::new();
-    m.insert("status".into(), json!(1));
-    m.insert("imei".into(), json!(s.imei));
-    if is_group {
-        m.insert("grid".into(), json!(clean_target));
-    } else {
-        m.insert("toid".into(), json!(clean_target));
-    }
-    let params = s.encoded_params(&Value::Object(m))?;
-    let url = format!("{host}{ep}?{}", s.common_params());
-    let r = s.post_form(&url, format!("params={params}")).await?;
-    Ok(s.maybe_decrypt(r, s.session_key_bytes()).await)
 }
 
 /// Send a real-time "is typing" indicator to a 1-1 contact (`cmd 11144`, `/api/message/typing`)
@@ -12750,5 +12380,451 @@ mod attachment_tests {
         assert_eq!(attachment_file_extension("README"), "");
         assert_eq!(attachment_file_extension(".gitignore"), "");
         assert_eq!(attachment_file_extension("file."), "");
+    }
+
+    #[test]
+    fn resolve_attachment_file_name_prefixes_windows_reserved_device_names() {
+        for (raw, expected) in [
+            ("CON.pdf", "_CON.pdf"),
+            ("nul.txt", "_nul.txt"),
+            ("AUX", "_AUX"),
+            ("PRN", "_PRN"),
+            ("COM1", "_COM1"),
+            ("com9.tar.gz", "_com9.tar.gz"),
+            ("LPT1.bin", "_LPT1.bin"),
+            ("LPT9.log", "_LPT9.log"),
+            ("CON.pdf (12.3 KB)", "_CON.pdf"),
+            ("aux.", "_aux"),
+            ("console.pdf", "console.pdf"),
+            ("nullify.txt", "nullify.txt"),
+        ] {
+            assert_eq!(
+                resolve_attachment_file_name(Some(raw), "", ""),
+                expected,
+                "unexpected sanitization for {raw:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ssrf_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scrape_opengraph_rejects_local_and_invalid_proxy_fail_closed() {
+        assert!(scrape_opengraph_metadata("http://127.0.0.1:1/test")
+            .await
+            .is_none());
+        assert!(scrape_opengraph_metadata_with_proxy(
+            "https://example.com/",
+            Some("ftp://invalid-proxy.example:21")
+        )
+        .await
+        .is_none());
+    }
+
+    #[test]
+    fn text_emoticons_to_emoji_converts_zalo_concatenated_and_preserves_urls_and_code() {
+        assert_eq!(text_emoticons_to_emoji(";-!;-!;-!").as_ref(), "💀💀💀");
+        assert_eq!(text_emoticons_to_emoji(":)):))").as_ref(), "😆😆");
+        assert_eq!(text_emoticons_to_emoji("/-heart/-strong").as_ref(), "❤️👍");
+        assert_eq!(
+            text_emoticons_to_emoji("Đóng tiền nha ;-! :-bye /-rose").as_ref(),
+            "Đóng tiền nha 💀 👋 🌹"
+        );
+        assert_eq!(text_emoticons_to_emoji("/-HEART :D ;-!").as_ref(), "❤️ 😀 💀");
+        assert_eq!(text_emoticons_to_emoji(":-(( :handclap _()_").as_ref(), "😭 👏 🙏");
+
+        for untouched in [
+            "https://example.com:8080/;p/:d/test?x=1&-(",
+            "content://media/external/images/media/1000004975",
+            "C:\\Users\\test\\:d",
+            "22:32",
+            "10:3",
+            "std::option::Option",
+            "--build",
+            "`;-!`",
+            "```;-!;-!```",
+        ] {
+            let res = text_emoticons_to_emoji(untouched);
+            assert!(
+                matches!(res, std::borrow::Cow::Borrowed(_)) && res.as_ref() == untouched,
+                "expected {untouched:?} to stay untouched, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_local_media_uri_helpers_and_backfill_heal_content_uris() {
+        assert!(is_device_local_image_uri(
+            "content://media/external/images/media/1000004975"
+        ));
+        assert!(!is_device_local_image_uri("https://photo-zpcloud.zdn.vn/a.jpg"));
+
+        let mut existing = ChatMessage {
+            id: "1001".to_string(),
+            text: "content://media/external/images/media/1000004975".to_string(),
+            link_url: Some("content://media/external/images/media/1000004975".to_string()),
+            is_outgoing: true,
+            ..Default::default()
+        };
+        assert!(is_unhydrated_media_stub(&existing));
+
+        let mut incoming = ChatMessage {
+            id: "1001".to_string(),
+            text: "[Hình ảnh]".to_string(),
+            kind: crate::message_model::MessageKind::Photo,
+            link_url: Some("https://photo-zpcloud.zdn.vn/hd.jpg".to_string()),
+            link_thumb: Some("https://photo-zpcloud.zdn.vn/th.jpg".to_string()),
+            link_src: Some("Hình ảnh Zalo".to_string()),
+            is_outgoing: true,
+            ..Default::default()
+        };
+        backfill_incoming_media_and_card_fields(&mut existing, &mut incoming);
+        assert_eq!(existing.kind, crate::message_model::MessageKind::Photo);
+        assert_eq!(existing.text, "[Hình ảnh]");
+        assert_eq!(
+            existing.link_url.as_deref(),
+            Some("https://photo-zpcloud.zdn.vn/hd.jpg")
+        );
+        assert_eq!(
+            existing.link_thumb.as_deref(),
+            Some("https://photo-zpcloud.zdn.vn/th.jpg")
+        );
+        assert!(!is_unhydrated_media_stub(&existing));
+    }
+
+    #[test]
+    fn sticker_catalog_url_and_gzip_decode_enforce_safety_and_limits() {
+        use std::io::Write;
+
+        assert_eq!(
+            normalize_sticker_catalog_url(None).unwrap(),
+            DEFAULT_STICKER_CATALOG_URL
+        );
+        assert_eq!(
+            normalize_sticker_catalog_url(Some("  ")).unwrap(),
+            DEFAULT_STICKER_CATALOG_URL
+        );
+        assert_eq!(
+            normalize_sticker_catalog_url(Some("http://zalo-api.zadn.vn/cat?ref=http://ok"))
+                .unwrap(),
+            "https://zalo-api.zadn.vn/cat?ref=http://ok"
+        );
+        for bad in [
+            "http://127.0.0.1:17890/cat",
+            "https://169.254.169.254/latest/meta-data/",
+            "ftp://zalo-api.zadn.vn/cat",
+            "file:///etc/passwd",
+            "https://evil.com\\.zadn.vn/cat",
+            "https://user:pass@zalo-api.zadn.vn/cat",
+        ] {
+            assert!(
+                normalize_sticker_catalog_url(Some(bad)).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+
+        let plain = r#"[{"id":1,"name":"ok"}]"#;
+        assert_eq!(
+            decode_sticker_catalog_payload(plain.as_bytes(), plain.len()).unwrap(),
+            plain
+        );
+        assert!(decode_sticker_catalog_payload(plain.as_bytes(), plain.len() - 1).is_err());
+
+        let gzip_bytes = |data: &[u8]| {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let gz_ok = gzip_bytes(plain.as_bytes());
+        assert_eq!(
+            decode_sticker_catalog_payload(&gz_ok, plain.len()).unwrap(),
+            plain
+        );
+
+        let bomb = gzip_bytes(&[b'a'; 2048]);
+        let err = decode_sticker_catalog_payload(&bomb, 512).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds 512 bytes after decompression"),
+            "unexpected error: {err}"
+        );
+
+        let utf8_over = gzip_bytes("abé".as_bytes());
+        let utf8_err = decode_sticker_catalog_payload(&utf8_over, 2).unwrap_err();
+        assert!(
+            utf8_err
+                .to_string()
+                .contains("exceeds 2 bytes after decompression"),
+            "unexpected error: {utf8_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_media_fetch_rejects_unsafe_url_http_error_oversize_and_slow_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden",
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood",
+            ];
+            for raw in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(raw.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            let (mut slow_sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = slow_sock.read(&mut req_buf).await;
+            let _ = slow_sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nhi")
+                .await;
+            let _ = slow_sock.flush().await;
+            let _ = stop_rx.await;
+        });
+
+        let session = Session::new(false, false, false).unwrap();
+        let base = format!("http://{addr}");
+        let normal_timeout = std::time::Duration::from_secs(5);
+
+        assert!(
+            fetch_forward_media_bytes(&session.http, &format!("{base}/img.jpg"), 64, normal_timeout)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_bounded_ok_bytes(&session.http, &format!("{base}/404"), 64, normal_timeout)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_bounded_ok_bytes(&session.http, &format!("{base}/403"), 64, normal_timeout)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_bounded_ok_bytes(&session.http, &format!("{base}/big"), 4, normal_timeout)
+                .await
+                .is_none()
+        );
+        assert!(
+            fetch_bounded_ok_bytes(&session.http, &format!("{base}/empty"), 64, normal_timeout)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            fetch_bounded_ok_bytes(&session.http, &format!("{base}/ok"), 4, normal_timeout)
+                .await
+                .as_deref(),
+            Some(b"good".as_slice())
+        );
+        assert!(
+            fetch_bounded_ok_bytes(
+                &session.http,
+                &format!("{base}/slow"),
+                64,
+                std::time::Duration::from_millis(150),
+            )
+            .await
+            .is_none()
+        );
+
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stranger_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    #[test]
+    fn is_stranger_thread_classifies_strangers_and_excludes_system_cloud_groups() {
+        let make_thread = |id: &str, name: &str, is_group: bool, is_oa: Option<bool>| Thread {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_group,
+            presentation: SidebarPresentation {
+                is_oa,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let my_uin = "100001";
+        let friends: HashSet<String> = ["200001".to_string(), "200002".to_string()].into();
+        let empty_friends: HashSet<String> = HashSet::new();
+        let mut statuses: HashMap<String, FriendshipStatus> = HashMap::new();
+
+        let group = make_thread("g900", "Team Chat", true, None);
+        statuses.insert("g900".into(), FriendshipStatus::Stranger);
+        assert!(!is_stranger_thread(&group, &friends, true, my_uin, &statuses));
+
+        assert!(!is_stranger_thread(
+            &make_thread("", "Blank", false, None),
+            &friends,
+            true,
+            my_uin,
+            &statuses
+        ));
+        assert!(!is_stranger_thread(
+            &make_thread("0", "Zero", false, None),
+            &friends,
+            true,
+            my_uin,
+            &statuses
+        ));
+
+        for cloud in [
+            make_thread(my_uin, "Me", false, None),
+            make_thread("send2me_99", "Cloud của tôi (Lưu trữ)", false, None),
+            make_thread("send2me_98", "Cloud của tôi", false, None),
+            make_thread("send2me_97", "My Cloud", false, None),
+            make_thread("send2me_96", "My Cloud (Storage)", false, None),
+        ] {
+            assert!(
+                !is_stranger_thread(&cloud, &friends, true, my_uin, &statuses),
+                "expected My Cloud excluded: {:?}",
+                cloud.name
+            );
+        }
+
+        for oa in [
+            make_thread("700001", "Zalo", false, None),
+            make_thread("700002", "Zalo Video", false, None),
+            make_thread("700003", "ZaloPay", false, None),
+            make_thread("oa_700004", "Random Brand", false, None),
+            make_thread("700005", "Vietcombank", false, Some(true)),
+        ] {
+            statuses.insert(oa.id.clone(), FriendshipStatus::Stranger);
+            assert!(
+                !is_stranger_thread(&oa, &friends, true, my_uin, &statuses),
+                "expected OA/system excluded: {:?}",
+                oa.name
+            );
+        }
+
+        let friend = make_thread("200001", "Alice", false, Some(false));
+        assert!(!is_stranger_thread(&friend, &friends, true, my_uin, &statuses));
+
+        let stranger = make_thread("300001", "Bob", false, Some(false));
+        assert!(!is_stranger_thread(&stranger, &friends, false, my_uin, &statuses));
+        assert!(!is_stranger_thread(&stranger, &empty_friends, false, my_uin, &statuses));
+        assert!(is_stranger_thread(&stranger, &empty_friends, true, my_uin, &statuses));
+        assert!(is_stranger_thread(&stranger, &friends, true, my_uin, &statuses));
+
+        assert!(!is_stranger_thread(&group, &empty_friends, true, my_uin, &statuses));
+        assert!(!is_stranger_thread(
+            &make_thread(my_uin, "Me", false, None),
+            &empty_friends,
+            true,
+            my_uin,
+            &statuses
+        ));
+        assert!(!is_stranger_thread(
+            &make_thread("700001", "Zalo", false, None),
+            &empty_friends,
+            true,
+            my_uin,
+            &statuses
+        ));
+
+        statuses.insert("300001".into(), FriendshipStatus::Friend);
+        assert!(!is_stranger_thread(&stranger, &friends, true, my_uin, &statuses));
+        assert!(!is_stranger_thread(&stranger, &empty_friends, true, my_uin, &statuses));
+
+        for st in [
+            FriendshipStatus::Stranger,
+            FriendshipStatus::OutgoingPending,
+            FriendshipStatus::IncomingPending,
+        ] {
+            statuses.insert("300002".into(), st);
+            let t = make_thread("300002", "Carol", false, None);
+            assert!(is_stranger_thread(&t, &empty_friends, false, my_uin, &statuses));
+        }
+
+        statuses.insert("300003".into(), FriendshipStatus::Unknown);
+        let unk = make_thread("300003", "Dave", false, None);
+        assert!(is_stranger_thread(&unk, &friends, true, my_uin, &statuses));
+        assert!(is_stranger_thread(&unk, &empty_friends, true, my_uin, &statuses));
+        assert!(!is_stranger_thread(&unk, &friends, false, my_uin, &statuses));
+        assert!(!is_stranger_thread(&unk, &empty_friends, false, my_uin, &statuses));
+    }
+}
+
+#[cfg(test)]
+mod forward_temp_tests {
+    use super::*;
+
+    #[test]
+    fn stage_forward_temp_file_creates_randomized_private_file_and_cleans_up_on_drop() {
+        let payload = b"\xff\xd8\xff\xe0test-jpeg";
+        let first = stage_forward_temp_file("zalo_fwd_photo", "photo.jpg", payload).unwrap();
+        let second = stage_forward_temp_file("zalo_fwd_photo", "photo.jpg", payload).unwrap();
+        let file_stage = stage_forward_temp_file("zalo_fwd_file", "report.pdf", b"pdf-bytes").unwrap();
+
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        let first_dir = first_path.parent().unwrap().to_path_buf();
+        let second_dir = second_path.parent().unwrap().to_path_buf();
+        let file_path = file_stage.path().to_path_buf();
+        let file_dir = file_path.parent().unwrap().to_path_buf();
+
+        assert_ne!(first_path, second_path);
+        assert_ne!(first_dir, second_dir);
+        assert_eq!(
+            first_path.file_name().and_then(|n| n.to_str()),
+            Some("photo.jpg")
+        );
+        let dir_name = first_dir.file_name().and_then(|n| n.to_str()).unwrap();
+        let suffix = dir_name.strip_prefix("zalo_fwd_photo_").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(std::fs::read(&first_path).unwrap(), payload);
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"pdf-bytes");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&first_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = std::fs::metadata(&first_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(!first_dir.exists());
+
+        drop(second);
+        assert!(!second_path.exists());
+        assert!(!second_dir.exists());
+
+        drop(file_stage);
+        assert!(!file_path.exists());
+        assert!(!file_dir.exists());
+
+        assert!(stage_forward_temp_file("zalo_fwd_file", "../escape.txt", b"x").is_err());
     }
 }

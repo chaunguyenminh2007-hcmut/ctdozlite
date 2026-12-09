@@ -22,46 +22,55 @@ fn split_even_odd(s: &str) -> (Vec<char>, Vec<char>) {
     (even, odd)
 }
 
-/// `Math.random().toString(16).substr(2, n)` — 8 random hex chars would be 4 bytes;
-/// the bundle produces 6..12 hex chars.
-/// Zalo `generateRandomString(n)`: `n` ký tự base62 (`A-Za-z0-9`).
-/// Dùng cho Sync V2 `syncId` — server/phone validate format này.
+/// Zalo `generateRandomString(n)`: `n` base62 chars (`A-Za-z0-9`) from OS CSPRNG.
+///
+/// Used for Sync V2 `syncId`.
+///
+/// # Panics
+/// Panics if the OS CSPRNG (`getrandom::fill`) fails.
 pub fn random_base62(len: usize) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E3779B97F4A7C15);
     const B62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut out = String::with_capacity(len);
-    for _ in 0..len {
-        // xorshift64*
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        let r = seed.wrapping_mul(0x2545F4914F6CDD1D);
-        out.push(B62[(r >> 58) as usize % 62] as char);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        if let Err(e) = getrandom::fill(&mut buf) {
+            panic!("OS CSPRNG failed: {e}");
+        }
+        for &b in &buf {
+            if b < 248 {
+                out.push(B62[(b % 62) as usize] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
     }
     out
 }
 
+/// Generate `len` lowercase hexadecimal chars from OS CSPRNG.
+///
+/// # Panics
+/// Panics if the OS CSPRNG (`getrandom::fill`) fails.
 pub fn random_hex(len: usize) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ (std::process::id() as u64) << 23;
     const HEX: &[u8] = b"0123456789abcdef";
+    if len == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; len.div_ceil(2)];
+    if let Err(e) = getrandom::fill(&mut buf) {
+        panic!("OS CSPRNG failed: {e}");
+    }
     let mut out = String::with_capacity(len);
-    for _ in 0..len {
-        // xorshift64*
-        seed ^= seed >> 12;
-        seed ^= seed << 25;
-        seed ^= seed >> 27;
-        let r = seed.wrapping_mul(0x2545F4914F6CDD1D);
-        out.push(HEX[(r >> 33) as usize % 16] as char);
+    for b in buf {
+        out.push(HEX[(b >> 4) as usize] as char);
+        if out.len() == len {
+            break;
+        }
+        out.push(HEX[(b & 0x0f) as usize] as char);
+        if out.len() == len {
+            break;
+        }
     }
     out
 }
@@ -167,5 +176,29 @@ impl ParamCipher {
     /// both decrypt with this value and zero IV.
     pub fn key(&self) -> &str {
         &self.encrypt_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_base62_and_hex_use_exact_length_and_charset() {
+        assert_eq!(random_base62(0), "");
+        assert_eq!(random_hex(0), "");
+        assert_eq!(random_hex(1).len(), 1);
+
+        let b62_a = random_base62(32);
+        let b62_b = random_base62(32);
+        assert_eq!(b62_a.len(), 32);
+        assert!(b62_a.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(b62_a, b62_b);
+
+        let hex_a = random_hex(31);
+        let hex_b = random_hex(31);
+        assert_eq!(hex_a.len(), 31);
+        assert!(hex_a.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_ne!(hex_a, hex_b);
     }
 }

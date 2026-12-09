@@ -9,7 +9,37 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Tim
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
+pub const MAX_SCHEDULE_HORIZON_SECS: i64 = 366 * 86_400;
+
+fn validate_deliver_at(deliver_at: i64, now_ts: i64) -> Result<()> {
+    if deliver_at <= now_ts {
+        anyhow::bail!("Thời điểm phát tin phải lớn hơn thời gian hiện tại");
+    }
+    if deliver_at > now_ts.saturating_add(MAX_SCHEDULE_HORIZON_SECS) {
+        anyhow::bail!("Thời gian hẹn giờ không được vượt quá 366 ngày");
+    }
+    Ok(())
+}
+
+/// Compute `now_ts + amount * unit_secs` with overflow checks and a 366-day ceiling.
+fn checked_future_offset(
+    now_ts: i64,
+    amount: i64,
+    unit_secs: i64,
+) -> std::result::Result<i64, String> {
+    if amount <= 0 {
+        return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
+    }
+    let delta = amount
+        .checked_mul(unit_secs)
+        .ok_or_else(|| "Thời gian hẹn giờ không được vượt quá 366 ngày".to_string())?;
+    if delta > MAX_SCHEDULE_HORIZON_SECS {
+        return Err("Thời gian hẹn giờ không được vượt quá 366 ngày".into());
+    }
+    now_ts
+        .checked_add(delta)
+        .ok_or_else(|| "Thời gian hẹn giờ không được vượt quá 366 ngày".to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
@@ -54,7 +84,10 @@ fn open_scheduler_db(db_path: &str) -> Result<Connection> {
     let conn = if db_path == ":memory:" {
         Connection::open_in_memory()?
     } else {
-        Connection::open(db_path)?
+        let c = Connection::open(db_path)?;
+        c.busy_timeout(std::time::Duration::from_millis(5000))?;
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        c
     };
     init_scheduler_schema(&conn)?;
     Ok(conn)
@@ -139,43 +172,13 @@ pub fn parse_custom_schedule_input(input: &str, now_ts: i64) -> Result<i64, Stri
             "Vui lòng nhập thời gian hẹn giờ (ví dụ: 08:00, +30m, 2026-12-31 09:30)".into(),
         );
     }
-    if let Some(rest) = s.strip_prefix('+') {
-        let rest = rest.trim();
-        if let Some(mins) = rest.strip_suffix('m').or_else(|| rest.strip_suffix("ph")) {
-            let n: i64 = mins
-                .trim()
-                .parse()
-                .map_err(|_| "Số phút không hợp lệ (ví dụ: +15m)".to_string())?;
-            if n <= 0 {
-                return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
-            }
-            return Ok(now_ts + n * 60);
-        }
-        if let Some(hours) = rest.strip_suffix('h').or_else(|| rest.strip_suffix('g')) {
-            let n: i64 = hours
-                .trim()
-                .parse()
-                .map_err(|_| "Số giờ không hợp lệ (ví dụ: +2h)".to_string())?;
-            if n <= 0 {
-                return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
-            }
-            return Ok(now_ts + n * 3600);
-        }
-    }
-
-    let now_local = Local
-        .timestamp_opt(now_ts, 0)
-        .single()
-        .ok_or_else(|| "Không xác định được múi giờ hệ thống".to_string())?;
-
-    // Try full datetime formats first (including `%H:%M · %d/%m/%Y` emitted by `format_schedule_time`)
+    let has_plus = s.starts_with('+');
     let rel_cand = s.strip_prefix('+').unwrap_or(s).trim();
     if let Some(secs) = rel_cand.strip_suffix('s') {
         if let Ok(n) = secs.trim().parse::<i64>() {
-            if n <= 0 {
-                return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
-            }
-            return Ok(now_ts + n);
+            return checked_future_offset(now_ts, n, 1);
+        } else if has_plus {
+            return Err("Số giây không hợp lệ (ví dụ: +30s)".into());
         }
     }
     if let Some(mins) = rel_cand
@@ -184,10 +187,9 @@ pub fn parse_custom_schedule_input(input: &str, now_ts: i64) -> Result<i64, Stri
         .or_else(|| rel_cand.strip_suffix('m'))
     {
         if let Ok(n) = mins.trim().parse::<i64>() {
-            if n <= 0 {
-                return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
-            }
-            return Ok(now_ts + n * 60);
+            return checked_future_offset(now_ts, n, 60);
+        } else if has_plus {
+            return Err("Số phút không hợp lệ (ví dụ: +15m)".into());
         }
     }
     if let Some(hours) = rel_cand
@@ -195,12 +197,16 @@ pub fn parse_custom_schedule_input(input: &str, now_ts: i64) -> Result<i64, Stri
         .or_else(|| rel_cand.strip_suffix('g'))
     {
         if let Ok(n) = hours.trim().parse::<i64>() {
-            if n <= 0 {
-                return Err("Thời gian hẹn giờ phải lớn hơn thời điểm hiện tại".into());
-            }
-            return Ok(now_ts + n * 3600);
+            return checked_future_offset(now_ts, n, 3600);
+        } else if has_plus {
+            return Err("Số giờ không hợp lệ (ví dụ: +2h)".into());
         }
     }
+
+    let now_local = Local
+        .timestamp_opt(now_ts, 0)
+        .single()
+        .ok_or_else(|| "Không xác định được múi giờ hệ thống".to_string())?;
     for fmt in [
         "%Y-%m-%d %H:%M",
         "%Y-%m-%d %H:%M:%S",
@@ -215,6 +221,9 @@ pub fn parse_custom_schedule_input(input: &str, now_ts: i64) -> Result<i64, Stri
                 let ts = ldt.timestamp();
                 if ts <= now_ts {
                     return Err("Thời điểm hẹn giờ phải nằm trong tương lai".into());
+                }
+                if ts - now_ts > MAX_SCHEDULE_HORIZON_SECS {
+                    return Err("Thời gian hẹn giờ không được vượt quá 366 ngày".into());
                 }
                 return Ok(ts);
             }
@@ -232,6 +241,9 @@ pub fn parse_custom_schedule_input(input: &str, now_ts: i64) -> Result<i64, Stri
                             if let Some(ldt) = Local.from_local_datetime(&ndt).single() {
                                 let ts = ldt.timestamp();
                                 if ts > now_ts {
+                                    if ts - now_ts > MAX_SCHEDULE_HORIZON_SECS {
+                                        return Err("Thời gian hẹn giờ không được vượt quá 366 ngày".into());
+                                    }
                                     return Ok(ts);
                                 }
                             }
@@ -313,9 +325,7 @@ pub fn schedule_message(
     if thread_id.trim().is_empty() {
         anyhow::bail!("Thiếu định danh hội thoại (thread_id)");
     }
-    if deliver_at <= now_ts {
-        anyhow::bail!("Thời điểm phát tin phải lớn hơn thời gian hiện tại");
-    }
+    validate_deliver_at(deliver_at, now_ts)?;
     let conn = open_scheduler_db(db_path)?;
     conn.execute(
         "INSERT INTO scheduled_messages (thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg)
@@ -391,17 +401,19 @@ fn map_scheduled_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledMessa
     })
 }
 
-/// Update text and/or delivery timestamp of a pending scheduled message (#38).
-pub fn update_scheduled_message(
+/// Update text and/or delivery timestamp of a pending scheduled message with an explicit reference timestamp.
+pub fn update_scheduled_message_at(
     db_path: &str,
     id: i64,
     new_text: &str,
     new_deliver_at: i64,
+    now_ts: i64,
 ) -> Result<bool> {
     let trimmed = new_text.trim();
     if trimmed.is_empty() {
         anyhow::bail!("Nội dung tin nhắn hẹn giờ không được để trống");
     }
+    validate_deliver_at(new_deliver_at, now_ts)?;
     let conn = open_scheduler_db(db_path)?;
     let updated = conn.execute(
         "UPDATE scheduled_messages
@@ -410,6 +422,22 @@ pub fn update_scheduled_message(
         params![trimmed, new_deliver_at, id],
     )?;
     Ok(updated > 0)
+}
+
+/// Update text and/or delivery timestamp of a pending scheduled message (#38).
+pub fn update_scheduled_message(
+    db_path: &str,
+    id: i64,
+    new_text: &str,
+    new_deliver_at: i64,
+) -> Result<bool> {
+    update_scheduled_message_at(
+        db_path,
+        id,
+        new_text,
+        new_deliver_at,
+        Local::now().timestamp(),
+    )
 }
 
 /// Cancel and remove a scheduled message before it is sent (#38).
@@ -484,4 +512,73 @@ pub fn recover_stale_sending_messages(db_path: &str) -> Result<usize> {
         params!["Ứng dụng đã đóng đột ngột khi đang gửi — vui lòng kiểm tra và thử lại"],
     )?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_custom_schedule_input_checks_overflow_and_max_horizon() {
+        let now = 1_750_000_000;
+        assert_eq!(parse_custom_schedule_input("+15m", now), Ok(now + 15 * 60));
+        assert_eq!(parse_custom_schedule_input("+2h", now), Ok(now + 2 * 3600));
+        assert!(parse_custom_schedule_input("+3000000000000000h", now).is_err());
+        assert!(parse_custom_schedule_input("+999999999999999999m", now).is_err());
+        assert!(parse_custom_schedule_input("999999999999999999s", now).is_err());
+        assert!(parse_custom_schedule_input("+9000h", now).is_err());
+        assert!(parse_custom_schedule_input("+abcm", now).is_err());
+        assert!(parse_custom_schedule_input("2099-01-01 09:00", now).is_err());
+    }
+
+    #[test]
+    fn schedule_and_update_reject_past_and_over_horizon_timestamps() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_sched_bounds_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("sched.db");
+        let db = db_path.to_str().unwrap();
+        let now = 1_750_000_000;
+
+        assert!(schedule_message(db, "t1", "Alice", false, "hi", now, now).is_err());
+        assert!(schedule_message(db, "t1", "Alice", false, "hi", now - 60, now).is_err());
+        assert!(schedule_message(
+            db,
+            "t1",
+            "Alice",
+            false,
+            "hi",
+            now + MAX_SCHEDULE_HORIZON_SECS + 1,
+            now
+        )
+        .is_err());
+
+        let msg = schedule_message(db, "t1", "Alice", false, "hi", now + 300, now).unwrap();
+        assert!(update_scheduled_message_at(db, msg.id, "upd", now, now).is_err());
+        assert!(update_scheduled_message_at(db, msg.id, "upd", now - 10, now).is_err());
+        assert!(update_scheduled_message_at(
+            db,
+            msg.id,
+            "upd",
+            now + MAX_SCHEDULE_HORIZON_SECS + 1,
+            now
+        )
+        .is_err());
+        assert_eq!(
+            update_scheduled_message_at(
+                db,
+                msg.id,
+                "upd",
+                now + MAX_SCHEDULE_HORIZON_SECS,
+                now
+            )
+            .unwrap(),
+            true
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -41,14 +41,19 @@ pub fn is_spreadsheet_ext(ext: &str) -> bool {
 /// `ppt`, `pptx`, `txt`, `csv`, `tsv`, `md`, `log`, `json`, `xml`, `yaml`,
 /// `yml`, `ini`, `toml`, `rtf`.
 pub fn extract_text(bytes: &[u8], ext: &str) -> Result<String, String> {
-    extract_text_with_zip_budget(
-        bytes,
-        ext,
-        ZipPreviewBudget {
-            entry_limit: MAX_PREVIEW_ZIP_ENTRY_BYTES,
-            remaining: MAX_PREVIEW_ZIP_TOTAL_BYTES,
-        },
-    )
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_text_with_zip_budget(
+            bytes,
+            ext,
+            ZipPreviewBudget {
+                entry_limit: MAX_PREVIEW_ZIP_ENTRY_BYTES,
+                remaining: MAX_PREVIEW_ZIP_TOTAL_BYTES,
+            },
+        )
+    }))
+    .unwrap_or_else(|_| {
+        Err("Tập tin bị hỏng hoặc định dạng phức tạp không thể xem trước.".to_string())
+    })
 }
 
 fn extract_text_with_zip_budget(
@@ -664,14 +669,43 @@ fn extract_pptx(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, S
     Ok(out.join("\n\n"))
 }
 
+const MAX_CFB_INITIAL_CAPACITY: usize = 64 * 1024;
+
+fn read_stream_bounded<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>, String> {
+    let initial_cap = usize::try_from(limit)
+        .unwrap_or(MAX_CFB_INITIAL_CAPACITY)
+        .min(MAX_CFB_INITIAL_CAPACITY);
+    let mut buf = Vec::with_capacity(initial_cap);
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Không đọc được dữ liệu OLE: {e}"))?;
+    if buf.len() as u64 > limit {
+        return Err(PREVIEW_TOO_LARGE.to_string());
+    }
+    Ok(buf)
+}
+
+fn read_cfb_stream_with_limit<R: std::io::Read + std::io::Seek>(
+    comp: &mut cfb::CompoundFile<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let Ok(stream) = comp.open_stream(name) else {
+        return Ok(None);
+    };
+    match read_stream_bounded(stream, limit) {
+        Ok(buf) => Ok(Some(buf)),
+        Err(err) if err == PREVIEW_TOO_LARGE => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
 fn read_cfb_stream<R: std::io::Read + std::io::Seek>(
     comp: &mut cfb::CompoundFile<R>,
     name: &str,
-) -> Option<Vec<u8>> {
-    let mut stream = comp.open_stream(name).ok()?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
-    Some(buf)
+) -> Result<Option<Vec<u8>>, String> {
+    read_cfb_stream_with_limit(comp, name, MAX_PREVIEW_ZIP_ENTRY_BYTES)
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
@@ -752,10 +786,7 @@ fn clean_word_text(raw: &str) -> String {
     normalize_multiline(&out)
 }
 
-fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
-    comp: &mut cfb::CompoundFile<R>,
-    word: &[u8],
-) -> Option<String> {
+fn doc_piece_table_loc(word: &[u8]) -> Option<(&'static str, usize, usize, u32)> {
     if word.len() < 0x44 {
         return None;
     }
@@ -782,7 +813,29 @@ fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
         return None;
     }
     let table_name = if (flags & 0x0200) != 0 { "/1Table" } else { "/0Table" };
-    let table = read_cfb_stream(comp, table_name)?;
+    Some((table_name, fc_clx, lcb_clx, ccp_text))
+}
+
+fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
+    comp: &mut cfb::CompoundFile<R>,
+    word: &[u8],
+) -> Result<Option<String>, String> {
+    let Some((table_name, fc_clx, lcb_clx, ccp_text)) = doc_piece_table_loc(word) else {
+        return Ok(None);
+    };
+    let Some(table) = read_cfb_stream(comp, table_name)? else {
+        return Ok(None);
+    };
+    Ok(decode_doc_piece_table(word, &table, fc_clx, lcb_clx, ccp_text))
+}
+
+fn decode_doc_piece_table(
+    word: &[u8],
+    table: &[u8],
+    fc_clx: usize,
+    lcb_clx: usize,
+    ccp_text: u32,
+) -> Option<String> {
     let clx = table.get(fc_clx..fc_clx.checked_add(lcb_clx)?)?;
 
     let mut i = 0usize;
@@ -902,9 +955,9 @@ fn extract_ole_readable_text(data: &[u8]) -> String {
 fn extract_doc_ole(bytes: &[u8]) -> Result<String, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Không mở được file Word (.doc): {e}"))?;
-    let word = read_cfb_stream(&mut comp, "/WordDocument")
+    let word = read_cfb_stream(&mut comp, "/WordDocument")?
         .ok_or_else(|| "Thiếu dữ liệu WordDocument trong file .doc.".to_string())?;
-    if let Some(text) = parse_doc_piece_table(&mut comp, &word) {
+    if let Some(text) = parse_doc_piece_table(&mut comp, &word)? {
         return Ok(text);
     }
     let fallback = extract_ole_readable_text(&word);
@@ -982,7 +1035,7 @@ fn walk_ppt_records(
 fn extract_ppt_ole(bytes: &[u8]) -> Result<String, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Không mở được file PowerPoint (.ppt): {e}"))?;
-    let ppt = read_cfb_stream(&mut comp, "/PowerPoint Document")
+    let ppt = read_cfb_stream(&mut comp, "/PowerPoint Document")?
         .ok_or_else(|| "Thiếu dữ liệu PowerPoint Document trong file .ppt.".to_string())?;
     let mut slides: Vec<Vec<String>> = Vec::new();
     let mut scratch = Vec::new();
@@ -1277,5 +1330,44 @@ mod tests {
             extract_text(&bytes, "xls").unwrap(),
             "=== [Sheet: Example] ===\n42"
         );
+    }
+
+    #[test]
+    fn corrupt_pdf_returns_error_without_panicking() {
+        let res = extract_text(b"%PDF-1.4\ncorrupt-\xff\x00-\x1b[random-garbage", "pdf");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn cfb_stream_reader_rejects_oversized_stream_at_limit_plus_one() {
+        let mut input = Cursor::new(b"0123456789");
+        assert_eq!(read_stream_bounded(&mut input, 4).unwrap_err(), TOO_LARGE);
+        assert_eq!(input.position(), 5);
+
+        let exact = read_stream_bounded(Cursor::new(b"0123"), 4).unwrap();
+        assert_eq!(exact, b"0123");
+
+        let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        compound
+            .create_stream("/WordDocument")
+            .unwrap()
+            .write_all(&[b'x'; 16])
+            .unwrap();
+        let bytes = compound.into_inner().into_inner();
+        let mut reader = cfb::CompoundFile::open(Cursor::new(bytes.as_slice())).unwrap();
+        assert_eq!(
+            read_cfb_stream_with_limit(&mut reader, "/WordDocument", 8).unwrap_err(),
+            TOO_LARGE
+        );
+        assert_eq!(
+            read_cfb_stream_with_limit(&mut reader, "/WordDocument", 16)
+                .unwrap()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(read_cfb_stream_with_limit(&mut reader, "/Missing", 16)
+            .unwrap()
+            .is_none());
     }
 }

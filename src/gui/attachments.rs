@@ -2,8 +2,40 @@
 //! thumbnail preparation for the pending-attachment strip above the composer.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
+
+static DIALOG_ENGLISH: AtomicBool = AtomicBool::new(false);
+
+/// Sync native file/folder dialog language from the active GUI setting.
+pub(super) fn set_dialog_english(en: bool) {
+    DIALOG_ENGLISH.store(en, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn is_dialog_english() -> bool {
+    DIALOG_ENGLISH.load(Ordering::Relaxed)
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn file_dialog_title(images_only: bool, multi: bool, en: bool) -> &'static str {
+    match (images_only, multi, en) {
+        (true, true, true) => "Select images to send via Zalo (multiple allowed)",
+        (true, false, true) => "Select an image to send via Zalo",
+        (false, true, true) => "Select attachments to send via Zalo (multiple allowed)",
+        (false, false, true) => "Select file",
+        (true, true, false) => "Chọn hình ảnh để gửi qua Zalo (có thể chọn nhiều)",
+        (true, false, false) => "Chọn hình ảnh để gửi qua Zalo",
+        (false, true, false) => "Chọn tập tin đính kèm để gửi qua Zalo (có thể chọn nhiều)",
+        (false, false, false) => "Chọn tập tin",
+    }
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn folder_dialog_title(en: bool) -> &'static str {
+    crate::gui::theme::tr(en, "Chọn thư mục", "Select folder")
+}
 
 /// Upper bound on queued attachments, matching the official Zalo PC composer limit.
 pub const MAX_PENDING_ATTACHMENTS: usize = 50;
@@ -42,6 +74,11 @@ pub struct PreparedBatch {
     pub items: Vec<PreparedAttachment>,
     /// Files dropped because the batch exceeded [`MAX_PENDING_ATTACHMENTS`].
     pub truncated: usize,
+}
+
+/// Whether at least one queued attachment is an image eligible for HD toggle.
+pub(super) fn queue_has_image(items: &[PendingAttachment]) -> bool {
+    items.iter().any(|a| is_image_path(&a.path))
 }
 
 /// Lowercase extensions sent as photos rather than generic files.
@@ -376,13 +413,25 @@ fn pick_native_folder() -> Option<PathBuf> {
 /// AppleScript `choose file`, optionally multi-select and image-only. Empty on cancel.
 #[cfg(target_os = "macos")]
 fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
+    let en = is_dialog_english();
     let (prompt, of_type) = if images_only {
         (
-            "Chọn hình ảnh để gửi qua Zalo",
+            crate::gui::theme::tr(
+                en,
+                "Chọn hình ảnh để gửi qua Zalo",
+                "Select images to send via Zalo",
+            ),
             " of type {\"public.image\"}",
         )
     } else {
-        ("Chọn tập tin đính kèm để gửi qua Zalo", "")
+        (
+            crate::gui::theme::tr(
+                en,
+                "Chọn tập tin đính kèm để gửi qua Zalo",
+                "Select attachments to send via Zalo",
+            ),
+            "",
+        )
     };
     let multi_clause = if multi {
         " with multiple selections allowed"
@@ -404,13 +453,13 @@ fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
 /// AppleScript `choose folder`; `None` on cancel.
 #[cfg(target_os = "macos")]
 fn pick_native_folder() -> Option<PathBuf> {
-    run_dialog_command(
-        "osascript",
-        &[
-            "-e",
-            "POSIX path of (choose folder with prompt \"Chọn thư mục để gửi qua Zalo\")",
-        ],
-    )
+    let prompt = crate::gui::theme::tr(
+        is_dialog_english(),
+        "Chọn thư mục để gửi qua Zalo",
+        "Select folder to send via Zalo",
+    );
+    let script = format!("POSIX path of (choose folder with prompt \"{prompt}\")");
+    run_dialog_command("osascript", &["-e", &script])
     .unwrap_or_default()
     .into_iter()
     .next()
@@ -606,11 +655,7 @@ pub(super) mod win {
         } else {
             "All Files (*.*)\0*.*\0Video & Media (*.mp4;*.mov;*.mkv;*.mp3;*.wav)\0*.mp4;*.mov;*.mkv;*.mp3;*.wav\0Documents (*.pdf;*.zip;*.docx;*.xlsx;*.txt)\0*.pdf;*.zip;*.docx;*.xlsx;*.txt\0"
         };
-        let title = match (images_only, multi) {
-            (true, _) => "Chọn hình ảnh để gửi qua Zalo (có thể chọn nhiều)",
-            (false, true) => "Chọn tập tin đính kèm để gửi qua Zalo (có thể chọn nhiều)",
-            (false, false) => "Chọn tập tin",
-        };
+        let title = super::file_dialog_title(images_only, multi, super::is_dialog_english());
         // `wide` appends the final NUL, giving the double-NUL the filter list requires.
         let filter_u16 = wide(filter_raw);
         let title_u16 = wide(title);
@@ -677,7 +722,7 @@ pub(super) mod win {
         unsafe {
             let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
             let com_ready = hr >= 0;
-            let title = wide("Chọn thư mục");
+            let title = wide(super::folder_dialog_title(super::is_dialog_english()));
             let mut display = vec![0u16; MAX_PATH_CHARS];
             let mut bi = BrowseInfoW {
                 hwnd_owner: std::ptr::null_mut(),
@@ -755,5 +800,35 @@ pub(super) mod win {
             CloseClipboard();
             paths
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_titles_switch_between_vi_and_en() {
+        assert_eq!(file_dialog_title(false, false, false), "Chọn tập tin");
+        assert_eq!(file_dialog_title(false, false, true), "Select file");
+        assert!(file_dialog_title(true, true, true).contains("images"));
+        assert_eq!(folder_dialog_title(false), "Chọn thư mục");
+        assert_eq!(folder_dialog_title(true), "Select folder");
+    }
+
+    #[test]
+    fn queue_has_image_detects_photos() {
+        let doc = PendingAttachment {
+            path: PathBuf::from("report.pdf"),
+            dims: None,
+            thumb: None,
+        };
+        let img = PendingAttachment {
+            path: PathBuf::from("photo.JPG"),
+            dims: Some((1200, 800)),
+            thumb: None,
+        };
+        assert!(!queue_has_image(&[doc]));
+        assert!(queue_has_image(&[img]));
     }
 }

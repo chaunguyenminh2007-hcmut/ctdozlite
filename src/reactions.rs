@@ -1044,26 +1044,3 @@ impl ReactionSnapshotProvenance {
         latest_live == 0 || incoming.captured_at_ms >= latest_live
     }
 }
-
-/// Persist unresolved events to avoid reporting complete reaction coverage after a missed lookup.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReactionCoverage {
-    pub unresolved: Vec<ReactionEvent>,
-}
-impl ReactionCoverage {
-    pub fn record_unresolved(&mut self, event: &ReactionEvent) {
-        if !self.unresolved.iter().any(|old| {
-            old.thread_id == event.thread_id
-                && old.message_id == event.message_id
-                && old.client_message_id == event.client_message_id
-                && old.sender_id == event.sender_id
-                && same_event(old, event)
-        }) {
-            self.unresolved.push(event.clone());
-        }
-    }
-    pub fn is_complete(&self) -> bool {
-        self.unresolved.is_empty()
-    }
-}

@@ -20,7 +20,6 @@ use crate::session::Session;
 use crate::store::{self, MessageStore};
 
 pub const AUTOREPLY_FILE: &str = "autoreply_rules.json";
-pub const DEFAULT_API_PORT: u16 = 17890;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AutoReplyRule {
@@ -60,6 +59,15 @@ pub fn save_autoreply_rules(rules: &[AutoReplyRule]) -> Result<()> {
     let text = serde_json::to_string_pretty(rules)?;
     crate::data_dir::write_private_atomic(std::path::Path::new(AUTOREPLY_FILE), text.as_bytes())?;
     Ok(())
+}
+
+fn parse_autoreply_rules(
+    arr: &[Value],
+) -> std::result::Result<Vec<AutoReplyRule>, (usize, serde_json::Error)> {
+    arr.iter()
+        .enumerate()
+        .map(|(idx, v)| serde_json::from_value(v.clone()).map_err(|e| (idx, e)))
+        .collect()
 }
 
 /// Match an incoming message against active auto-reply rules.
@@ -207,7 +215,10 @@ pub async fn handle_mcp_request_bound(
                     let (uin, effective_db) = resolve_session_context(session, db_path).await;
                     match effective_db {
                         Some(ref db) => {
-                            let threads = load_account_threads(&uin, db, 20);
+                            let mut threads = load_account_threads(&uin, db, 20);
+                            if let Some(tid) = bound {
+                                threads.retain(|t| t.id == *tid);
+                            }
                             serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".into())
                         }
                         None => "[]".into(),
@@ -217,16 +228,21 @@ pub async fn handle_mcp_request_bound(
                     let (_, effective_db) = resolve_session_context(session, db_path).await;
                     match effective_db {
                         Some(ref db) => {
-                            let list =
-                                scheduler::list_pending_scheduled(db, None).unwrap_or_default();
+                            let list = scheduler::list_pending_scheduled(db, bound.as_deref())
+                                .unwrap_or_default();
                             serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
                         }
                         None => "[]".into(),
                     }
                 }
                 "zalo://autoreply" => {
-                    let rules = load_autoreply_rules();
-                    serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "[]".into())
+                    if bound.is_some() {
+                        json!({ "error": "wrong_thread: autoreply is global-only (run unbound --mcp)" })
+                            .to_string()
+                    } else {
+                        let rules = load_autoreply_rules();
+                        serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "[]".into())
+                    }
                 }
                 _ => json!({ "error": format!("Unknown resource URI: {uri}") }).to_string(),
             };
@@ -450,7 +466,10 @@ async fn execute_tool_call(
             let Some(effective_db) = effective_db else {
                 return (false, json!({ "threads": [] }));
             };
-            let threads = load_account_threads(&uin, &effective_db, 5);
+            let mut threads = load_account_threads(&uin, &effective_db, 5);
+            if let Some(tid) = bound {
+                threads.retain(|t| t.id == *tid);
+            }
             let items: Vec<Value> = threads
                 .into_iter()
                 .take(limit)
@@ -674,9 +693,79 @@ async fn execute_tool_call(
     }
 }
 
-/// Run the MCP JSON-RPC 2.0 server over `stdin`/`stdout` (`ctdozlite --mcp`).
-pub async fn run_mcp_stdio_server(session: Arc<Mutex<Session>>, db_path: &str) -> Result<()> {
-    run_mcp_stdio_server_bound(session, db_path, None).await
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Read one newline-delimited UTF-8 line capped at `max_bytes` (excluding line terminator).
+/// When a line exceeds `max_bytes`, buffered bytes are dropped and remaining bytes up to `\n`
+/// (or EOF) are drained without further allocation so subsequent lines remain framed.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    let soft_limit = max_bytes.saturating_add(1);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if exceeded || buf.len() > max_bytes {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8(buf)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            ));
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if !exceeded {
+                let effective = if chunk.is_empty() {
+                    if buf.ends_with(b"\r") {
+                        buf.pop();
+                    }
+                    chunk
+                } else {
+                    chunk.strip_suffix(b"\r").unwrap_or(chunk)
+                };
+                if buf.len().saturating_add(effective.len()) > max_bytes {
+                    exceeded = true;
+                    buf = Vec::new();
+                } else {
+                    buf.extend_from_slice(effective);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8(buf)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            ));
+        }
+        let len = available.len();
+        if !exceeded {
+            if buf.len().saturating_add(len) > soft_limit {
+                exceeded = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
 }
 
 /// Bound variant: `--mcp --thread <id>` locks thread-scoped tools to one thread.
@@ -685,35 +774,70 @@ pub async fn run_mcp_stdio_server_bound(
     db_path: &str,
     bound: BoundThread,
 ) -> Result<()> {
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
     if let Some(ref tid) = bound {
         eprintln!("🔒 MCP bound to thread: {tid}");
     }
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<BoundedLine>>(4);
+    std::thread::Builder::new()
+        .name("mcp-stdio-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            loop {
+                match read_bounded_line(&mut reader, MAX_REQ_BYTES) {
+                    Ok(BoundedLine::Eof) => break,
+                    Ok(item) => {
+                        if tx.blocking_send(Ok(item)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })?;
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle_mcp_request_bound(&session, &req, db_path, &bound).await,
-            Err(e) => Some(json!({
+    while let Some(item_res) = rx.recv().await {
+        let resp = match item_res? {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => Some(json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": {
-                    "code": -32700,
-                    "message": format!("Parse error: {e}")
+                    "code": -32600,
+                    "message": format!("Invalid Request: request line exceeds {MAX_REQ_BYTES} bytes")
                 }
             })),
+            BoundedLine::Line(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(req) => handle_mcp_request_bound(&session, &req, db_path, &bound).await,
+                    Err(e) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32700,
+                            "message": format!("Parse error: {e}")
+                        }
+                    })),
+                }
+            }
         };
         if let Some(r) = resp {
             let mut out = serde_json::to_string(&r)?;
             out.push('\n');
-            stdout.write_all(out.as_bytes())?;
-            stdout.flush()?;
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                stdout.write_all(out.as_bytes())?;
+                stdout.flush()
+            })
+            .await??;
         }
     }
     Ok(())
@@ -839,12 +963,34 @@ pub async fn handle_rest_request(
         }
         ("GET", "/api/v1/autoreply") => (200, json!({ "ok": true, "rules": load_autoreply_rules() })),
         ("POST", "/api/v1/autoreply") => {
-            let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-            if let Some(arr) = payload.get("rules").and_then(Value::as_array) {
-                let rules: Vec<AutoReplyRule> = arr
-                    .iter()
-                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                    .collect();
+            let payload: Value = match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return (
+                        400,
+                        json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+                    );
+                }
+            };
+            if let Some(rules_val) = payload.get("rules") {
+                let Some(arr) = rules_val.as_array() else {
+                    return (
+                        400,
+                        json!({ "ok": false, "error": "Invalid 'rules': expected a JSON array" }),
+                    );
+                };
+                let rules = match parse_autoreply_rules(arr) {
+                    Ok(rules) => rules,
+                    Err((idx, e)) => {
+                        return (
+                            400,
+                            json!({
+                                "ok": false,
+                                "error": format!("Invalid autoreply rule at index {idx}: {e}")
+                            }),
+                        );
+                    }
+                };
                 match save_autoreply_rules(&rules) {
                     Ok(()) => (200, json!({ "ok": true, "rules": rules })),
                     Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
@@ -915,6 +1061,265 @@ pub async fn handle_rest_request(
     }
 }
 
+const MAX_REQ_BYTES: usize = 262_144;
+
+enum HttpReadError {
+    EmptyEof,
+    Io,
+    BadRequest(&'static str),
+    PayloadTooLarge,
+}
+
+pub use crate::app_lock::constant_time_eq;
+
+/// Check whether an HTTP `Host` header refers only to loopback (`127.0.0.1`,
+/// `localhost`, or `[::1]`) with an optional valid `u16` port.
+pub fn is_allowed_loopback_host(host_header: &str) -> bool {
+    let trimmed = host_header.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if rest == "::1]" {
+            return true;
+        }
+        return rest.strip_prefix("::1]:").is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        });
+    }
+    let (host, port_opt) = match trimmed.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (trimmed, None),
+    };
+    let host_ok =
+        host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost");
+    let port_ok = match port_opt {
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+        None => true,
+    };
+    host_ok && port_ok
+}
+
+async fn write_http_json_response(
+    stream: &mut tokio::net::TcpStream,
+    status_line: &str,
+    json_val: &Value,
+) {
+    let body_str = serde_json::to_string(json_val).unwrap_or_else(|_| "{}".into());
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_str.len(),
+        body_str
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+fn parse_content_length(head: &str) -> std::result::Result<usize, &'static str> {
+    let mut found: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let header_name = name.trim();
+        if header_name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("Transfer-Encoding is not supported");
+        }
+        if !header_name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        let raw_val = value.trim();
+        if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid Content-Length header");
+        }
+        let parsed = raw_val
+            .parse::<usize>()
+            .map_err(|_| "Invalid Content-Length header")?;
+        if let Some(prev) = found {
+            if prev != parsed {
+                return Err("Conflicting Content-Length headers");
+            }
+        } else {
+            found = Some(parsed);
+        }
+    }
+    Ok(found.unwrap_or(0))
+}
+
+fn is_bearer_authorized(head: &str, expected_token: &str) -> bool {
+    let mut auth_val: Option<&str> = None;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        if auth_val.is_some() {
+            return false;
+        }
+        auth_val = Some(value.trim());
+    }
+    let Some(val) = auth_val else {
+        return false;
+    };
+    let Some(prefix) = val.get(..7) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    let provided = val[7..].trim();
+    !provided.is_empty() && constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> std::result::Result<(String, String), HttpReadError> {
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw_buf.len() >= MAX_REQ_BYTES {
+            return Err(HttpReadError::PayloadTooLarge);
+        }
+        let max_read = (MAX_REQ_BYTES - raw_buf.len()).min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..max_read])
+            .await
+            .map_err(|_| HttpReadError::Io)?;
+        if n == 0 {
+            if raw_buf.is_empty() {
+                return Err(HttpReadError::EmptyEof);
+            }
+            return Err(HttpReadError::BadRequest("Malformed HTTP request"));
+        }
+        raw_buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = String::from_utf8_lossy(&raw_buf[..header_end]).into_owned();
+    let content_len = parse_content_length(&head).map_err(HttpReadError::BadRequest)?;
+    let body_start = header_end + 4;
+    let total_needed = body_start
+        .checked_add(content_len)
+        .filter(|&total| total <= MAX_REQ_BYTES)
+        .ok_or(HttpReadError::PayloadTooLarge)?;
+
+    while raw_buf.len() < total_needed {
+        let remaining = total_needed - raw_buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|_| HttpReadError::Io)?;
+        if n == 0 {
+            return Err(HttpReadError::BadRequest("Incomplete HTTP request body"));
+        }
+        raw_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let body_end = raw_buf.len().min(total_needed);
+    let body = String::from_utf8_lossy(&raw_buf[body_start..body_end]).into_owned();
+    Ok((head, body))
+}
+
+async fn handle_http_connection(
+    mut stream: tokio::net::TcpStream,
+    sess: Arc<Mutex<Session>>,
+    db: String,
+    tok: String,
+) {
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_http_request(&mut stream),
+    )
+    .await;
+    let (head, body_part) = match read_res {
+        Ok(Ok(req)) => req,
+        Ok(Err(HttpReadError::EmptyEof | HttpReadError::Io)) => return,
+        Ok(Err(HttpReadError::BadRequest(msg))) => {
+            write_http_json_response(
+                &mut stream,
+                "400 Bad Request",
+                &json!({ "ok": false, "error": msg }),
+            )
+            .await;
+            return;
+        }
+        Ok(Err(HttpReadError::PayloadTooLarge)) => {
+            write_http_json_response(
+                &mut stream,
+                "413 Payload Too Large",
+                &json!({ "ok": false, "error": "Payload exceeds maximum request size" }),
+            )
+            .await;
+            return;
+        }
+        Err(_) => {
+            write_http_json_response(
+                &mut stream,
+                "408 Request Timeout",
+                &json!({ "ok": false, "error": "Request timeout" }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let path = parts.next().unwrap_or("/");
+
+    let mut has_host = false;
+    let mut forbidden_host = false;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                has_host = true;
+                if !is_allowed_loopback_host(value) {
+                    forbidden_host = true;
+                }
+            }
+        }
+    }
+    if !has_host || forbidden_host {
+        write_http_json_response(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "ok": false, "error": "Forbidden Host header" }),
+        )
+        .await;
+        return;
+    }
+
+    let authorized = is_bearer_authorized(&head, &tok);
+    if !authorized {
+        write_http_json_response(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({ "ok": false, "error": "Unauthorized: invalid or missing Bearer token" }),
+        )
+        .await;
+        return;
+    }
+
+    let (status, json_val) = handle_rest_request(&sess, method, path, &body_part, &db).await;
+    let status_text = match status {
+        200 => "200 OK",
+        202 => "202 Accepted",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        _ => "500 Internal Server Error",
+    };
+    write_http_json_response(&mut stream, status_text, &json_val).await;
+}
+
 /// Spawn the local HTTP REST & MCP server on `127.0.0.1:<port>`.
 pub async fn run_local_http_server(
     session: Arc<Mutex<Session>>,
@@ -927,87 +1332,499 @@ pub async fn run_local_http_server(
         .ok_or_else(|| anyhow::anyhow!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP"))?;
     let bind_addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&bind_addr).await?;
+    let sem = Arc::new(tokio::sync::Semaphore::new(32));
 
     loop {
-        let (mut stream, _) = listener.accept().await?;
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                crate::logger::log_error("api_mcp::accept", &err.to_string());
+                drop(permit);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let sess = session.clone();
         let db = db_path.clone();
         let tok = expected_token.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            let Ok(n) = stream.read(&mut buf).await else {
-                return;
-            };
-            if n == 0 {
-                return;
-            }
-            let raw = String::from_utf8_lossy(&buf[..n]);
-            let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
-            let mut lines = head.lines();
-            let req_line = lines.next().unwrap_or("");
-            let mut parts = req_line.split_whitespace();
-            let method = parts.next().unwrap_or("GET");
-            let path = parts.next().unwrap_or("/");
-
-            let authorized = head.lines().any(|line| {
-                line.split_once(':').is_some_and(|(name, value)| {
-                    name.eq_ignore_ascii_case("authorization")
-                        && value.trim().strip_prefix("Bearer ") == Some(tok.as_str())
-                })
-            });
-            if !authorized {
-                let body_str = json!({ "ok": false, "error": "Unauthorized: invalid or missing Bearer token" }).to_string();
-                let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-                    body_str.len(),
-                    body_str
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                return;
-            }
-
-            let (status, json_val) =
-                handle_rest_request(&sess, method, path, body_part, &db).await;
-            let status_text = match status {
-                200 => "200 OK",
-                202 => "202 Accepted",
-                400 => "400 Bad Request",
-                404 => "404 Not Found",
-                _ => "500 Internal Server Error",
-            };
-            let body_str = serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".into());
-            let resp = format!(
-                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body_str.len(),
-                body_str
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            let _permit = permit;
+            handle_http_connection(stream, sess, db, tok).await;
         });
     }
+    Ok(())
 }
 
 fn url_decode(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    let raw = s.as_bytes();
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'+' {
-            bytes.push(b' ');
-            i += 1;
-        } else if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    bytes.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-            bytes.push(raw[i]);
-            i += 1;
-        } else {
-            bytes.push(raw[i]);
-            i += 1;
+    crate::crypto::percent_decode(s, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+    }
+
+    #[test]
+    fn is_allowed_loopback_host_validates_host_and_port() {
+        assert!(is_allowed_loopback_host("127.0.0.1"));
+        assert!(is_allowed_loopback_host("127.0.0.1:17890"));
+        assert!(is_allowed_loopback_host("localhost"));
+        assert!(is_allowed_loopback_host("LOCALHOST:8080"));
+        assert!(is_allowed_loopback_host(" [::1] "));
+        assert!(is_allowed_loopback_host("[::1]:17890"));
+
+        assert!(!is_allowed_loopback_host(""));
+        assert!(!is_allowed_loopback_host("evil.com"));
+        assert!(!is_allowed_loopback_host("localhost.evil.com"));
+        assert!(!is_allowed_loopback_host("0.0.0.0:17890"));
+        assert!(!is_allowed_loopback_host("127.0.0.1:"));
+        assert!(!is_allowed_loopback_host("127.0.0.1:+80"));
+        assert!(!is_allowed_loopback_host("127.0.0.1:70000"));
+        assert!(!is_allowed_loopback_host("[::1]:"));
+        assert!(!is_allowed_loopback_host("[::1]:abc"));
+        assert!(!is_allowed_loopback_host("[::1]:+80"));
+        assert!(!is_allowed_loopback_host("[::ffff:127.0.0.1]"));
+    }
+
+    async fn roundtrip_raw_http(chunks: &[&[u8]]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_http_connection(stream, session, String::new(), "test-tok".into()).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        for c in chunks {
+            client.write_all(c).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        srv.await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[tokio::test]
+    async fn local_http_handles_chunked_post_host_check_and_auth() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let head = format!(
+            "POST /api/v1/mcp HTTP/1.1\r\nHost: localhost:17890\r\nAuthorization: Bearer test-tok\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let split_head = head.len() / 2;
+        let split_body = body.len() / 2;
+        let ok_resp = roundtrip_raw_http(&[
+            &head.as_bytes()[..split_head],
+            &head.as_bytes()[split_head..],
+            &body.as_bytes()[..split_body],
+            &body.as_bytes()[split_body..],
+        ])
+        .await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_resp}");
+        assert!(ok_resp.contains("\"tools\""), "{ok_resp}");
+
+        let bad_host = roundtrip_raw_http(&[
+            b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.com\r\nAuthorization: Bearer test-tok\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            bad_host.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{bad_host}"
+        );
+        assert!(bad_host.contains("Forbidden Host header"), "{bad_host}");
+
+        let bad_auth = roundtrip_raw_http(&[
+            b"GET /api/v1/status HTTP/1.1\r\nHost: [::1]:17890\r\nAuthorization: Bearer wrong\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            bad_auth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{bad_auth}"
+        );
+
+        let bad_cl = roundtrip_raw_http(&[
+            b"POST /api/v1/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-tok\r\nContent-Length: nope\r\n\r\n",
+        ])
+        .await;
+        assert!(bad_cl.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad_cl}");
+
+        let too_big = roundtrip_raw_http(&[
+            b"POST /api/v1/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-tok\r\nContent-Length: 300000\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            too_big.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{too_big}"
+        );
+
+        let missing_host = roundtrip_raw_http(&[
+            b"GET /api/v1/status HTTP/1.1\r\nAuthorization: Bearer test-tok\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            missing_host.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{missing_host}"
+        );
+        assert!(
+            missing_host.contains("Forbidden Host header"),
+            "{missing_host}"
+        );
+
+        let mut client = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_http_connection(stream, session, String::new(), "test-tok".into()).await;
+            });
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"POST /api/v1/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-tok\r\nContent-Length: 50\r\n\r\n{\"id\":1")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            srv.await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+        client.make_ascii_lowercase();
+        assert!(client.starts_with("http/1.1 400 bad request\r\n"), "{client}");
+        assert!(client.contains("incomplete http request body"), "{client}");
+
+        let te_chunked = roundtrip_raw_http(&[
+            b"POST /api/v1/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-tok\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            te_chunked.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{te_chunked}"
+        );
+
+        let multi_auth = roundtrip_raw_http(&[
+            b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nAuthorization: Bearer test-tok\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            multi_auth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{multi_auth}"
+        );
+
+        let lower_bearer = roundtrip_raw_http(&[
+            b"GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nauthorization: bearer test-tok\r\n\r\n",
+        ])
+        .await;
+        assert!(
+            lower_bearer.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{lower_bearer}"
+        );
+    }
+
+    struct TempDbGuard(std::path::PathBuf);
+
+    impl TempDbGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ctdo-api-mcp-{tag}-{}-{}.db",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            Self(path)
+        }
+
+        fn as_str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+
+    impl Drop for TempDbGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let mut wal = self.0.as_os_str().to_os_string();
+            wal.push("-wal");
+            let _ = std::fs::remove_file(wal);
+            let mut shm = self.0.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = std::fs::remove_file(shm);
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_zalo_list_threads_hides_other_threads() {
+        let db = TempDbGuard::new("bound-list");
+        let db_str = db.as_str();
+        let make_thread = |id: &str, name: &str, text: &str, ts: i64| chat::Thread {
+            id: id.into(),
+            name: name.into(),
+            preview: text.into(),
+            time: "12:00".into(),
+            messages: vec![chat::ChatMessage {
+                id: format!("m-{id}"),
+                sender: name.into(),
+                text: text.into(),
+                time: "12:00".into(),
+                ts,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        {
+            let mut st = MessageStore::open(&db_str).unwrap();
+            store::persist_threads(
+                &mut st,
+                &[
+                    make_thread("t-alpha", "Alpha", "secret alpha", 300),
+                    make_thread("t-beta", "Beta", "allowed beta", 200),
+                    make_thread("t-gamma", "Gamma", "secret gamma", 100),
+                ],
+            )
+            .unwrap();
+        }
+        let mut raw_sess = Session::new(false, false, false).unwrap();
+        raw_sess.login = Some(crate::session::LoginInfo {
+            uin: "test-bound-uin-0001".into(),
+            ..Default::default()
+        });
+        let session = Arc::new(Mutex::new(raw_sess));
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_list_threads",
+                "arguments": { "limit": 1 }
+            }
+        });
+        let resp = handle_mcp_request_bound(&session, &req, &db_str, &Some("t-beta".into()))
+            .await
+            .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let body: Value = serde_json::from_str(text).unwrap();
+        let threads = body["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 1, "unexpected threads: {body}");
+        assert_eq!(threads[0]["id"], "t-beta");
+        assert!(!text.contains("t-alpha") && !text.contains("secret alpha"), "{text}");
+        assert!(!text.contains("t-gamma") && !text.contains("secret gamma"), "{text}");
+
+        let missing = handle_mcp_request_bound(&session, &req, &db_str, &Some("t-missing".into()))
+            .await
+            .unwrap();
+        let missing_body: Value =
+            serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(missing_body["threads"].as_array().unwrap().len(), 0);
+
+        let all_req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "zalo_list_threads",
+                "arguments": { "limit": 10 }
+            }
+        });
+        let unbound = handle_mcp_request_bound(&session, &all_req, &db_str, &None)
+            .await
+            .unwrap();
+        let unbound_body: Value =
+            serde_json::from_str(unbound["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(unbound_body["threads"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn post_autoreply_rejects_invalid_rules_without_overwriting() {
+        let before = std::fs::read(AUTOREPLY_FILE).ok();
+        let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+
+        let partial_invalid = json!({
+            "rules": [
+                { "id": "r1", "keyword": "hi", "reply_text": "hello" },
+                { "id": "r2", "keyword": "missing-reply" }
+            ]
+        })
+        .to_string();
+        let (status, val) =
+            handle_rest_request(&session, "POST", "/api/v1/autoreply", &partial_invalid, "").await;
+        assert_eq!(status, 400, "{val}");
+        assert_eq!(val["ok"], false);
+        assert!(
+            val["error"].as_str().unwrap_or("").contains("index 1"),
+            "{val}"
+        );
+
+        let (status2, val2) = handle_rest_request(
+            &session,
+            "POST",
+            "/api/v1/autoreply",
+            r#"{"rules":"not-an-array"}"#,
+            "",
+        )
+        .await;
+        assert_eq!(status2, 400, "{val2}");
+        assert_eq!(val2["ok"], false);
+
+        let (status3, val3) =
+            handle_rest_request(&session, "POST", "/api/v1/autoreply", "{bad-json", "").await;
+        assert_eq!(status3, 400, "{val3}");
+        assert_eq!(val3["ok"], false);
+
+        assert_eq!(std::fs::read(AUTOREPLY_FILE).ok(), before);
+
+        let parsed = parse_autoreply_rules(&[json!({
+            "id": "r1",
+            "keyword": "hi",
+            "reply_text": "hello"
+        })])
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].match_mode, "contains");
+        assert!(parsed[0].enabled);
+        assert_eq!(parsed[0].scope, "all");
+    }
+
+    #[tokio::test]
+    async fn bound_resources_read_enforces_thread_isolation() {
+        let db = TempDbGuard::new("bound-res");
+        let db_str = db.as_str();
+        let make_thread = |id: &str, name: &str, text: &str, ts: i64| chat::Thread {
+            id: id.into(),
+            name: name.into(),
+            preview: text.into(),
+            time: "12:00".into(),
+            messages: vec![chat::ChatMessage {
+                id: format!("m-{id}"),
+                sender: name.into(),
+                text: text.into(),
+                time: "12:00".into(),
+                ts,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        {
+            let mut st = MessageStore::open(&db_str).unwrap();
+            store::persist_threads(
+                &mut st,
+                &[
+                    make_thread("t-alpha", "Alpha", "secret alpha", 300),
+                    make_thread("t-beta", "Beta", "allowed beta", 200),
+                ],
+            )
+            .unwrap();
+        }
+        let now = crate::login::unix_now();
+        scheduler::schedule_message(&db_str, "t-alpha", "Alpha", false, "sched alpha", now + 600, now)
+            .unwrap();
+        scheduler::schedule_message(&db_str, "t-beta", "Beta", false, "sched beta", now + 600, now)
+            .unwrap();
+
+        let mut raw_sess = Session::new(false, false, false).unwrap();
+        raw_sess.login = Some(crate::session::LoginInfo {
+            uin: "test-bound-res-uin-0001".into(),
+            ..Default::default()
+        });
+        let session = Arc::new(Mutex::new(raw_sess));
+        let bound = Some("t-beta".to_string());
+
+        let threads_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": { "uri": "zalo://threads" }
+        });
+        let threads_resp = handle_mcp_request_bound(&session, &threads_req, &db_str, &bound)
+            .await
+            .unwrap();
+        let threads_txt = threads_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        let threads_arr: Vec<Value> = serde_json::from_str(threads_txt).unwrap();
+        assert_eq!(threads_arr.len(), 1, "{threads_txt}");
+        assert_eq!(threads_arr[0]["id"], "t-beta");
+        assert!(!threads_txt.contains("t-alpha") && !threads_txt.contains("secret alpha"));
+
+        let sched_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "zalo://scheduled" }
+        });
+        let sched_resp = handle_mcp_request_bound(&session, &sched_req, &db_str, &bound)
+            .await
+            .unwrap();
+        let sched_txt = sched_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        let sched_arr: Vec<Value> = serde_json::from_str(sched_txt).unwrap();
+        assert_eq!(sched_arr.len(), 1, "{sched_txt}");
+        assert_eq!(sched_arr[0]["thread_id"], "t-beta");
+        assert!(!sched_txt.contains("sched alpha"));
+
+        let sched_unbound = handle_mcp_request_bound(&session, &sched_req, &db_str, &None)
+            .await
+            .unwrap();
+        let sched_unbound_arr: Vec<Value> =
+            serde_json::from_str(sched_unbound["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sched_unbound_arr.len(), 2);
+
+        let ar_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "zalo://autoreply" }
+        });
+        let ar_resp = handle_mcp_request_bound(&session, &ar_req, &db_str, &bound)
+            .await
+            .unwrap();
+        let ar_val: Value =
+            serde_json::from_str(ar_resp["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            ar_val["error"],
+            "wrong_thread: autoreply is global-only (run unbound --mcp)"
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_caps_size_and_drains_to_next_newline() {
+        let input = b"hello\nhello\r\nthis-line-is-way-too-long\nok\n\ntail!!";
+        let mut reader = std::io::BufReader::with_capacity(4, std::io::Cursor::new(&input[..]));
+
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::Line("hello".into()));
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::Line("hello".into()));
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::TooLong);
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::Line("ok".into()));
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::Line(String::new()));
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::TooLong);
+        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), BoundedLine::Eof);
+
+        let split_crlf = b"12345\r\nabc";
+        let mut split_reader =
+            std::io::BufReader::with_capacity(6, std::io::Cursor::new(&split_crlf[..]));
+        assert_eq!(
+            read_bounded_line(&mut split_reader, 5).unwrap(),
+            BoundedLine::Line("12345".into())
+        );
+        assert_eq!(
+            read_bounded_line(&mut split_reader, 5).unwrap(),
+            BoundedLine::Line("abc".into())
+        );
+        assert_eq!(read_bounded_line(&mut split_reader, 5).unwrap(), BoundedLine::Eof);
+    }
 }

@@ -426,6 +426,202 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+const SE_FILE_OBJECT: i32 = 1;
+const SDDL_REVISION_1: u32 = 1;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertSidToStringSidW(
+        sid: windows_sys::Win32::Security::PSID,
+        string_sid: *mut *mut u16,
+    ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn SetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: i32,
+        security_info: u32,
+        psid_owner: windows_sys::Win32::Security::PSID,
+        psid_group: windows_sys::Win32::Security::PSID,
+        p_dacl: *const windows_sys::Win32::Security::ACL,
+        p_sacl: *const windows_sys::Win32::Security::ACL,
+    ) -> u32;
+}
+
+struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            /* SAFETY: `self.0` is an open Win32 token handle returned by `OpenProcessToken`. */
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LocalMemGuard<T>(*mut T);
+
+impl<T> Drop for LocalMemGuard<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            /* SAFETY: `self.0` was allocated by a Win32 security API and must be freed with `LocalFree`. */
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.0.cast());
+            }
+        }
+    }
+}
+
+/// Apply a protected NTFS DACL granting Full Access only to `SYSTEM`, `Administrators`,
+/// and the current process user SID while stripping inherited ACEs.
+///
+/// # Errors
+/// Returns an `io::Error` if the process token SID cannot be queried or `SetNamedSecurityInfoW` fails.
+pub(super) fn restrict_path_to_current_user(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    /* SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `token` is a valid out-pointer. */
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    /* SAFETY: Probing required `TOKEN_USER` buffer size with a null buffer and zero length. */
+    let probe_ok = unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed)
+    };
+    let probe_err = io::Error::last_os_error();
+    if probe_ok != 0
+        || probe_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        || needed < std::mem::size_of::<TOKEN_USER>() as u32
+    {
+        return Err(if probe_err.raw_os_error() == Some(0) {
+            io::Error::other("GetTokenInformation returned invalid TokenUser size")
+        } else {
+            probe_err
+        });
+    }
+
+    let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_len];
+    let buf_bytes = word_len * std::mem::size_of::<usize>();
+    let buf_u32 = u32::try_from(buf_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TokenUser buffer overflow"))?;
+    /* SAFETY: `buf` is `usize`-aligned and sized for at least `needed` bytes. */
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            buf_u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    /* SAFETY: `GetTokenInformation` succeeded and initialized a valid `TOKEN_USER` at the start of `buf`. */
+    let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let user_sid = token_user.User.Sid;
+    if user_sid.is_null() {
+        return Err(io::Error::other("TokenUser returned a null SID"));
+    }
+
+    let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+    /* SAFETY: `user_sid` points inside `buf` and `sid_ptr` receives a `LocalAlloc` UTF-16 SID string. */
+    if unsafe { ConvertSidToStringSidW(user_sid, &mut sid_ptr) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMemGuard(sid_ptr);
+    if sid_ptr.is_null() {
+        return Err(io::Error::other("ConvertSidToStringSidW returned null"));
+    }
+
+    let mut sid_len = 0usize;
+    /* SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string within bounded length. */
+    unsafe {
+        while sid_len < 512 && *sid_ptr.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+    }
+    if sid_len == 0 || sid_len == 512 {
+        return Err(io::Error::other("Invalid SID string length"));
+    }
+    /* SAFETY: `sid_ptr` points to `sid_len` valid `u16` code units. */
+    let sid_slice = unsafe { std::slice::from_raw_parts(sid_ptr, sid_len) };
+    let sid_str =
+        String::from_utf16(sid_slice).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let sddl = wide(&format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid_str})"
+    ));
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    /* SAFETY: `sddl` is a NUL-terminated UTF-16 SDDL string and `sd` receives a `LocalAlloc` descriptor. */
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sd);
+    if sd.is_null() {
+        return Err(io::Error::other(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null",
+        ));
+    }
+
+    let mut dacl_present = 0i32;
+    let mut dacl_defaulted = 0i32;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    /* SAFETY: `sd` is a valid security descriptor owned by `_sd_guard` for the rest of this function. */
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if dacl_present == 0 || dacl.is_null() {
+        return Err(io::Error::other("SDDL security descriptor has no DACL"));
+    }
+
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let wide_path: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    /* SAFETY: `wide_path` is NUL-terminated and `dacl` points inside `sd`, which stays alive across the call. */
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
 fn dialog(old: &Path, new: &Path) -> Result<(bool, bool)> {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -499,5 +695,124 @@ fn dialog(old: &Path, new: &Path) -> Result<(bool, bool)> {
         100 => Ok((true, checked != 0)),
         101 => Ok((false, checked != 0)),
         _ => bail!("Đã hủy chọn thư mục dữ liệu"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAclInformation, GetFileSecurityW, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    };
+
+    static ACL_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempAclDir(PathBuf);
+
+    impl TempAclDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ctdozlite-acl-test-{}-{}",
+                std::process::id(),
+                ACL_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempAclDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assert_protected_owner_dacl(path: &Path) {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let wide_path: Vec<u16> = canonical.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut needed: u32 = 0;
+        /* SAFETY: Probing buffer length for DACL security descriptor on an existing path. */
+        let probe = unsafe {
+            GetFileSecurityW(
+                wide_path.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        assert_eq!(probe, 0);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        );
+
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_len];
+        let sd: PSECURITY_DESCRIPTOR = buf.as_mut_ptr().cast();
+        /* SAFETY: `buf` is aligned and sized to `needed` bytes for `GetFileSecurityW`. */
+        let ok = unsafe {
+            GetFileSecurityW(
+                wide_path.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                sd,
+                (word_len * std::mem::size_of::<usize>()) as u32,
+                &mut needed,
+            )
+        };
+        assert_ne!(ok, 0, "GetFileSecurityW failed: {}", io::Error::last_os_error());
+
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        /* SAFETY: `sd` holds a valid self-relative security descriptor. */
+        assert_ne!(
+            unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) },
+            0
+        );
+        assert_ne!(control & SE_DACL_PRESENT, 0);
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        /* SAFETY: `sd` remains valid while inspecting its DACL pointer. */
+        assert_ne!(
+            unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!dacl.is_null());
+
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        /* SAFETY: `dacl` points to a valid ACL inside `sd`. */
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+        assert_eq!(size_info.AceCount, 3);
+    }
+
+    #[test]
+    fn prepare_and_write_private_atomic_apply_protected_owner_dacl() {
+        let root = TempAclDir::new();
+        let private_dir = root.0.join("private_data");
+        prepare(&private_dir, true).unwrap();
+        assert_protected_owner_dacl(&private_dir);
+
+        let secret_file = private_dir.join("session.json");
+        write_private_atomic(&secret_file, br#"{"ok":true}"#).unwrap();
+        assert_protected_owner_dacl(&secret_file);
+        assert_eq!(fs::read(&secret_file).unwrap(), br#"{"ok":true}"#);
     }
 }

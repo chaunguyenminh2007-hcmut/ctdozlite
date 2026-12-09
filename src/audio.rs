@@ -183,6 +183,7 @@ impl RecResampler {
 /// Hàm thuần để test: mono `input` ở `in_rate` → mono 16 kHz.
 
 /// State chia sẻ giữa `VoiceRecorder` và callback mic (`'static`).
+#[allow(clippy::empty_line_after_doc_comments)]
 #[derive(Clone)]
 struct RecIngest {
     pcm: Arc<Mutex<Vec<f32>>>,
@@ -256,7 +257,6 @@ pub struct VoiceRecorder {
     pcm: Arc<Mutex<Vec<f32>>>,
     resamp: Arc<Mutex<RecResampler>>,
     last_peak: Arc<Mutex<f32>>,
-    error: Arc<Mutex<Option<String>>>,
     started_at: std::time::Instant,
 }
 
@@ -296,19 +296,6 @@ impl VoiceRecorder {
             stop: stop.clone(),
             last_peak: last_peak.clone(),
         };
-        let error = Arc::new(Mutex::new(None::<String>));
-        // Mỗi nhánh match cần err-callback riêng (closure không Copy).
-        let mk_err = |err_cb: Arc<Mutex<Option<String>>>| {
-            move |e: cpal::StreamError| {
-                if let Ok(mut g) = err_cb.lock() {
-                    if g.is_none() {
-                        *g = Some(
-                            mic_friendly_error("Lỗi micro khi đang thu", &e.to_string()).to_string(),
-                        );
-                    }
-                }
-            }
-        };
         // Build theo đúng sample format thiết bị quảng cáo (mic chỉ nhận
         // integer sẽ fail nếu ép f32), convert về f32 rồi xử lý chung.
         let stream = match sample_format {
@@ -317,7 +304,7 @@ impl VoiceRecorder {
                 input_dev.build_input_stream(
                     &in_cfg_std,
                     move |data: &[f32], _| ingest_interleaved(&st, data, in_channels, |v| v),
-                    mk_err(error.clone()),
+                    |e| eprintln!("voice stream error: {e}"),
                     None,
                 )
             }
@@ -328,7 +315,7 @@ impl VoiceRecorder {
                     move |data: &[i16], _| {
                         ingest_interleaved(&st, data, in_channels, |v| v as f32 / 32768.0)
                     },
-                    mk_err(error.clone()),
+                    |e| eprintln!("voice stream error: {e}"),
                     None,
                 )
             }
@@ -341,7 +328,7 @@ impl VoiceRecorder {
                             (v as f32 - 32768.0) / 32768.0
                         })
                     },
-                    mk_err(error.clone()),
+                    |e| eprintln!("voice stream error: {e}"),
                     None,
                 )
             }
@@ -362,7 +349,6 @@ impl VoiceRecorder {
             pcm,
             resamp,
             last_peak,
-            error,
             started_at: std::time::Instant::now(),
         })
     }
@@ -375,11 +361,6 @@ impl VoiceRecorder {
     /// Thời gian đã thu (để render timer).
     pub fn elapsed(&self) -> std::time::Duration {
         self.started_at.elapsed()
-    }
-
-    /// Lỗi bất đồng bộ từ mic callback (nếu có).
-    pub fn take_error(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Hủy thu, bỏ dữ liệu (nút X). `Drop` xóa meter của recorder.
@@ -502,7 +483,7 @@ pub fn encode_mono_aac_16k(
     }
     let dir = voice_temp_dir(tag)?;
     let path = dir.join(format!("ctdozlite_voice_{tag}.aac"));
-    let spawn_r = std::process::Command::new("ffmpeg")
+    let spawn_r = crate::media::ffmpeg_command()
         .args([
             "-y", "-loglevel", "error",
             "-f", "f32le", "-ar", "16000", "-ac", "1", "-i", "pipe:0",
@@ -614,37 +595,5 @@ fn run_pass_through(stop: Arc<AtomicBool>) -> Result<()> {
     }
     drop(input_stream);
     drop(output_stream);
-    Ok(())
-}
-
-/// List available input (microphone) device names.
-pub fn list_input_devices() -> Result<Vec<String>> {
-    let host = cpal::default_host();
-    let mut out = Vec::new();
-    for d in host.input_devices()? {
-        if let Ok(name) = d.name() {
-            out.push(name);
-        }
-    }
-    Ok(out)
-}
-
-/// List available output (speaker) device names.
-pub fn list_output_devices() -> Result<Vec<String>> {
-    let host = cpal::default_host();
-    let mut out = Vec::new();
-    for d in host.output_devices()? {
-        if let Ok(name) = d.name() {
-            out.push(name);
-        }
-    }
-    Ok(out)
-}
-
-/// Open the default mic and speaker and run pass-through for `seconds` (smoke test).
-pub fn run_loopback(seconds: u64) -> Result<()> {
-    let session = AudioHandle::start()?;
-    std::thread::sleep(std::time::Duration::from_secs(seconds));
-    drop(session);
     Ok(())
 }

@@ -18,6 +18,7 @@ pub(super) enum ThreadFilter {
     All,
     Direct,
     Groups,
+    Strangers,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -933,17 +934,19 @@ impl ZaloGuiApp {
             .show(ui, |ui| {
                 ui.set_height(animated_h);
 
+                let en = self.is_en();
                 ui.horizontal_wrapped(|ui| {
+                    let store_lbl = tr(en, "Kho Nhãn Dán", "Sticker Store");
                     let store_count_lbl = if !self.sticker_store_packs.is_empty() {
-                        format!("{} Kho Nhãn Dán ({})", lucide::STORE, self.sticker_store_packs.len())
+                        format!("{} {store_lbl} ({})", lucide::STORE, self.sticker_store_packs.len())
                     } else {
-                        format!("{} Kho Nhãn Dán", lucide::STORE)
+                        format!("{} {store_lbl}", lucide::STORE)
                     };
 
                     for (tab, title) in [
-                        (StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)),
-                        (StickerTab::Onion, "Củ hành (30)".to_string()),
-                        (StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)),
+                        (StickerTab::Popular, format!("{} {}", lucide::FLAME, tr(en, "Phổ biến", "Popular"))),
+                        (StickerTab::Onion, tr(en, "Củ hành (30)", "Onion (30)").to_string()),
+                        (StickerTab::Search, format!("{} {}", lucide::SEARCH, tr(en, "Tìm nhãn", "Search"))),
                         (StickerTab::Store, store_count_lbl),
                     ] {
                         let active = self.sticker_tab == tab;
@@ -973,7 +976,7 @@ impl ZaloGuiApp {
                     }
 
                     if ui
-                        .small_button(format!("{} Đóng", lucide::X))
+                        .small_button(format!("{} {}", lucide::X, tr(en, "Đóng", "Close")))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -1042,22 +1045,26 @@ impl ZaloGuiApp {
                         let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("Lọc bộ nhãn:")
+                                RichText::new(tr(en, "Lọc bộ nhãn:", "Filter packs:"))
                                     .size(12.0)
                                     .color(pal.text_secondary),
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.sticker_store_filter)
-                                    .hint_text("Tìm trong 390+ bộ nhãn Zalo (VD: Zapy, Mèo, Gấu, Tết…)")
+                                    .hint_text(tr(
+                                        en,
+                                        "Tìm trong 390+ bộ nhãn Zalo (VD: Zapy, Mèo, Gấu, Tết…)",
+                                        "Search 390+ Zalo sticker packs (e.g. Zapy, Cat, Bear…)",
+                                    ))
                                     .desired_width(filter_w),
                             );
                             if !self.sticker_store_filter.is_empty()
-                                && ui.small_button("Xóa").clicked()
+                                && ui.small_button(tr(en, "Xóa", "Clear")).clicked()
                             {
                                 self.sticker_store_filter.clear();
                             }
                             if ui
-                                .small_button(format!("{} Tải lại kho", lucide::REFRESH))
+                                .small_button(format!("{} {}", lucide::REFRESH, tr(en, "Tải lại kho", "Reload store")))
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -1074,7 +1081,11 @@ impl ZaloGuiApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(36.0);
                                 ui.spinner();
-                                ui.label("Đang tải danh mục Kho Nhãn Dán Zalo…");
+                                ui.label(tr(
+                                    en,
+                                    "Đang tải danh mục Kho Nhãn Dán Zalo…",
+                                    "Loading Zalo Sticker Store…",
+                                ));
                             });
                             return;
                         }
@@ -1082,13 +1093,17 @@ impl ZaloGuiApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(28.0);
                                 ui.label(
-                                    RichText::new("Không tải được danh mục Kho Nhãn Dán Zalo.")
+                                    RichText::new(tr(
+                                        en,
+                                        "Không tải được danh mục Kho Nhãn Dán Zalo.",
+                                        "Could not load Zalo Sticker Store.",
+                                    ))
                                         .size(12.5)
                                         .color(pal.text_muted),
                                 );
                                 ui.add_space(8.0);
                                 if ui
-                                    .button(format!("{} Thử tải lại kho", lucide::REFRESH))
+                                    .button(format!("{} {}", lucide::REFRESH, tr(en, "Thử tải lại kho", "Retry loading store")))
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
@@ -1195,17 +1210,22 @@ impl ZaloGuiApp {
                                                 card_rect.top() + 38.0,
                                             ),
                                             egui::Align2::LEFT_CENTER,
-                                            format!("{} nhãn · Bấm để mở", pack.total_image),
+                                            if en {
+                                                format!("{} stickers · Click to open", pack.total_image)
+                                            } else {
+                                                format!("{} nhãn · Bấm để mở", pack.total_image)
+                                            },
                                             FontId::proportional(11.0),
                                             pal.primary,
                                         );
 
                                         if card_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "Mở bộ nhãn \"{}\" (ID: {})",
-                                                pack.name, pack.id
-                                            ))
+                                            .on_hover_text(if en {
+                                                format!("Open pack \"{}\" (ID: {})", pack.name, pack.id)
+                                            } else {
+                                                format!("Mở bộ nhãn \"{}\" (ID: {})", pack.name, pack.id)
+                                            })
                                             .clicked()
                                         {
                                             open_pack = Some((pack.id, pack.name.clone()));
@@ -1237,7 +1257,11 @@ impl ZaloGuiApp {
                         let search_w = (ui.available_width() - 90.0).clamp(130.0, 250.0);
                         ui.horizontal_wrapped(|ui| {
                             let te = egui::TextEdit::singleline(&mut self.sticker_search_query)
-                                .hint_text("Gõ để tự động tìm nhãn dán (xin chào, cảm ơn, khóc, nhớ, cố lên, mệt quá…)")
+                                .hint_text(tr(
+                                    en,
+                                    "Gõ để tự động tìm nhãn dán (xin chào, cảm ơn, khóc, nhớ, cố lên, mệt quá…)",
+                                    "Type to search stickers (hello, thanks, cry, miss you, tired…)",
+                                ))
                                 .desired_width(search_w);
                             let resp = ui.add(te);
                             if resp.changed() {
@@ -1246,7 +1270,7 @@ impl ZaloGuiApp {
                             let enter = (resp.lost_focus() || resp.has_focus())
                                 && ui.input(|i| i.key_pressed(Key::Enter));
                             if (ui
-                                .button(format!("{} Tìm", lucide::SEARCH))
+                                .button(format!("{} {}", lucide::SEARCH, tr(en, "Tìm", "Search")))
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                                 || enter)
@@ -1255,27 +1279,34 @@ impl ZaloGuiApp {
                                 trigger_kw = Some(self.sticker_search_query.trim().to_string());
                             }
 
-                            for chip in [
-                                "xin chào",
-                                "cảm ơn",
-                                "haha",
-                                "ok",
-                                "yêu",
-                                "buồn",
-                                "khóc",
-                                "nhớ",
-                                "cố lên",
-                                "mệt quá",
-                                "ngủ ngon",
-                                "chúc mừng",
+                            for (vi_kw, en_lbl) in [
+                                ("xin chào", "hello"),
+                                ("cảm ơn", "thanks"),
+                                ("haha", "haha"),
+                                ("ok", "ok"),
+                                ("yêu", "love"),
+                                ("buồn", "sad"),
+                                ("khóc", "cry"),
+                                ("nhớ", "miss you"),
+                                ("cố lên", "cheer up"),
+                                ("mệt quá", "tired"),
+                                ("ngủ ngon", "good night"),
+                                ("chúc mừng", "congrats"),
                             ] {
+                                let chip_lbl = if en { en_lbl } else { vi_kw };
                                 if ui
-                                    .small_button(chip)
+                                    .small_button(chip_lbl)
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    self.sticker_search_query = chip.to_string();
-                                    trigger_kw = Some(chip.to_string());
+                                    self.sticker_search_query = chip_lbl.to_string();
+                                    self.last_sticker_search_dispatched = chip_lbl.to_string();
+                                    self.sticker_search_loading = true;
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(WorkerCmd::SearchStickers {
+                                            keyword: vi_kw.to_string(),
+                                        });
+                                    }
                                 }
                             }
                         });
@@ -1309,15 +1340,21 @@ impl ZaloGuiApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(28.0);
                                 ui.spinner();
-                                ui.label("Đang tìm nhãn dán phù hợp…");
+                                ui.label(tr(
+                                    en,
+                                    "Đang tìm nhãn dán phù hợp…",
+                                    "Searching for matching stickers…",
+                                ));
                             });
                         } else if items.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(28.0);
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(tr(
+                                        en,
                                         "Chọn một từ khóa gợi ý bên trên hoặc nhập từ khóa để tìm nhãn dán Zalo.",
-                                    )
+                                        "Pick a suggested keyword above or enter a keyword to search Zalo stickers.",
+                                    ))
                                     .size(12.5)
                                     .color(pal.text_muted),
                                 );
@@ -1350,7 +1387,11 @@ impl ZaloGuiApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(36.0);
                                 ui.spinner();
-                                ui.label("Đang tải bộ nhãn dán từ máy chủ Zalo…");
+                                ui.label(tr(
+                                    en,
+                                    "Đang tải bộ nhãn dán từ máy chủ Zalo…",
+                                    "Loading sticker pack from Zalo…",
+                                ));
                             });
                         } else {
                             let pack_name = self
@@ -1358,17 +1399,27 @@ impl ZaloGuiApp {
                                 .iter()
                                 .find(|(id, _)| *id == cid)
                                 .map(|(_, n)| n.clone())
-                                .unwrap_or_else(|| format!("Bộ #{cid}"));
+                                .unwrap_or_else(|| {
+                                    if en {
+                                        format!("Pack #{cid}")
+                                    } else {
+                                        format!("Bộ #{cid}")
+                                    }
+                                });
                             ui.vertical_centered(|ui| {
                                 ui.add_space(28.0);
                                 ui.label(
-                                    RichText::new("Không tải được bộ nhãn dán này.")
+                                    RichText::new(tr(
+                                        en,
+                                        "Không tải được bộ nhãn dán này.",
+                                        "Could not load this sticker pack.",
+                                    ))
                                         .size(12.5)
                                         .color(pal.text_muted),
                                 );
                                 ui.add_space(8.0);
                                 if ui
-                                    .button(format!("{} Thử tải lại", lucide::REFRESH))
+                                    .button(format!("{} {}", lucide::REFRESH, tr(en, "Thử tải lại", "Retry")))
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
                                 {
@@ -1451,12 +1502,14 @@ impl ZaloGuiApp {
                             );
                         }
 
+                        let en = self.is_en();
                         if cell_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "Gửi nhãn dán: {} (ID: {})",
-                                item.label, item.sticker_id
-                            ))
+                            .on_hover_text(if en {
+                                format!("Send sticker: {} (ID: {})", item.label, item.sticker_id)
+                            } else {
+                                format!("Gửi nhãn dán: {} (ID: {})", item.label, item.sticker_id)
+                            })
                             .clicked()
                         {
                             self.sticker_picker_open = false;
@@ -1629,6 +1682,7 @@ impl ZaloGuiApp {
         let mut open_search_clicked = false;
         let is_loading_live = !self.composer_sticker_loading.is_empty();
         let selected_idx = self.composer_sticker_selected;
+        let en = self.is_en();
 
         egui::Area::new(Id::new("zalo_contextual_sticker_popover"))
             .order(egui::Order::Foreground)
@@ -1725,11 +1779,7 @@ impl ZaloGuiApp {
                                                 let [tw, th] = tex.size();
                                                 let tw_f = (tw.max(1)) as f32;
                                                 let th_f = (th.max(1)) as f32;
-                                                let box_side = if hovered || is_kb_sel {
-                                                    58.0_f32
-                                                } else {
-                                                    54.0_f32
-                                                };
+                                                let box_side = 54.0_f32;
                                                 let scale =
                                                     (box_side / tw_f).min(box_side / th_f);
                                                 let draw_size =
@@ -1764,9 +1814,11 @@ impl ZaloGuiApp {
 
                                             if cell_resp
                                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text(
+                                                .on_hover_text(tr(
+                                                    en,
                                                     "Bấm để gửi nhãn dán (hoặc dùng phím ↑ ← → Enter)",
-                                                )
+                                                    "Click to send sticker (or press ↑ ← → Enter)",
+                                                ))
                                                 .clicked()
                                             {
                                                 send_item = Some(item.clone());
@@ -1796,7 +1848,11 @@ impl ZaloGuiApp {
                                 );
                                 if close_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Ẩn thanh gợi ý nhãn dán (Esc)")
+                                    .on_hover_text(tr(
+                                        en,
+                                        "Ẩn thanh gợi ý nhãn dán (Esc)",
+                                        "Hide sticker suggestions (Esc)",
+                                    ))
                                     .clicked()
                                 {
                                     dismiss_clicked = true;
@@ -1829,7 +1885,11 @@ impl ZaloGuiApp {
                                 }
                                 if more_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Xem thêm nhãn dán cho từ khóa này")
+                                    .on_hover_text(tr(
+                                        en,
+                                        "Xem thêm nhãn dán cho từ khóa này",
+                                        "See more stickers for this keyword",
+                                    ))
                                     .clicked()
                                 {
                                     open_search_clicked = true;

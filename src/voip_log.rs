@@ -34,12 +34,18 @@ pub const STAT_INTERVAL: Duration = Duration::from_secs(5);
 
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 
-fn log_path() -> Option<String> {
-    match std::env::var("ZALO_VOIP_LOG") {
-        Ok(v) if v.eq_ignore_ascii_case("off") || v == "0" => None,
-        Ok(v) if !v.trim().is_empty() => Some(v),
-        _ => Some("voip.log".to_string()),
+fn resolve_log_path(env_val: Option<&str>, dev_mode: bool) -> Option<String> {
+    match env_val {
+        Some(v) if v.trim().eq_ignore_ascii_case("off") || v.trim() == "0" => None,
+        Some(v) if !v.trim().is_empty() => Some(v.to_string()),
+        _ if dev_mode => Some("voip.log".to_string()),
+        _ => None,
     }
+}
+
+fn log_path() -> Option<String> {
+    let env_val = std::env::var("ZALO_VOIP_LOG").ok();
+    resolve_log_path(env_val.as_deref(), crate::logger::is_dev_mode())
 }
 
 /// UTC timestamp `YYYY-MM-DD HH:MM:SS.mmm` for a Unix time in milliseconds.
@@ -547,4 +553,21 @@ pub fn log_signal_media(act: &str, params: &serde_json::Value) {
             cut(params.get("rtpIP")),
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_log_path;
+
+    #[test]
+    fn resolve_log_path_gates_default_file_on_dev_mode() {
+        assert_eq!(resolve_log_path(None, false), None);
+        assert_eq!(resolve_log_path(None, true), Some("voip.log".to_string()));
+        assert_eq!(
+            resolve_log_path(Some("custom.log"), false),
+            Some("custom.log".to_string())
+        );
+        assert_eq!(resolve_log_path(Some("off"), true), None);
+        assert_eq!(resolve_log_path(Some(" 0 "), true), None);
+    }
 }

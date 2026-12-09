@@ -39,19 +39,26 @@ pub fn encrypt_password(phone: &str, imei: &str, password: &str, salt: &str) -> 
     crate::crypto::encode_aes(enk.as_bytes(), &plain)
 }
 
-/// Salt generator for encrypt_password: 8 random alphanumerics.
+/// Salt generator for `encrypt_password`: 8 random lowercase alphanumerics from OS CSPRNG.
+///
+/// # Panics
+/// Panics if the OS CSPRNG (`getrandom::fill`) fails.
 pub fn random_salt() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
     const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
-        ^ ((std::process::id() as u64) << 17);
     let mut out = String::with_capacity(8);
-    for _ in 0..8 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        out.push(ALPHA[(seed >> 33) as usize % ALPHA.len()] as char);
+    let mut buf = [0u8; 16];
+    while out.len() < 8 {
+        if let Err(e) = getrandom::fill(&mut buf) {
+            panic!("OS CSPRNG failed: {e}");
+        }
+        for &b in &buf {
+            if b < 252 {
+                out.push(ALPHA[(b % 36) as usize] as char);
+                if out.len() == 8 {
+                    break;
+                }
+            }
+        }
     }
     out
 }
@@ -349,4 +356,21 @@ pub fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_salt_generates_eight_lowercase_alnum_chars() {
+        let s1 = random_salt();
+        let s2 = random_salt();
+        assert_eq!(s1.len(), 8);
+        assert_eq!(s2.len(), 8);
+        assert!(s1
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '0'..='9')));
+        assert_ne!(s1, s2);
+    }
 }

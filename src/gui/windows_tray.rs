@@ -243,6 +243,7 @@ impl Tray {
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
             tip_data.szTip = wide_text("ctdozlite");
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
+            crate::os_notify::register_windows_tray_hwnd(self.hwnd as usize);
             true
         }
     }
@@ -275,6 +276,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 impl Drop for Tray {
     fn drop(&mut self) {
+        crate::os_notify::unregister_windows_tray_hwnd(self.hwnd as usize);
         // SAFETY: The GUI thread still owns the window, class, and callbacks.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd));
@@ -357,22 +359,26 @@ fn queue_action(callbacks: &Callbacks, action: Action) {
     }
 }
 
+fn tray_menu_labels(en: bool) -> (windows_sys::core::PCWSTR, windows_sys::core::PCWSTR) {
+    if en {
+        (w!("Open ctdozlite"), w!("Quit ctdozlite"))
+    } else {
+        (w!("Mở ctdozlite"), w!("Thoát hoàn toàn"))
+    }
+}
+
 fn tray_menu(hwnd: HWND, anchor: WPARAM) -> Option<Action> {
     let x = (anchor as u16 as i16) as i32;
     let y = ((anchor >> 16) as u16 as i16) as i32;
+    let (open_label, quit_label) = tray_menu_labels(crate::i18n::is_english());
     // SAFETY: hwnd is the live callback window and the popup is local to this call.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return None;
         }
-        let result = if AppendMenuW(menu, MF_STRING, OPEN_COMMAND as usize, w!("Mở ctdozlite")) != 0
-            && AppendMenuW(
-                menu,
-                MF_STRING,
-                QUIT_COMMAND as usize,
-                w!("Thoát hoàn toàn"),
-            ) != 0
+        let result = if AppendMenuW(menu, MF_STRING, OPEN_COMMAND as usize, open_label) != 0
+            && AppendMenuW(menu, MF_STRING, QUIT_COMMAND as usize, quit_label) != 0
         {
             SetForegroundWindow(hwnd);
             let selected = TrackPopupMenu(
@@ -398,5 +404,31 @@ fn tray_menu(hwnd: HWND, anchor: WPARAM) -> Option<Action> {
         };
         DestroyMenu(menu);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn pcwstr_to_string(ptr: windows_sys::core::PCWSTR) -> String {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    #[test]
+    fn tray_menu_labels_localize_for_vietnamese_and_english() {
+        let (vi_open, vi_quit) = tray_menu_labels(false);
+        let (en_open, en_quit) = tray_menu_labels(true);
+        // SAFETY: `w!(...)` produces static null-terminated UTF-16 slices.
+        unsafe {
+            assert_eq!(pcwstr_to_string(vi_open), "Mở ctdozlite");
+            assert_eq!(pcwstr_to_string(vi_quit), "Thoát hoàn toàn");
+            assert_eq!(pcwstr_to_string(en_open), "Open ctdozlite");
+            assert_eq!(pcwstr_to_string(en_quit), "Quit ctdozlite");
+        }
     }
 }

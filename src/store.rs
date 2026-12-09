@@ -194,6 +194,72 @@ pub fn db_path_for_account(uin: &str) -> String {
     }
 }
 
+fn is_missing_json_field(val: Option<&serde_json::Value>) -> bool {
+    match val {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn merge_stored_raw_json(existing_raw: &str, incoming_raw: &str) -> String {
+    if existing_raw.trim().is_empty() || existing_raw.trim() == "{}" {
+        return incoming_raw.to_string();
+    }
+    let Ok(serde_json::Value::Object(existing_obj)) =
+        serde_json::from_str::<serde_json::Value>(existing_raw)
+    else {
+        return incoming_raw.to_string();
+    };
+    let Ok(serde_json::Value::Object(mut out)) =
+        serde_json::from_str::<serde_json::Value>(incoming_raw)
+    else {
+        return incoming_raw.to_string();
+    };
+    const PRESERVED_MEDIA_KEYS: [&str; 15] = [
+        "link_url",
+        "link_thumb",
+        "photo_original_url",
+        "local_path",
+        "link_title",
+        "link_desc",
+        "link_src",
+        "file_size",
+        "media_size",
+        "media_group",
+        "oa_card",
+        "stickerId",
+        "cateId",
+        "type",
+        "duration",
+    ];
+    for key in ["link_url", "link_thumb", "photo_original_url"] {
+        if out
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(crate::chat::is_device_local_media_uri)
+        {
+            out.remove(key);
+        }
+    }
+    for key in PRESERVED_MEDIA_KEYS {
+        if is_missing_json_field(out.get(key)) {
+            if let Some(existing_val) = existing_obj.get(key) {
+                let skip_device_uri = matches!(
+                    key,
+                    "link_url" | "link_thumb" | "photo_original_url"
+                ) && existing_val
+                    .as_str()
+                    .is_some_and(crate::chat::is_device_local_media_uri);
+                if !skip_device_uri && !is_missing_json_field(Some(existing_val)) {
+                    out.insert(key.to_string(), existing_val.clone());
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(out).to_string()
+}
+
 impl MessageStore {
     /// Messages per thread loaded at startup / on refresh. The list only needs the newest one
     /// for ordering and preview; opening a thread reads deeper (`LoadGroupHistory`).
@@ -286,6 +352,14 @@ impl MessageStore {
         if user_ver < 2 {
             Self::heal_sync_v2_misdecoded_rows(&conn)?;
             conn.execute_batch("PRAGMA user_version = 2;")?;
+        }
+        if user_ver < 3 {
+            Self::heal_english_tag_media_rows(&conn)?;
+            conn.execute_batch("PRAGMA user_version = 3;")?;
+        }
+        if user_ver < 4 {
+            Self::heal_device_uri_media_rows(&conn)?;
+            conn.execute_batch("PRAGMA user_version = 4;")?;
         }
 
         Ok(Self { conn })
@@ -457,6 +531,191 @@ impl MessageStore {
             }
         }
 
+        if !updates.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut upd_stmt = tx.prepare(
+                    "UPDATE messages SET text = ?2, msg_type = ?3, raw_json = ?4 WHERE msg_id = ?1",
+                )?;
+                for (mid, new_text, new_type, new_raw) in updates {
+                    let _ = upd_stmt.execute(params![mid, new_text, new_type, new_raw]);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// One-time migration (`user_version = 3`): upgrades `[Photo]`/`[Hình ảnh]` and
+    /// `[File]`/`[Tập tin]` rows saved as `chat.text`/`webchat` to `chat.photo`/`share.file`
+    /// with `link_src` metadata.
+    fn heal_english_tag_media_rows(conn: &Connection) -> Result<()> {
+        let mut updates: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT msg_id, text, raw_json
+                 FROM messages
+                 WHERE msg_type IN ('', 'chat.text', 'webchat', 'text')
+                   AND (text LIKE '%[Photo]%' OR text LIKE '%[Hình ảnh]%' OR text LIKE '%[File]%' OR text LIKE '%[Tập tin]%')",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let msg_id: String = row.get(0)?;
+                let text: String = row.get::<_, String>(1).unwrap_or_default();
+                let raw_json: String = row.get::<_, String>(2).unwrap_or_default();
+                let mut map = serde_json::from_str::<serde_json::Value>(&raw_json)
+                    .ok()
+                    .and_then(|v| match v {
+                        serde_json::Value::Object(m) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if map.get("vanished").and_then(|v| v.as_bool()) == Some(true)
+                    || text.trim() == "[Tin nhắn đã thu hồi]"
+                    || text.trim() == crate::chat::VANISH_EXPIRED_TEXT
+                {
+                    continue;
+                }
+                if crate::chat::is_photo_prefix_text(&text)
+                    && !crate::chat::is_file_prefix_text(&text)
+                {
+                    map.entry("link_src")
+                        .or_insert_with(|| serde_json::json!("Hình ảnh Zalo"));
+                    if !map.contains_key("link_url") {
+                        if let Some(th) = map.get("link_thumb").cloned() {
+                            map.insert("link_url".into(), th);
+                        }
+                    }
+                    if !map.contains_key("link_thumb") {
+                        if let Some(u) = map.get("link_url").cloned() {
+                            map.insert("link_thumb".into(), u);
+                        }
+                    }
+                    updates.push((
+                        msg_id,
+                        "chat.photo".to_string(),
+                        serde_json::Value::Object(map).to_string(),
+                    ));
+                } else if crate::chat::is_file_prefix_text(&text) {
+                    map.entry("link_src")
+                        .or_insert_with(|| serde_json::json!("Tập tin Zalo"));
+                    updates.push((
+                        msg_id,
+                        "share.file".to_string(),
+                        serde_json::Value::Object(map).to_string(),
+                    ));
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut upd_stmt =
+                    tx.prepare("UPDATE messages SET msg_type = ?2, raw_json = ?3 WHERE msg_id = ?1")?;
+                for (mid, new_type, new_raw) in updates {
+                    let _ = upd_stmt.execute(params![mid, new_type, new_raw]);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// One-time migration (`user_version = 4`): clears phone-local `content://` / `file://` URIs
+    /// from `link_url`/`link_thumb`/`photo_original_url` and converts raw `content://.../images/...`
+    /// text rows to `chat.photo` (`[Hình ảnh]`) so cached/imported media heals cleanly.
+    fn heal_device_uri_media_rows(conn: &Connection) -> Result<()> {
+        let mut updates: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT msg_id, text, msg_type, raw_json
+                 FROM messages
+                 WHERE text LIKE 'content://%'
+                    OR text LIKE 'file://%'
+                    OR text LIKE '/storage/emulated/%'
+                    OR text LIKE 'ph://%'
+                    OR raw_json LIKE '%content://%'
+                    OR raw_json LIKE '%file://%'
+                    OR raw_json LIKE '%/storage/emulated/%'",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let msg_id: String = row.get(0)?;
+                let text: String = row.get::<_, String>(1).unwrap_or_default();
+                let msg_type: String = row.get::<_, String>(2).unwrap_or_default();
+                let raw_json: String = row.get::<_, String>(3).unwrap_or_default();
+                let mut map = serde_json::from_str::<serde_json::Value>(&raw_json)
+                    .ok()
+                    .and_then(|v| match v {
+                        serde_json::Value::Object(m) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if map.get("vanished").and_then(|v| v.as_bool()) == Some(true)
+                    || text.trim() == "[Tin nhắn đã thu hồi]"
+                    || text.trim() == crate::chat::VANISH_EXPIRED_TEXT
+                {
+                    continue;
+                }
+                let uri_keys = ["link_url", "link_thumb", "photo_original_url"];
+                let has_device_img_in_meta = uri_keys.iter().any(|k| {
+                    map.get(*k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(crate::chat::is_device_local_image_uri)
+                });
+                let mut meta_changed = false;
+                for k in uri_keys {
+                    if map
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(crate::chat::is_device_local_media_uri)
+                    {
+                        map.remove(k);
+                        meta_changed = true;
+                    }
+                }
+                let is_recalled = text.trim_start().starts_with("[Đã thu hồi]");
+                let text_is_device_uri = crate::chat::is_device_local_media_uri(&text);
+                let is_img = has_device_img_in_meta
+                    || crate::chat::is_device_local_image_uri(&text)
+                    || msg_type == "chat.photo";
+                let mut new_text = text.clone();
+                let mut new_type = msg_type.clone();
+                if is_img {
+                    if msg_type != "chat.undo" {
+                        new_type = "chat.photo".to_string();
+                    }
+                    if !map.contains_key("link_src") {
+                        map.insert("link_src".into(), serde_json::json!("Hình ảnh Zalo"));
+                        meta_changed = true;
+                    }
+                    if text_is_device_uri {
+                        new_text = if is_recalled {
+                            "[Đã thu hồi] [Hình ảnh]".to_string()
+                        } else {
+                            "[Hình ảnh]".to_string()
+                        };
+                    }
+                } else if text_is_device_uri {
+                    if matches!(msg_type.as_str(), "" | "webchat" | "chat.text" | "text") {
+                        new_type = "share.file".to_string();
+                    }
+                    new_text = if is_recalled {
+                        "[Đã thu hồi] [Tập tin]".to_string()
+                    } else {
+                        "[Tập tin]".to_string()
+                    };
+                }
+                if meta_changed || new_text != text || new_type != msg_type {
+                    let new_raw = if map.is_empty() {
+                        String::new()
+                    } else {
+                        serde_json::Value::Object(map).to_string()
+                    };
+                    updates.push((msg_id, new_text, new_type, new_raw));
+                }
+            }
+        }
         if !updates.is_empty() {
             let tx = conn.unchecked_transaction()?;
             {
@@ -781,38 +1040,6 @@ impl MessageStore {
         .unwrap_or_default()
     }
 
-    /// Liệt kê script đang bật của các thread cho trước (worker tick: chỉ thread có script mới chạy).
-    pub fn list_enabled_scripts_for(&self, thread_ids: &[String]) -> Vec<crate::thread_script::ThreadScript> {
-        if thread_ids.is_empty() { return Vec::new(); }
-        let placeholders = thread_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT id, thread_id, name, code, trigger, trigger_arg, enabled, created_at, updated_at
-             FROM thread_scripts WHERE enabled != 0 AND thread_id IN ({placeholders}) ORDER BY id ASC"
-        );
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let params_vec: Vec<&dyn rusqlite::ToSql> =
-            thread_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        stmt.query_map(params_vec.as_slice(), |r| {
-            let enabled: i64 = r.get(6).unwrap_or(1);
-            Ok(crate::thread_script::ThreadScript {
-                id: r.get(0).unwrap_or(0),
-                thread_id: r.get(1).unwrap_or_default(),
-                name: r.get(2).unwrap_or_default(),
-                code: r.get(3).unwrap_or_default(),
-                trigger: r.get(4).unwrap_or_default(),
-                trigger_arg: r.get(5).unwrap_or_default(),
-                enabled: enabled != 0,
-                created_at: r.get(7).unwrap_or(0),
-                updated_at: r.get(8).unwrap_or(0),
-            })
-        })
-        .ok()
-        .map(|rows| rows.flatten().collect())
-        .unwrap_or_default()
-    }
     /// Liệt kê mọi script đang bật trong DB (worker tick interval: DB per-acc nên không lẫn acc).
     pub fn all_enabled_scripts(&self) -> Vec<crate::thread_script::ThreadScript> {
         let mut stmt = match self.conn.prepare(
@@ -942,17 +1169,6 @@ impl MessageStore {
         Ok(())
     }
 
-    pub fn bridge_sent_has(&self, tg_key: &str) -> bool {
-        let _ = Self::ensure_script_schema(&self.conn);
-        self.conn
-            .query_row(
-                "SELECT 1 FROM bridge_sent WHERE tg_key = ?1",
-                rusqlite::params![tg_key],
-                |_| Ok(()),
-            )
-            .is_ok()
-    }
-
     /// Delete one bridge mapping (file itself removed by caller).
     pub fn bridge_file_delete(&mut self, msg_id: &str) -> Result<()> {
         let _ = Self::ensure_script_schema(&self.conn);
@@ -1078,16 +1294,6 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
-    /// Tin có đang lưu không?
-    pub fn is_message_saved(&self, msg_id: &str) -> bool {
-        if msg_id.is_empty() { return false; }
-        self.conn.query_row(
-            "SELECT 1 FROM saved_items WHERE msg_id = ?1",
-            params![msg_id],
-            |_| Ok(()),
-        ).is_ok()
-    }
-
     /// Ghi chú / hạn cho tin đã lưu. Tin chưa lưu → upsert luôn.
     pub fn set_saved_note_due(&mut self, msg_id: &str, thread_id: &str, note: &str, due_at: i64) -> Result<()> {
         if msg_id.is_empty() { return Ok(()); }
@@ -1127,6 +1333,19 @@ impl MessageStore {
     /// Tin đã lưu tới hạn (`due_at > 0 && due_at <= now`).
     pub fn due_saved_items(&self, now_sec: i64) -> Vec<SavedItem> {
         self.list_saved_items().into_iter().filter(|s| s.due_at > 0 && s.due_at <= now_sec).collect()
+    }
+
+    /// Claim and clear due timestamps for past-due saved items (`due_at > 0 && due_at <= now_sec`)
+    /// so each due reminder toasts at most once.
+    pub fn claim_due_saved_items(&mut self, now_sec: i64) -> Vec<SavedItem> {
+        let due = self.due_saved_items(now_sec);
+        if !due.is_empty() {
+            let _ = self.conn.execute(
+                "UPDATE saved_items SET due_at = 0 WHERE due_at > 0 AND due_at <= ?1",
+                params![now_sec],
+            );
+        }
+        due
     }
     // ── Drafts + message reminders (WaveA1) ─────────────────────────
     /// Lấy nháp composer của 1 thread. DB thiếu bảng → `None` (không crash tick nền).
@@ -1299,19 +1518,63 @@ impl MessageStore {
     }
 
     // ── Search operators (WaveA2) ─────────────────────────────────
+    /// Escape SQL `LIKE` metacharacters (`\` first, then `%` and `_`) for `ESCAPE '\'`.
+    fn escape_sql_like(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '%' => out.push_str("\\%"),
+                '_' => out.push_str("\\_"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn row_to_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+        let is_outgoing_num: i64 = row.get(7)?;
+        Ok(StoredMessage {
+            msg_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            sender_id: row.get(2).unwrap_or_default(),
+            sender_name: row.get(3).unwrap_or_default(),
+            text: row.get(4).unwrap_or_default(),
+            msg_type: row.get(5).unwrap_or_default(),
+            ts: row.get(6)?,
+            is_outgoing: is_outgoing_num != 0,
+            raw_json: row.get(8).unwrap_or_default(),
+        })
+    }
+
+    fn row_str_col<'r>(row: &'r rusqlite::Row<'_>, idx: usize) -> &'r str {
+        match row.get_ref(idx) {
+            Ok(rusqlite::types::ValueRef::Text(bytes)) => std::str::from_utf8(bytes).unwrap_or(""),
+            _ => "",
+        }
+    }
+
     /// Query SQLite messages với operators: from:, in:, has:link|file|image|voice,
     /// before:/after: (YYYY-MM-DD), is:starred|pinned, "cụm chính xác", #hashtag.
     pub fn search_messages_advanced(&self, query: &crate::store::SearchQuery, limit: usize) -> Result<Vec<StoredMessage>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut sql = String::from(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json FROM messages WHERE 1 = 1",
         );
-        /// Mỗi điều kiện thêm 1 placeholder `?` để rusqlite bind đúng thứ tự.
         enum P { S(String), I(i64) }
         let mut args: Vec<P> = Vec::new();
-        let like = |s: &str| format!("%{}%", s.replace('%', "\\%").replace('_', "\\_"));
+        let like = |s: &str| format!("%{}%", Self::escape_sql_like(s));
+        let mut rust_from: Option<String> = None;
+        let mut rust_text_needles: Vec<String> = Vec::new();
         if let Some(f) = &query.from {
-            sql.push_str(" AND (LOWER(sender_name) LIKE LOWER(?) ESCAPE '\\')");
-            args.push(P::S(like(f)));
+            if f.is_ascii() {
+                sql.push_str(" AND (LOWER(sender_name) LIKE LOWER(?) ESCAPE '\\')");
+                args.push(P::S(like(f)));
+            } else {
+                rust_from = Some(f.to_lowercase());
+            }
         }
         if let Some(t) = &query.in_thread {
             sql.push_str(" AND thread_id = ?");
@@ -1340,19 +1603,37 @@ impl MessageStore {
             sql.push_str(" AND INSTR(COALESCE(raw_json,''), '\"is_pinned\"') > 0");
         }
         for ph in &query.phrases {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(ph)));
+            if ph.is_ascii() {
+                sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                args.push(P::S(like(ph)));
+            } else {
+                rust_text_needles.push(ph.to_lowercase());
+            }
         }
         for tag in &query.hashtags {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(&format!("#{tag}"))));
+            let needle = format!("#{tag}");
+            if needle.is_ascii() {
+                sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                args.push(P::S(like(&needle)));
+            } else {
+                rust_text_needles.push(needle.to_lowercase());
+            }
         }
         for w in &query.words {
-            sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
-            args.push(P::S(like(w)));
+            if w.is_ascii() {
+                sql.push_str(" AND LOWER(text) LIKE LOWER(?) ESCAPE '\\'");
+                args.push(P::S(like(w)));
+            } else {
+                rust_text_needles.push(w.to_lowercase());
+            }
         }
-        sql.push_str(" ORDER BY ts DESC LIMIT ?");
-        args.push(P::I(limit as i64));
+        let needs_unicode_filter = rust_from.is_some() || !rust_text_needles.is_empty();
+        if needs_unicode_filter {
+            sql.push_str(" ORDER BY ts DESC");
+        } else {
+            sql.push_str(" ORDER BY ts DESC LIMIT ?");
+            args.push(P::I(limit.min(i64::MAX as usize) as i64));
+        }
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args.iter().map(|a| match a {
             P::S(s) => s as &dyn rusqlite::ToSql,
@@ -1360,16 +1641,24 @@ impl MessageStore {
         })))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let is_outgoing_num: i64 = row.get(7)?;
-            out.push(StoredMessage {
-                msg_id: row.get(0)?, thread_id: row.get(1)?,
-                sender_id: row.get(2).unwrap_or_default(),
-                sender_name: row.get(3).unwrap_or_default(),
-                text: row.get(4).unwrap_or_default(),
-                msg_type: row.get(5).unwrap_or_default(),
-                ts: row.get(6)?, is_outgoing: is_outgoing_num != 0,
-                raw_json: row.get(8).unwrap_or_default(),
-            });
+            if needs_unicode_filter {
+                if let Some(ref f_lower) = rust_from {
+                    let sender = Self::row_str_col(row, 3);
+                    if !sender.to_lowercase().contains(f_lower.as_str()) {
+                        continue;
+                    }
+                }
+                if !rust_text_needles.is_empty() {
+                    let text_lower = Self::row_str_col(row, 4).to_lowercase();
+                    if !rust_text_needles.iter().all(|n| text_lower.contains(n.as_str())) {
+                        continue;
+                    }
+                }
+            }
+            out.push(Self::row_to_stored_message(row)?);
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -1490,6 +1779,18 @@ impl MessageStore {
                     params![msg.msg_id],
                 );
             } else if !msg.raw_json.is_empty() {
+                let existing_raw = self
+                    .conn
+                    .query_row(
+                        "SELECT raw_json FROM messages WHERE msg_id = ?1",
+                        params![msg.msg_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+                let merged_raw = existing_raw
+                    .as_deref()
+                    .map(|ex| merge_stored_raw_json(ex, &msg.raw_json))
+                    .unwrap_or_else(|| msg.raw_json.clone());
                 let _ = self.conn.execute(
                     "UPDATE messages
                      SET raw_json = ?1,
@@ -1513,7 +1814,7 @@ impl MessageStore {
                          END
                      WHERE msg_id = ?3
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![msg.raw_json, msg.msg_type, msg.msg_id, msg.text],
+                    params![merged_raw, msg.msg_type, msg.msg_id, msg.text],
                 );
             } else if trimmed.starts_with("[Đã thu hồi]") {
                 let _ = self.conn.execute(
@@ -1592,35 +1893,98 @@ impl MessageStore {
     /// Search messages across all threads by keyword (case-insensitive substring match) (#35).
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
         let q = query.trim();
-        if q.is_empty() {
+        if q.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        if q.is_ascii() {
+            let pattern = format!("%{}%", Self::escape_sql_like(q));
+            let mut stmt = self.conn.prepare(
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
+                    OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
+                 ORDER BY ts DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                params![pattern, limit.min(i64::MAX as usize) as i64],
+                Self::row_to_stored_message,
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            return Ok(out);
+        }
+        let needle = q.to_lowercase();
         let mut stmt = self.conn.prepare(
             "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
              FROM messages
-             WHERE LOWER(text) LIKE LOWER(?1) ESCAPE '\\'
-                OR LOWER(sender_name) LIKE LOWER(?1) ESCAPE '\\'
-             ORDER BY ts DESC
-             LIMIT ?2",
+             ORDER BY ts DESC",
         )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], |row| {
-            let is_outgoing_num: i64 = row.get(7)?;
-            Ok(StoredMessage {
-                msg_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                sender_id: row.get(2).unwrap_or_default(),
-                sender_name: row.get(3).unwrap_or_default(),
-                text: row.get(4).unwrap_or_default(),
-                msg_type: row.get(5).unwrap_or_default(),
-                ts: row.get(6)?,
-                is_outgoing: is_outgoing_num != 0,
-                raw_json: row.get(8).unwrap_or_default(),
-            })
-        })?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        while let Some(row) = rows.next()? {
+            let matches_text = Self::row_str_col(row, 4).to_lowercase().contains(&needle);
+            let matches_sender =
+                !matches_text && Self::row_str_col(row, 3).to_lowercase().contains(&needle);
+            if matches_text || matches_sender {
+                out.push(Self::row_to_stored_message(row)?);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Search messages inside a single thread by case-insensitive keyword substring, newest-first.
+    pub fn search_messages_in_thread(
+        &self,
+        thread_id: &str,
+        keyword: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>> {
+        let q = keyword.trim();
+        if thread_id.is_empty() || q.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        if q.is_ascii() {
+            let pattern = format!("%{}%", Self::escape_sql_like(q));
+            let mut stmt = self.conn.prepare(
+                "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+                 FROM messages
+                 WHERE thread_id = ?1
+                   AND LOWER(text) LIKE LOWER(?2) ESCAPE '\\'
+                 ORDER BY ts DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![thread_id, pattern, limit.min(i64::MAX as usize) as i64],
+                Self::row_to_stored_message,
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            return Ok(out);
+        }
+        let needle = q.to_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY ts DESC",
+        )?;
+        let mut rows = stmt.query(params![thread_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if Self::row_str_col(row, 4).to_lowercase().contains(&needle) {
+                out.push(Self::row_to_stored_message(row)?);
+                if out.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -1831,6 +2195,30 @@ impl MessageStore {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    /// Retrieve the newest `limit` messages for `thread_id` in ascending `ts` order.
+    pub fn recent_messages_for(&self, thread_id: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        if thread_id.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages
+             WHERE thread_id = ?1
+             ORDER BY ts DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![thread_id, limit.min(i64::MAX as usize) as i64],
+            Self::row_to_stored_message,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        out.reverse();
+        Ok(out)
     }
 
     /// Đếm toàn bộ tin đã lưu của 1 thread (không cap) — dùng cho thống kê nhóm.
@@ -2168,6 +2556,7 @@ impl MessageStore {
                 let mut is_pinned = false;
                 let mut is_starred = false;
                 let mut is_edited = false;
+                let mut raw_had_device_img = false;
                 let mut link_url = None;
                 let mut link_title = None;
                 let mut link_desc = None;
@@ -2177,6 +2566,8 @@ impl MessageStore {
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
+                let mut file_size: Option<u64> = None;
+                let mut local_path: Option<String> = None;
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -2224,6 +2615,8 @@ impl MessageStore {
                             existing.oa_card = None;
                             existing.media_group = None;
                             existing.media_size = None;
+                            existing.file_size = None;
+                            existing.local_path = None;
                             existing.sticker_id = None;
                             existing.sticker_cate_id = None;
                             existing.sticker_type = None;
@@ -2295,9 +2688,18 @@ impl MessageStore {
                             .get("is_edited")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
+                        raw_had_device_img = val
+                            .get("link_url")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(crate::chat::is_device_local_image_uri)
+                            || val
+                                .get("link_thumb")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(crate::chat::is_device_local_image_uri);
                         link_url = val
                             .get("link_url")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !crate::chat::is_device_local_media_uri(s))
                             .map(str::to_string);
                         link_title = val
                             .get("link_title")
@@ -2310,10 +2712,12 @@ impl MessageStore {
                         link_thumb = val
                             .get("link_thumb")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !crate::chat::is_device_local_media_uri(s))
                             .map(str::to_string);
                         photo_original_url = val
                             .get("photo_original_url")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !crate::chat::is_device_local_media_uri(s))
                             .map(str::to_string);
                         link_src = val
                             .get("link_src")
@@ -2328,6 +2732,15 @@ impl MessageStore {
                         media_size = val
                             .get("media_size")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        file_size = val.get("file_size").and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        });
+                        local_path = val
+                            .get("local_path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
                     }
                 }
                 let is_video_url = link_url.as_deref().is_some_and(|u| {
@@ -2344,6 +2757,19 @@ impl MessageStore {
                 } else {
                     parsed_kind
                 };
+                if raw_had_device_img || crate::chat::is_device_local_image_uri(&final_text) {
+                    final_kind = crate::message_model::MessageKind::Photo;
+                    if link_src.is_none() {
+                        link_src = Some("Hình ảnh Zalo".to_string());
+                    }
+                    if crate::chat::is_device_local_media_uri(&final_text) {
+                        final_text = if final_text.trim_start().starts_with("[Đã thu hồi]") {
+                            "[Đã thu hồi] [Hình ảnh]".to_string()
+                        } else {
+                            "[Hình ảnh]".to_string()
+                        };
+                    }
+                }
                 if sm.msg_type == "chat.ecall"
                     || link_title.as_deref() == Some("sendBubbleMessage")
                 {
@@ -2372,6 +2798,47 @@ impl MessageStore {
                         || (final_text.len() > 20 && !final_text.contains(' '))
                     {
                         final_text = "[Video]".to_string();
+                    }
+                } else if oa_card.is_none()
+                    && (final_kind == crate::message_model::MessageKind::File
+                        || link_src.as_deref() == Some("Tập tin Zalo")
+                        || (final_kind == crate::message_model::MessageKind::Text
+                            && crate::chat::is_file_prefix_text(&final_text)))
+                {
+                    final_kind = crate::message_model::MessageKind::File;
+                    if link_src.is_none() {
+                        link_src = Some("Tập tin Zalo".to_string());
+                    }
+                    if link_title.is_none()
+                        || link_title
+                            .as_deref()
+                            .is_some_and(crate::chat::is_file_prefix_text)
+                    {
+                        let resolved = crate::chat::resolve_attachment_file_name(
+                            link_title.as_deref(),
+                            &final_text,
+                            link_url.as_deref().unwrap_or_default(),
+                        );
+                        if resolved != "tap_tin_zalo" {
+                            link_title = Some(resolved);
+                        }
+                    }
+                } else if oa_card.is_none()
+                    && (final_kind == crate::message_model::MessageKind::Photo
+                        || link_src.as_deref() == Some("Hình ảnh Zalo")
+                        || (final_kind == crate::message_model::MessageKind::Text
+                            && crate::chat::is_photo_prefix_text(&final_text)
+                            && !crate::chat::is_file_prefix_text(&final_text)))
+                {
+                    final_kind = crate::message_model::MessageKind::Photo;
+                    if link_src.is_none() {
+                        link_src = Some("Hình ảnh Zalo".to_string());
+                    }
+                    if link_url.is_none() && link_thumb.is_some() {
+                        link_url = link_thumb.clone();
+                    }
+                    if link_thumb.is_none() && link_url.is_some() {
+                        link_thumb = link_url.clone();
                     }
                 }
                 let cm = ChatMessage {
@@ -2412,6 +2879,8 @@ impl MessageStore {
                     oa_card,
                     media_group,
                     media_size,
+                    file_size,
+                    local_path,
 
                     ..Default::default()
                 };
@@ -2428,8 +2897,30 @@ impl MessageStore {
                         existing.link_title = None;
                         existing.link_desc = None;
                     }
+                    if existing
+                        .link_url
+                        .as_deref()
+                        .is_some_and(crate::chat::is_device_local_media_uri)
+                    {
+                        existing.link_url = None;
+                    }
+                    if existing
+                        .link_thumb
+                        .as_deref()
+                        .is_some_and(crate::chat::is_device_local_media_uri)
+                    {
+                        existing.link_thumb = None;
+                    }
+                    if existing
+                        .photo_original_url
+                        .as_deref()
+                        .is_some_and(crate::chat::is_device_local_media_uri)
+                    {
+                        existing.photo_original_url = None;
+                    }
                     let stale_sync_v2_cache = !cm.text.is_empty()
                         && (existing.text.trim().is_empty()
+                            || crate::chat::is_device_local_media_uri(&existing.text)
                             || (crate::history_sync::is_raw_call_duration_text(&existing.text)
                                 && (cm.text.starts_with("📞") || cm.text.starts_with("📹")))
                             || (existing.text == "[Tin nhắn thoại]" && cm.text == "[Hình ảnh]")
@@ -2462,6 +2953,12 @@ impl MessageStore {
                         existing.reply_to_id = cm.reply_to_id;
                         existing.reply_to_sender = cm.reply_to_sender;
                         existing.reply_to_text = cm.reply_to_text;
+                    }
+                    if existing.link_title.is_none() && cm.link_title.is_some() {
+                        existing.link_title = cm.link_title.clone();
+                    }
+                    if existing.link_src.is_none() && cm.link_src.is_some() {
+                        existing.link_src = cm.link_src.clone();
                     }
                     if existing.link_url.is_none() && cm.link_url.is_some() {
                         existing.link_url = cm.link_url;
@@ -2516,6 +3013,12 @@ impl MessageStore {
                     if existing.media_size.is_none() {
                         existing.media_size = cm.media_size;
                     }
+                    if existing.file_size.is_none() {
+                        existing.file_size = cm.file_size;
+                    }
+                    if existing.local_path.is_none() {
+                        existing.local_path = cm.local_path;
+                    }
                 } else {
                     t.messages.push(cm);
                     loaded_count += 1;
@@ -2537,7 +3040,10 @@ impl MessageStore {
 impl From<&ChatMessage> for StoredMessage {
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
-        let msg_type = if let Some(sid) = m.sticker_id {
+        let vanished = crate::chat::is_vanished_message(m);
+        let msg_type = if vanished {
+            "chat.text".to_string()
+        } else if let Some(sid) = m.sticker_id {
             let cid = m.sticker_cate_id.unwrap_or(0);
             let st = m.sticker_type.unwrap_or(7);
             meta.insert("stickerId".into(), serde_json::json!(sid));
@@ -2546,9 +3052,22 @@ impl From<&ChatMessage> for StoredMessage {
             "chat.sticker".to_string()
         } else {
             match m.kind {
+                crate::message_model::MessageKind::File => "share.file".to_string(),
+                crate::message_model::MessageKind::Photo => "chat.photo".to_string(),
+                crate::message_model::MessageKind::Video => "chat.video.msg".to_string(),
+                crate::message_model::MessageKind::Voice => "chat.voice".to_string(),
+                crate::message_model::MessageKind::Sticker => "chat.sticker".to_string(),
+                crate::message_model::MessageKind::Link => "chat.recommended".to_string(),
+                crate::message_model::MessageKind::Location => "chat.location.new".to_string(),
+                crate::message_model::MessageKind::Contact => "chat.contact".to_string(),
+                crate::message_model::MessageKind::Gif => "chat.gif".to_string(),
+                crate::message_model::MessageKind::Recall => "chat.undo".to_string(),
+                crate::message_model::MessageKind::System => "chat.system".to_string(),
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
-                _ => "chat.text".to_string(),
+                crate::message_model::MessageKind::Delete => "chat.delete".to_string(),
+                crate::message_model::MessageKind::Text
+                | crate::message_model::MessageKind::Unknown => "chat.text".to_string(),
             }
         };
         if let Some(ref rid) = m.reply_to_id {
@@ -2608,7 +3127,13 @@ impl From<&ChatMessage> for StoredMessage {
         if let Some(size) = &m.media_size {
             meta.insert("media_size".into(), serde_json::json!(size));
         }
-        let raw_json = if meta.is_empty() || crate::chat::is_vanished_message(m) {
+        if let Some(fsize) = m.file_size {
+            meta.insert("file_size".into(), serde_json::json!(fsize));
+        }
+        if let Some(lpath) = &m.local_path {
+            meta.insert("local_path".into(), serde_json::json!(lpath));
+        }
+        let raw_json = if meta.is_empty() || vanished {
             String::new()
         } else {
             serde_json::Value::Object(meta).to_string()
@@ -2770,11 +3295,190 @@ pub struct ImportReport {
     pub threads_imported: usize,
     pub messages_imported: usize,
     pub sources_read: Vec<String>,
+    #[serde(default)]
+    pub encrypted_dbs_skipped: usize,
+    #[serde(default)]
+    pub other_account_uins_found: Vec<String>,
 }
 
-/// Import / migrate message history from an existing SQLite database (`.db`/`.sqlite`),
-/// a JSON backup (`threads_cache.json` or export JSON), or a directory containing them (#9).
-pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Result<ImportReport> {
+/// Discovery snapshot of an official Zalo PC installation and local data folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZaloPcDetection {
+    pub data_dir: Option<std::path::PathBuf>,
+    pub account_uins: Vec<String>,
+    pub active_uin_present: bool,
+    pub message_db_count: usize,
+    pub received_files_dir: Option<std::path::PathBuf>,
+    pub received_files_count: usize,
+    pub app_installed: bool,
+    pub wasm_cached: bool,
+}
+
+/// Summary returned after migrating chat history, media files, and WASM runtime from Zalo PC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZaloPcMigrationReport {
+    pub import: ImportReport,
+    pub data_dir: Option<std::path::PathBuf>,
+    pub wasm_cached_path: Option<std::path::PathBuf>,
+    pub media_files_copied: usize,
+    pub media_files_skipped: usize,
+    #[serde(default)]
+    pub history_error: Option<String>,
+}
+
+static TEMP_IMPORT_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+struct TempFileGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempFileGuard {
+    fn write_private(prefix: &str, bytes: &[u8]) -> Result<Self> {
+        let seq = TEMP_IMPORT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let safe_prefix: String = prefix
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(24)
+            .collect();
+        let p = std::env::temp_dir().join(format!(
+            "ctdozlite_{safe_prefix}_{}_{}.db",
+            std::process::id(),
+            seq
+        ));
+        crate::data_dir::write_private_atomic(&p, bytes)?;
+        Ok(Self { path: p })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn open_sqlite_readonly(path: &std::path::Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+fn read_file_prefix(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; limit];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn import_ctdozlite_sqlite_conn(
+    src_conn: &Connection,
+    dst: &mut MessageStore,
+    file_path: &std::path::Path,
+    report: &mut ImportReport,
+) -> Result<()> {
+    let has_threads: bool = src_conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    let mut src_threads = Vec::new();
+    if has_threads {
+        if let Ok(mut stmt) = src_conn.prepare(
+            "SELECT thread_id, name, is_group, last_ts,
+                    COALESCE(vanish_duration_sec, 0),
+                    COALESCE(vanish_started_at_sec, 0),
+                    COALESCE(last_read_msg_id, '')
+             FROM threads ORDER BY last_ts DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok(StoredThread {
+                    thread_id: row.get(0)?,
+                    name: row.get(1).unwrap_or_default(),
+                    is_group: row.get::<_, i64>(2).unwrap_or(0) != 0,
+                    last_ts: row.get(3).unwrap_or(0),
+                    vanish_duration_sec: row.get(4).unwrap_or(0),
+                    vanish_started_at_sec: row.get(5).unwrap_or(0),
+                    last_read_msg_id: row.get(6).unwrap_or_default(),
+                })
+            }) {
+                for r in rows.flatten() {
+                    src_threads.push(r);
+                }
+            }
+        }
+    }
+
+    dst.conn.execute_batch("BEGIN")?;
+    let step = (|| -> Result<(usize, usize)> {
+        let mut t_cnt = 0;
+        let mut m_cnt = 0;
+        for st in &src_threads {
+            dst.upsert_thread(st)?;
+            t_cnt += 1;
+        }
+        let mut stmt = src_conn.prepare(
+            "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
+             FROM messages ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let is_out: i64 = row.get(7).unwrap_or(0);
+            Ok(StoredMessage {
+                msg_id: row.get(0)?,
+                thread_id: row.get(1)?,
+                sender_id: row.get(2).unwrap_or_default(),
+                sender_name: row.get(3).unwrap_or_default(),
+                text: row.get(4).unwrap_or_default(),
+                msg_type: row.get(5).unwrap_or_default(),
+                ts: row.get(6).unwrap_or(0),
+                is_outgoing: is_out != 0,
+                raw_json: row.get(8).unwrap_or_default(),
+            })
+        })?;
+        for r in rows {
+            let sm = r?;
+            if dst.upsert_message(&sm)? {
+                m_cnt += 1;
+            }
+        }
+        Ok((t_cnt, m_cnt))
+    })();
+    match step {
+        Ok((tc, mc)) => {
+            dst.conn.execute_batch("COMMIT")?;
+            report.threads_imported += tc;
+            report.messages_imported += mc;
+            report.sources_read.push(
+                file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into(),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            let _ = dst.conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Import / migrate message history into `dst_db_path`, isolating multi-account Zalo PC UIN
+/// subfolders to `target_uin` when non-empty.
+pub fn import_history_from_path_for_account(
+    src: &std::path::Path,
+    dst_db_path: &str,
+    target_uin: &str,
+) -> Result<ImportReport> {
     if !src.exists() {
         anyhow::bail!("Đường dẫn nguồn không tồn tại: {}", src.display());
     }
@@ -2813,120 +3517,50 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
         files_to_import.push(src.to_path_buf());
     }
 
-    if files_to_import.is_empty() {
-        anyhow::bail!(
-            "Không tìm thấy tệp dữ liệu lịch sử (.db, .sqlite, .json) trong {}",
-            src.display()
-        );
-    }
+    let found_loose_files = !files_to_import.is_empty();
+    let mut seen_canon_dst = std::fs::canonicalize(dst_db_path).ok();
 
     for file_path in files_to_import {
         if let Ok(canon_src) = std::fs::canonicalize(&file_path) {
-            if let Ok(canon_dst) = std::fs::canonicalize(dst_db_path) {
-                if canon_src == canon_dst {
+            if let Some(ref canon_dst) = seen_canon_dst {
+                if canon_src == *canon_dst {
                     continue;
                 }
             }
+            if seen_canon_dst.is_none() {
+                seen_canon_dst = std::fs::canonicalize(dst_db_path).ok();
+            }
         }
-        let bytes = std::fs::read(&file_path)?;
-        if bytes.starts_with(b"SQLite format 3") {
-            let src_store = MessageStore::open(file_path.to_string_lossy().as_ref())?;
-            let src_threads = src_store.all_threads().unwrap_or_default();
-            dst.conn.execute_batch("BEGIN")?;
-            let step = (|| -> Result<(usize, usize)> {
-                let mut t_cnt = 0;
-                let mut m_cnt = 0;
-                for st in &src_threads {
-                    dst.upsert_thread(st)?;
-                    t_cnt += 1;
-                }
-                let mut stmt = src_store.conn.prepare(
-                    "SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
-                     FROM messages ORDER BY ts ASC",
-                )?;
-                let rows = stmt.query_map([], |row| {
-                    let is_out: i64 = row.get(7).unwrap_or(0);
-                    Ok(StoredMessage {
-                        msg_id: row.get(0)?,
-                        thread_id: row.get(1)?,
-                        sender_id: row.get(2).unwrap_or_default(),
-                        sender_name: row.get(3).unwrap_or_default(),
-                        text: row.get(4).unwrap_or_default(),
-                        msg_type: row.get(5).unwrap_or_default(),
-                        ts: row.get(6).unwrap_or(0),
-                        is_outgoing: is_out != 0,
-                        raw_json: row.get(8).unwrap_or_default(),
-                    })
-                })?;
-                for r in rows {
-                    let sm = r?;
-                    if dst.upsert_message(&sm)? {
-                        m_cnt += 1;
-                    }
-                }
-                Ok((t_cnt, m_cnt))
-            })();
-            match step {
-                Ok((tc, mc)) => {
-                    dst.conn.execute_batch("COMMIT")?;
-                    report.threads_imported += tc;
-                    report.messages_imported += mc;
-                    report.sources_read.push(
-                        file_path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into(),
-                    );
-                }
-                Err(e) => {
-                    let _ = dst.conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
-            if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(text) {
-                let added = persist_threads(&mut dst, &threads)?;
-                report.threads_imported += threads.len();
-                report.messages_imported += added;
-                report.sources_read.push(
-                    file_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into(),
-                );
-            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
-                if let Some(arr) = val.get("threads").and_then(|v| v.as_array()) {
-                    let threads: Vec<Thread> = arr
-                        .iter()
-                        .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                        .collect();
-                    if !threads.is_empty() {
-                        let added = persist_threads(&mut dst, &threads)?;
-                        report.threads_imported += threads.len();
-                        report.messages_imported += added;
-                        report.sources_read.push(
-                            file_path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into(),
-                        );
-                    }
-                }
-            }
-        } else if bytes.len() >= 4096 {
-            if let Some(decrypted_bytes) = try_decrypt_zalo_pc_database(&bytes) {
-                let tmp_dir = std::env::temp_dir();
-                let tmp_name = format!(
-                    "ctdozlite_import_{}_{}.db",
-                    std::process::id(),
-                    report.sources_read.len()
-                );
-                let tmp_path = tmp_dir.join(tmp_name);
-                if std::fs::write(&tmp_path, &decrypted_bytes).is_ok() {
-                    if let Ok(src_conn) = Connection::open(&tmp_path) {
+        let header = match read_file_prefix(&file_path, 16) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if header.starts_with(b"SQLite format 3\0") {
+            if let Ok(src_conn) = open_sqlite_readonly(&file_path) {
+                let has_messages: bool = src_conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages' LIMIT 1",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if has_messages {
+                    import_ctdozlite_sqlite_conn(&src_conn, &mut dst, &file_path, &mut report)?;
+                } else {
+                    let has_official_msg: bool = src_conn
+                        .query_row(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message' LIMIT 1",
+                            [],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    if has_official_msg {
                         let _ = import_official_zalo_pc_db(
                             &src_conn,
                             &mut dst,
@@ -2934,118 +3568,401 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                             &mut report,
                         );
                     }
-                    let _ = std::fs::remove_file(&tmp_path);
                 }
+            }
+        } else if ext == "json" {
+            let file_len = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+            if file_len > 256 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file_path) else {
+                continue;
+            };
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(text) {
+                    let added = persist_threads(&mut dst, &threads)?;
+                    report.threads_imported += threads.len();
+                    report.messages_imported += added;
+                    report.sources_read.push(
+                        file_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into(),
+                    );
+                } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+                    if let Some(arr) = val.get("threads").and_then(|v| v.as_array()) {
+                        let threads: Vec<Thread> = arr
+                            .iter()
+                            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                            .collect();
+                        if !threads.is_empty() {
+                            let added = persist_threads(&mut dst, &threads)?;
+                            report.threads_imported += threads.len();
+                            report.messages_imported += added;
+                            report.sources_read.push(
+                                file_path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        } else if matches!(ext.as_str(), "db" | "sqlite" | "sqlite3") {
+            let file_len = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+            if !(4096..=512 * 1024 * 1024).contains(&file_len) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file_path) else {
+                continue;
+            };
+            if let Some(decrypted_bytes) = try_decrypt_zalo_pc_database(&bytes) {
+                if let Ok(guard) = TempFileGuard::write_private("import", &decrypted_bytes) {
+                    if let Ok(src_conn) = open_sqlite_readonly(guard.path()) {
+                        let _ = import_official_zalo_pc_db(
+                            &src_conn,
+                            &mut dst,
+                            &file_path,
+                            &mut report,
+                        );
+                    }
+                }
+            } else {
+                report.encrypted_dbs_skipped += 1;
             }
         }
     }
 
-    if src.is_dir() {
-        let _ = scan_and_import_zalo_data_dir(src, &mut dst, &mut report);
+    let found_zalo_structure = if src.is_dir() {
+        scan_and_import_zalo_data_dir_for_account(src, &mut dst, &mut report, target_uin)?
+    } else {
+        false
+    };
+
+    if !found_loose_files && !found_zalo_structure {
+        anyhow::bail!(
+            "Không tìm thấy tệp dữ liệu lịch sử (.db, .sqlite, .json) trong {}",
+            src.display()
+        );
     }
 
     Ok(report)
 }
 
-/// Scan a directory for Zalo PC's `Core/Message` database folder and `Index.db`, decrypting and importing them.
-fn scan_and_import_zalo_data_dir(
-    root: &std::path::Path,
-    dst: &mut MessageStore,
-    report: &mut ImportReport,
-) -> Result<()> {
-    // 1. Recover the 32-char XOR key from Local Storage LevelDB if present
-    let mut cipher_key = recover_zalo_localstorage_key(root);
-    if cipher_key.is_empty() {
-        cipher_key = "de039414865b856ea650d3305b1f387f".to_string();
+fn is_valid_uin_folder_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_zalo_thread_db_stem(stem: &str) -> bool {
+    if let Some(rest) = stem.strip_prefix('g') {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    } else {
+        !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit())
     }
+}
 
-    let mut message_dirs = Vec::new();
-    let mut index_files = Vec::new();
+struct ZaloAccountDbLayout {
+    uin: Option<String>,
+    message_dir: Option<std::path::PathBuf>,
+    index_db: Option<std::path::PathBuf>,
+}
 
-    let search_roots = vec![root.to_path_buf()];
+fn push_uin_core_target(
+    uin: Option<String>,
+    core_dir: &std::path::Path,
+    out: &mut Vec<ZaloAccountDbLayout>,
+) {
+    let msg_dir = core_dir.join("Message");
+    let idx_file = core_dir.join("Index.db");
+    if msg_dir.is_dir() || idx_file.is_file() {
+        out.push(ZaloAccountDbLayout {
+            uin,
+            message_dir: msg_dir.is_dir().then_some(msg_dir),
+            index_db: idx_file.is_file().then_some(idx_file),
+        });
+    }
+}
 
-    for s_root in search_roots {
-        let prod = s_root.join("Database").join("_production");
+fn collect_zalo_account_layouts(root: &std::path::Path) -> Vec<ZaloAccountDbLayout> {
+    let mut out = Vec::new();
+    for prod in [
+        root.join("Database").join("_production"),
+        root.join("_production"),
+    ] {
         if let Ok(entries) = std::fs::read_dir(&prod) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if p.is_dir() {
-                    let msg_dir = p.join("Core").join("Message");
-                    if msg_dir.is_dir() {
-                        message_dirs.push(msg_dir);
-                    }
-                    let idx_file = p.join("Core").join("Index.db");
-                    if idx_file.is_file() {
-                        index_files.push(idx_file);
+                    let uin = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| is_valid_uin_folder_name(s))
+                        .map(str::to_string);
+                    if uin.is_some() {
+                        push_uin_core_target(uin, &p.join("Core"), &mut out);
                     }
                 }
             }
         }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let uin = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| is_valid_uin_folder_name(s))
+                    .map(str::to_string);
+                if uin.is_some() && p.join("Core").is_dir() {
+                    push_uin_core_target(uin, &p.join("Core"), &mut out);
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    if root.join("Core").is_dir() {
+        let inferred_uin = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| is_valid_uin_folder_name(s))
+            .map(str::to_string);
+        push_uin_core_target(inferred_uin, &root.join("Core"), &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if root.join("Message").is_dir() || root.join("Index.db").is_file() {
+        let inferred_uin = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| is_valid_uin_folder_name(s))
+            .map(str::to_string);
+        push_uin_core_target(inferred_uin, root, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let has_thread_db = entries.flatten().any(|e| {
+            let p = e.path();
+            p.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("db"))
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_zalo_thread_db_stem)
+        });
+        if has_thread_db {
+            out.push(ZaloAccountDbLayout {
+                uin: None,
+                message_dir: Some(root.to_path_buf()),
+                index_db: None,
+            });
+        }
+    }
+
+    out
+}
+
+fn find_localstorage_search_root(root: &std::path::Path) -> std::path::PathBuf {
+    let mut cur = Some(root);
+    for _ in 0..5 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if dir
+            .join("Partitions")
+            .join("zalo")
+            .join("Local Storage")
+            .join("leveldb")
+            .is_dir()
+            || dir.join("Local Storage").join("leveldb").is_dir()
+        {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    root.to_path_buf()
+}
+
+/// Scan a directory for Zalo PC's `Core/Message` database folder and `Index.db`, decrypting and importing them.
+fn scan_and_import_zalo_data_dir_for_account(
+    root: &std::path::Path,
+    dst: &mut MessageStore,
+    report: &mut ImportReport,
+    target_uin: &str,
+) -> Result<bool> {
+    let layouts = collect_zalo_account_layouts(root);
+    if layouts.is_empty() {
+        return Ok(false);
+    }
+
+    let ls_root = find_localstorage_search_root(root);
+    let mut key_candidates = recover_zalo_localstorage_key_candidates(&ls_root);
+    let fallback_key = "de039414865b856ea650d3305b1f387f".to_string();
+    if !key_candidates.iter().any(|k| k == &fallback_key) {
+        key_candidates.push(fallback_key.clone());
+    }
+
+    let trimmed_target = target_uin.trim();
+    let mut selected_layouts = Vec::new();
+    for layout in layouts {
+        if !trimmed_target.is_empty() {
+            if let Some(ref found_uin) = layout.uin {
+                if found_uin != trimmed_target {
+                    if !report.other_account_uins_found.iter().any(|u| u == found_uin) {
+                        report.other_account_uins_found.push(found_uin.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        selected_layouts.push(layout);
     }
 
     let mut id_to_name: std::collections::HashMap<String, (String, bool)> =
         std::collections::HashMap::new();
-    for idx_path in index_files {
-        if let Ok(bytes) = std::fs::read(&idx_path) {
-            if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                let tmp_p = std::env::temp_dir().join(format!("idx_{}.db", std::process::id()));
-                if std::fs::write(&tmp_p, &dec).is_ok() {
-                    if let Ok(conn) = Connection::open(&tmp_p) {
+    for layout in &selected_layouts {
+        let Some(ref idx_path) = layout.index_db else {
+            continue;
+        };
+        let Ok(header) = read_file_prefix(idx_path, 16) else {
+            continue;
+        };
+        if header.starts_with(b"SQLite format 3\0") {
+            if let Ok(conn) = open_sqlite_readonly(idx_path) {
+                let _ = query_names_from_index_db(&conn, &mut id_to_name);
+            }
+            continue;
+        }
+        let idx_len = std::fs::metadata(idx_path).map(|m| m.len()).unwrap_or(0);
+        if !(4096..=512 * 1024 * 1024).contains(&idx_len) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(idx_path) else {
+            continue;
+        };
+        let mut matched_idx = None;
+        for (idx, cand) in key_candidates.iter().enumerate() {
+            if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cand.as_bytes()) {
+                if let Ok(guard) = TempFileGuard::write_private("idx", &dec) {
+                    if let Ok(conn) = open_sqlite_readonly(guard.path()) {
                         let _ = query_names_from_index_db(&conn, &mut id_to_name);
-                    }
-                    let _ = std::fs::remove_file(&tmp_p);
-                }
-            }
-        }
-    }
-
-    for msg_dir in message_dirs {
-        if let Ok(entries) = std::fs::read_dir(msg_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("db") {
-                    let stem = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        if let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cipher_key.as_bytes()) {
-                            let tmp_p = std::env::temp_dir().join(format!(
-                                "msg_{}_{}.db",
-                                std::process::id(),
-                                stem
-                            ));
-                            if std::fs::write(&tmp_p, &dec).is_ok() {
-                                if let Ok(conn) = Connection::open(&tmp_p) {
-                                    let thread_id = stem.clone();
-                                    let (t_name, is_group) =
-                                        id_to_name.get(&thread_id).cloned().unwrap_or_else(|| {
-                                            (
-                                                format!("Người dùng {thread_id}"),
-                                                thread_id.starts_with('g'),
-                                            )
-                                        });
-                                    let _ = import_message_table(
-                                        &conn,
-                                        dst,
-                                        &thread_id,
-                                        &t_name,
-                                        is_group,
-                                        &cipher_key,
-                                        report,
-                                    );
-                                }
-                                let _ = std::fs::remove_file(&tmp_p);
-                            }
-                        }
+                        matched_idx = Some(idx);
+                        break;
                     }
                 }
             }
         }
+        if let Some(idx) = matched_idx {
+            if idx > 0 {
+                let working = key_candidates.remove(idx);
+                key_candidates.insert(0, working);
+            }
+        }
     }
 
-    Ok(())
+    for layout in &selected_layouts {
+        let Some(ref msg_dir) = layout.message_dir else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(msg_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("db") {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if stem.is_empty() || stem.eq_ignore_ascii_case("Index") {
+                continue;
+            }
+            let Ok(header) = read_file_prefix(&p, 16) else {
+                continue;
+            };
+            let thread_id = stem;
+            let (t_name, is_group) = id_to_name.get(&thread_id).cloned().unwrap_or_else(|| {
+                (
+                    format!("Người dùng {thread_id}"),
+                    thread_id.starts_with('g'),
+                )
+            });
+
+            if header.starts_with(b"SQLite format 3\0") {
+                if let Ok(conn) = open_sqlite_readonly(&p) {
+                    let xor_key = key_candidates.first().map(String::as_str).unwrap_or(&fallback_key);
+                    let _ = import_message_table(
+                        &conn,
+                        dst,
+                        &thread_id,
+                        &t_name,
+                        is_group,
+                        xor_key,
+                        report,
+                    );
+                }
+                continue;
+            }
+
+            let db_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if !(4096..=512 * 1024 * 1024).contains(&db_len) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
+            let mut matched_idx = None;
+            for (idx, cand) in key_candidates.iter().enumerate() {
+                let Some(dec) = decrypt_sqlcipher_bytes(&bytes, cand.as_bytes()) else {
+                    continue;
+                };
+                if let Ok(guard) = TempFileGuard::write_private("msg", &dec) {
+                    if let Ok(conn) = open_sqlite_readonly(guard.path()) {
+                        let _ = import_message_table(
+                            &conn,
+                            dst,
+                            &thread_id,
+                            &t_name,
+                            is_group,
+                            cand,
+                            report,
+                        );
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(idx) = matched_idx {
+                if idx > 0 {
+                    let working = key_candidates.remove(idx);
+                    key_candidates.insert(0, working);
+                }
+            } else {
+                report.encrypted_dbs_skipped += 1;
+            }
+        }
+    }
+
+    Ok(true)
 }
 
 /// Attempt to query contact & group display names from a decrypted `Index.db`.
@@ -3223,20 +4140,119 @@ fn import_message_table(
     Ok(())
 }
 
-/// Recover the 32-character XOR key from LevelDB in `Partitions/zalo/Local Storage/leveldb`.
-pub fn recover_zalo_localstorage_key(base_dir: &std::path::Path) -> String {
-    let cand_dirs = vec![base_dir
-        .join("Partitions")
-        .join("zalo")
-        .join("Local Storage")
-        .join("leveldb")];
+struct PartialKeyObs {
+    slots: [Option<char>; 32],
+    version_raw: Vec<(usize, u32)>,
+}
 
-    let mut key = vec![None; 32];
+fn try_extract_zalo_key_from_chars(chars: &[u32]) -> Option<PartialKeyObs> {
+    if chars.len() < 28 {
+        return None;
+    }
+    let prefix = b"{\"version\":";
+    let mut base = [None; 32];
+    for (i, &pb) in prefix.iter().enumerate() {
+        let kch = (chars[i] ^ (pb as u32)) as u8 as char;
+        if !kch.is_ascii_hexdigit() {
+            return None;
+        }
+        base[i] = Some(kch.to_ascii_lowercase());
+    }
+
+    for suffix in [b",\"list_recent\":[{" as &[u8], b",\"list_recent\":[]}"] {
+        for vlen in 1usize..=6 {
+            let suffix_start = prefix.len() + vlen;
+            if chars.len() < suffix_start + suffix.len() {
+                continue;
+            }
+            let mut obs = base;
+            let mut ok = true;
+            for (j, &sb) in suffix.iter().enumerate() {
+                let ch = (chars[suffix_start + j] ^ (sb as u32)) as u8 as char;
+                if !ch.is_ascii_hexdigit() {
+                    ok = false;
+                    break;
+                }
+                let ch_low = ch.to_ascii_lowercase();
+                let key_idx = (suffix_start + j) % 32;
+                if let Some(prev) = obs[key_idx] {
+                    if prev != ch_low {
+                        ok = false;
+                        break;
+                    }
+                }
+                obs[key_idx] = Some(ch_low);
+            }
+            if ok {
+                let mut version_raw = Vec::with_capacity(vlen);
+                for (idx, &ch) in chars
+                    .iter()
+                    .enumerate()
+                    .take(suffix_start)
+                    .skip(prefix.len())
+                {
+                    version_raw.push((idx % 32, ch));
+                }
+                return Some(PartialKeyObs {
+                    slots: obs,
+                    version_raw,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_first_encrypted_zalo_db(base_dir: &std::path::Path) -> Option<Vec<u8>> {
+    for layout in collect_zalo_account_layouts(base_dir) {
+        if let Some(ref idx) = layout.index_db {
+            if let Ok(bytes) = std::fs::read(idx) {
+                if bytes.len() >= 4096 && !bytes.starts_with(b"SQLite format 3\0") {
+                    return Some(bytes);
+                }
+            }
+        }
+        if let Some(ref msg_dir) = layout.message_dir {
+            if let Ok(entries) = std::fs::read_dir(msg_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("db") {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            if bytes.len() >= 4096 && !bytes.starts_with(b"SQLite format 3\0") {
+                                return Some(bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn recover_zalo_localstorage_key_candidates(base_dir: &std::path::Path) -> Vec<String> {
+    let mut cand_dirs = vec![
+        base_dir
+            .join("Partitions")
+            .join("zalo")
+            .join("Local Storage")
+            .join("leveldb"),
+        base_dir.join("Local Storage").join("leveldb"),
+    ];
+    if base_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("leveldb"))
+    {
+        cand_dirs.push(base_dir.to_path_buf());
+    }
+
     let u_pat = "z_ecrp_"
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect::<Vec<u8>>();
 
+    let mut observations: Vec<PartialKeyObs> = Vec::new();
     for ldb_dir in cand_dirs {
         let Ok(entries) = std::fs::read_dir(ldb_dir) else {
             continue;
@@ -3258,35 +4274,62 @@ pub fn recover_zalo_localstorage_key(base_dir: &std::path::Path) -> String {
                 let idx = pos + rel + u_pat.len();
                 pos = idx;
                 let mut chars = Vec::new();
-                for i in (0..64).step_by(2) {
+                for i in (0..192).step_by(2) {
                     if idx + i + 1 < b.len() {
                         chars.push((b[idx + i] as u16 | ((b[idx + i + 1] as u16) << 8)) as u32);
                     }
                 }
-                if chars.len() >= 32 {
-                    let prefix = b"{\"version\":";
-                    let cand: Vec<u32> = chars
-                        .iter()
-                        .take(prefix.len())
-                        .zip(prefix.iter())
-                        .map(|(c, p)| c ^ (*p as u32))
-                        .collect();
-                    if cand.iter().all(|x| (*x as u8 as char).is_ascii_hexdigit()) {
-                        for (i, v) in cand.iter().enumerate() {
-                            key[i] = Some(*v as u8 as char);
-                        }
-                        let suffix = b",\"list_recent\":[{\"";
-                        if chars.len() >= 14 + suffix.len() {
-                            let cand2: Vec<u32> = chars[14..14 + suffix.len()]
-                                .iter()
-                                .zip(suffix.iter())
-                                .map(|(c, p)| c ^ (*p as u32))
-                                .collect();
-                            if cand2.iter().all(|x| (*x as u8 as char).is_ascii_hexdigit()) {
-                                for (i, v) in cand2.iter().enumerate() {
-                                    key[14 + i] = Some(*v as u8 as char);
-                                }
-                            }
+                if let Some(obs) = try_extract_zalo_key_from_chars(&chars) {
+                    observations.push(obs);
+                }
+            }
+        }
+    }
+
+    let mut merged: [Option<char>; 32] = [None; 32];
+    for obs in &observations {
+        let compatible = merged
+            .iter()
+            .zip(obs.slots.iter())
+            .all(|(m, o)| match (m, o) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            });
+        if compatible {
+            for (i, o) in obs.slots.iter().enumerate() {
+                if merged[i].is_none() {
+                    merged[i] = *o;
+                }
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let complete_str: Option<String> = merged.iter().copied().collect();
+    if let Some(full) = complete_str {
+        candidates.push(full);
+    } else {
+        let merged_missing: Vec<usize> = merged
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        if merged_missing.len() == 1 {
+            let miss_idx = merged_missing[0];
+            if let Some((_, raw_cipher)) = observations
+                .iter()
+                .find_map(|obs| obs.version_raw.iter().find(|(i, _)| *i == miss_idx))
+            {
+                for digit in *b"1203456789" {
+                    let ch = (raw_cipher ^ (digit as u32)) as u8 as char;
+                    if !ch.is_ascii_hexdigit() {
+                        continue;
+                    }
+                    let mut filled = merged;
+                    filled[miss_idx] = Some(ch.to_ascii_lowercase());
+                    if let Some(full) = filled.iter().copied().collect::<Option<String>>() {
+                        if !candidates.contains(&full) {
+                            candidates.push(full);
                         }
                     }
                 }
@@ -3294,14 +4337,399 @@ pub fn recover_zalo_localstorage_key(base_dir: &std::path::Path) -> String {
         }
     }
 
-    let mut full_key = String::new();
-    for k in key {
-        match k {
-            Some(c) => full_key.push(c),
-            None => return "de039414865b856ea650d3305b1f387f".to_string(),
+    for obs in &observations {
+        if let Some(full) = obs.slots.iter().copied().collect::<Option<String>>() {
+            if !candidates.contains(&full) {
+                candidates.push(full);
+            }
+            continue;
+        }
+        let missing_indices: Vec<usize> = obs
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_none().then_some(i))
+            .collect();
+        if missing_indices.len() == 1 {
+            let miss_idx = missing_indices[0];
+            if let Some((_, raw_cipher)) = obs.version_raw.iter().find(|(i, _)| *i == miss_idx) {
+                for digit in *b"1203456789" {
+                    let ch = (raw_cipher ^ (digit as u32)) as u8 as char;
+                    if !ch.is_ascii_hexdigit() {
+                        continue;
+                    }
+                    let mut filled = obs.slots;
+                    filled[miss_idx] = Some(ch.to_ascii_lowercase());
+                    if let Some(full) = filled.iter().copied().collect::<Option<String>>() {
+                        if !candidates.contains(&full) {
+                            candidates.push(full);
+                        }
+                    }
+                }
+            }
         }
     }
-    full_key
+
+    if candidates.len() > 1 {
+        if let Some(sample_db) = find_first_encrypted_zalo_db(base_dir) {
+            if let Some(pos) = candidates
+                .iter()
+                .position(|k| decrypt_sqlcipher_bytes(&sample_db, k.as_bytes()).is_some())
+            {
+                let verified = candidates.remove(pos);
+                candidates.insert(0, verified);
+            }
+        }
+    }
+
+    candidates
+}
+
+/// Recover the 32-character XOR key from LevelDB in `Partitions/zalo/Local Storage/leveldb`.
+pub fn recover_zalo_localstorage_key(base_dir: &std::path::Path) -> String {
+    let mut candidates = recover_zalo_localstorage_key_candidates(base_dir);
+    if let Some(first) = candidates.drain(..).next() {
+        return first;
+    }
+    "de039414865b856ea650d3305b1f387f".to_string()
+}
+
+fn default_zalo_pc_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                let dir = std::path::PathBuf::from(base).join("ZaloData");
+                if dir.is_dir() {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_configured_zrf_path(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cfg_path = data_dir.join("config.json");
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let zrf = val.get("new_zrf_path")?.as_str()?.trim();
+    if zrf.is_empty() {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(zrf);
+    dir.is_dir().then_some(dir)
+}
+
+fn default_zalo_received_files_dir(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(d) = data_dir {
+        if let Some(cfg) = read_configured_zrf_path(d) {
+            return Some(cfg);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = std::path::PathBuf::from(profile);
+            for rel in [
+                std::path::PathBuf::from("Documents").join("Zalo Received Files"),
+                std::path::PathBuf::from("OneDrive")
+                    .join("Documents")
+                    .join("Zalo Received Files"),
+            ] {
+                let candidate = base.join(rel);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_symlink_entry(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn collect_regular_files_bounded(
+    dir: &std::path::Path,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    if depth > 5 || out.len() >= max_files || is_symlink_entry(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= max_files {
+            break;
+        }
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_regular_files_bounded(&p, depth + 1, max_files, out);
+        } else if ft.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn count_message_dbs_in_layout(layout: &ZaloAccountDbLayout) -> usize {
+    let Some(ref msg_dir) = layout.message_dir else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(msg_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.extension().and_then(|s| s.to_str()) == Some("db")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| !s.eq_ignore_ascii_case("Index"))
+        })
+        .count()
+}
+
+fn detect_zalo_pc_in(
+    data_dir: Option<&std::path::Path>,
+    received_files_dir: Option<&std::path::Path>,
+    active_uin: &str,
+    app_installed: bool,
+    wasm_cached: bool,
+) -> ZaloPcDetection {
+    let mut detection = ZaloPcDetection {
+        data_dir: data_dir.map(std::path::Path::to_path_buf),
+        received_files_dir: received_files_dir.map(std::path::Path::to_path_buf),
+        app_installed,
+        wasm_cached,
+        ..Default::default()
+    };
+
+    let trimmed_uin = active_uin.trim();
+    if let Some(d_dir) = data_dir {
+        let layouts = collect_zalo_account_layouts(d_dir);
+        for layout in layouts {
+            let db_cnt = count_message_dbs_in_layout(&layout);
+            if let Some(uin) = layout.uin {
+                if !detection.account_uins.contains(&uin) {
+                    detection.account_uins.push(uin.clone());
+                }
+                if trimmed_uin.is_empty() || uin == trimmed_uin {
+                    if !trimmed_uin.is_empty() && uin == trimmed_uin {
+                        detection.active_uin_present = true;
+                    }
+                    detection.message_db_count += db_cnt;
+                }
+            } else {
+                detection.message_db_count += db_cnt;
+            }
+        }
+        detection.account_uins.sort();
+    }
+
+    if let Some(zrf_dir) = received_files_dir {
+        let mut files = Vec::new();
+        collect_regular_files_bounded(zrf_dir, 0, 1000, &mut files);
+        detection.received_files_count = files.len();
+    }
+
+    detection
+}
+
+/// Detect local official Zalo PC installation, saved data accounts, and received files folder.
+pub fn detect_zalo_pc_installation(active_uin: &str) -> ZaloPcDetection {
+    let data_dir = default_zalo_pc_data_dir();
+    let zrf_dir = default_zalo_received_files_dir(data_dir.as_deref());
+    let app_installed = crate::zproto_host::has_installed_zalo_pc_app();
+    let wasm_cached = std::fs::read_dir(crate::zproto_host::WASM_DATA_SUBDIR)
+        .ok()
+        .is_some_and(|it| {
+            it.flatten().any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("wasm"))
+            })
+        });
+    detect_zalo_pc_in(
+        data_dir.as_deref(),
+        zrf_dir.as_deref(),
+        active_uin,
+        app_installed,
+        wasm_cached,
+    )
+}
+
+fn sanitize_migrated_file_name(raw: &std::ffi::OsStr) -> String {
+    let raw_str = raw.to_string_lossy();
+    let clean: String = raw_str
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let trimmed = clean.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "zalo_migrated_file".to_string()
+    } else {
+        crate::storage_manager::sanitize_windows_reserved_name(trimmed)
+    }
+}
+
+fn paths_overlap_or_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+fn migrate_received_files_into_dir(
+    received_dir: &std::path::Path,
+    active_uin: &str,
+    explicit_media_account_dir: Option<&std::path::Path>,
+) -> Result<(usize, usize)> {
+    let dest_account_root = explicit_media_account_dir
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| crate::storage_manager::media_account_dir(active_uin));
+    if !received_dir.is_dir() || paths_overlap_or_equal(received_dir, &dest_account_root) {
+        return Ok((0, 0));
+    }
+
+    let mut files = Vec::new();
+    collect_regular_files_bounded(received_dir, 0, 50_000, &mut files);
+
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    for src_path in files {
+        let Ok(src_meta) = std::fs::symlink_metadata(&src_path) else {
+            continue;
+        };
+        if !src_meta.file_type().is_file() {
+            continue;
+        }
+        let Some(raw_name) = src_path.file_name() else {
+            continue;
+        };
+        let clean_name = sanitize_migrated_file_name(raw_name);
+        let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
+        let target_dir = if explicit_media_account_dir.is_some() {
+            let d = dest_account_root.join(category.folder_name());
+            let _ = std::fs::create_dir_all(&d);
+            d
+        } else {
+            crate::storage_manager::ensure_media_category_dir(active_uin, category)
+        };
+        let existing_candidate = target_dir.join(&clean_name);
+        if let Ok(dst_meta) = std::fs::symlink_metadata(&existing_candidate) {
+            if dst_meta.is_file() && dst_meta.len() == src_meta.len() {
+                skipped += 1;
+                continue;
+            }
+        }
+        let Ok((mut dst_file, _final_name, dest_path)) =
+            crate::storage_manager::create_unique_file_atomic(&target_dir, &clean_name)
+        else {
+            skipped += 1;
+            continue;
+        };
+        match std::fs::File::open(&src_path)
+            .and_then(|mut src_file| std::io::copy(&mut src_file, &mut dst_file))
+        {
+            Ok(_) => copied += 1,
+            Err(_) => {
+                drop(dst_file);
+                let _ = std::fs::remove_file(&dest_path);
+                skipped += 1;
+            }
+        }
+    }
+
+    Ok((copied, skipped))
+}
+
+fn migrate_from_zalo_pc_with_dirs(
+    active_uin: &str,
+    dst_db_path: &str,
+    copy_received_files: bool,
+    data_dir: Option<&std::path::Path>,
+    received_files_dir: Option<&std::path::Path>,
+    cache_wasm: bool,
+    explicit_media_account_dir: Option<&std::path::Path>,
+) -> Result<ZaloPcMigrationReport> {
+    let mut report = ZaloPcMigrationReport {
+        data_dir: data_dir.map(std::path::Path::to_path_buf),
+        ..Default::default()
+    };
+
+    if cache_wasm {
+        if let Ok(Some(wasm_path)) = crate::zproto_host::cache_wasm_from_installed_zalo_pc() {
+            report.wasm_cached_path = Some(wasm_path);
+        }
+    }
+
+    let mut pending_history_err: Option<anyhow::Error> = None;
+    if let Some(d_dir) = data_dir {
+        match import_history_from_path_for_account(d_dir, dst_db_path, active_uin) {
+            Ok(imp) => report.import = imp,
+            Err(e) => pending_history_err = Some(e),
+        }
+    }
+
+    if copy_received_files {
+        if let Some(zrf_dir) = received_files_dir {
+            let (copied, skipped) =
+                migrate_received_files_into_dir(zrf_dir, active_uin, explicit_media_account_dir)?;
+            report.media_files_copied = copied;
+            report.media_files_skipped = skipped;
+        }
+    }
+
+    if let Some(e) = pending_history_err {
+        if report.wasm_cached_path.is_some()
+            || report.media_files_copied > 0
+            || report.media_files_skipped > 0
+        {
+            report.history_error = Some(format!("{e:#}"));
+        } else {
+            return Err(e);
+        }
+    }
+
+    Ok(report)
+}
+
+/// Migrate history, WASM sync engine, and optional received media files from official Zalo PC.
+pub fn migrate_from_zalo_pc(
+    active_uin: &str,
+    dst_db_path: &str,
+    copy_received_files: bool,
+) -> Result<ZaloPcMigrationReport> {
+    let data_dir = default_zalo_pc_data_dir();
+    let zrf_dir = default_zalo_received_files_dir(data_dir.as_deref());
+    if data_dir.is_none()
+        && zrf_dir.is_none()
+        && !crate::zproto_host::has_installed_zalo_pc_app()
+    {
+        anyhow::bail!("Không tìm thấy dữ liệu hoặc ứng dụng Zalo PC trên máy này.");
+    }
+    migrate_from_zalo_pc_with_dirs(
+        active_uin,
+        dst_db_path,
+        copy_received_files,
+        data_dir.as_deref(),
+        zrf_dir.as_deref(),
+        true,
+        None,
+    )
 }
 
 /// Decrypt single official Zalo PC database bytes using PBKDF2-HMAC-SHA512 + AES-256-CBC (SQLCipher v4 profile).
@@ -3419,37 +4847,6 @@ fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, output: &mu
     }
     let len = output.len().min(64);
     output[..len].copy_from_slice(&t[..len]);
-}
-
-/// Decrypt message payload string using the 32-character XOR key.
-pub fn decode_zalo_cipher_payload(raw: &str, key: &str) -> String {
-    if raw.is_empty() || key.is_empty() {
-        return raw.to_string();
-    }
-    let s = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-        if let Some(st) = val.as_str() {
-            st.to_string()
-        } else {
-            raw.to_string()
-        }
-    } else {
-        raw.to_string()
-    };
-
-    let key_chars: Vec<char> = key.chars().collect();
-    let k_len = key_chars.len();
-    let xored: String = s
-        .chars()
-        .enumerate()
-        .map(|(i, c)| {
-            let k = key_chars[i % k_len] as u32;
-            let code = c as u32 ^ k;
-            char::from_u32(code).unwrap_or(c)
-        })
-        .collect();
-
-    let (text, _meta) = extract_zalo_message_text_and_meta(&xored, 1);
-    text
 }
 
 fn decode_zalo_cipher_payload_with_meta(
@@ -3670,4 +5067,540 @@ fn import_official_zalo_pc_db(
         cipher_key,
         report,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_msg(msg_id: &str, thread_id: &str, sender_name: &str, text: &str, ts: i64) -> StoredMessage {
+        StoredMessage {
+            msg_id: msg_id.to_string(),
+            thread_id: thread_id.to_string(),
+            sender_id: format!("uid-{msg_id}"),
+            sender_name: sender_name.to_string(),
+            text: text.to_string(),
+            msg_type: "chat.text".to_string(),
+            ts,
+            is_outgoing: false,
+            raw_json: "{}".to_string(),
+        }
+    }
+
+    #[test]
+    fn search_messages_escapes_trailing_backslashes_literally() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        store
+            .upsert_message(&sample_msg("m1", "t1", "Alice", r"C:\Users\alice\doc.pdf", 100))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m2", "t1", "Alice", r"C:\Users%foo", 200))
+            .unwrap();
+
+        let hits = store.search_messages(r"C:\Users\", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].msg_id, "m1");
+
+        let adv_hits = store
+            .search_messages_advanced(&parse_search_query(r"C:\Users\"), 10)
+            .unwrap();
+        assert_eq!(adv_hits.len(), 1);
+        assert_eq!(adv_hits[0].msg_id, "m1");
+    }
+
+    #[test]
+    fn search_messages_matches_vietnamese_unicode_case_insensitively() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        store
+            .upsert_message(&sample_msg(
+                "m-vn",
+                "t1",
+                "Nguyễn Đức Anh",
+                "Trao đổi cùng Đức Anh về kế hoạch",
+                100,
+            ))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m-other", "t1", "Trần Bình", "Tin nhắn khác", 200))
+            .unwrap();
+
+        let hits_text = store.search_messages("đức", 10).unwrap();
+        assert_eq!(hits_text.len(), 1);
+        assert_eq!(hits_text[0].msg_id, "m-vn");
+
+        let hits_sender = store.search_messages("nguyễn", 10).unwrap();
+        assert_eq!(hits_sender.len(), 1);
+        assert_eq!(hits_sender[0].msg_id, "m-vn");
+
+        let adv_hits = store
+            .search_messages_advanced(&parse_search_query("from:nguyễn đức"), 10)
+            .unwrap();
+        assert_eq!(adv_hits.len(), 1);
+        assert_eq!(adv_hits[0].msg_id, "m-vn");
+    }
+
+    #[test]
+    fn recent_messages_for_returns_last_n_in_ascending_ts_order() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        for i in 1..=5_i64 {
+            store
+                .upsert_message(&sample_msg(
+                    &format!("m{i}"),
+                    "t1",
+                    "Alice",
+                    &format!("msg {i}"),
+                    i * 100,
+                ))
+                .unwrap();
+        }
+        store
+            .upsert_message(&sample_msg("other", "t2", "Bob", "other thread", 999))
+            .unwrap();
+
+        assert!(store.recent_messages_for("", 5).unwrap().is_empty());
+        assert!(store.recent_messages_for("t1", 0).unwrap().is_empty());
+
+        let recent = store.recent_messages_for("t1", 2).unwrap();
+        let ids: Vec<&str> = recent.iter().map(|m| m.msg_id.as_str()).collect();
+        let timestamps: Vec<i64> = recent.iter().map(|m| m.ts).collect();
+        assert_eq!(ids, vec!["m4", "m5"]);
+        assert_eq!(timestamps, vec![400, 500]);
+    }
+
+    #[test]
+    fn search_messages_in_thread_filters_escapes_and_orders_newest_first() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        store
+            .upsert_message(&sample_msg("m1", "t1", "Alice", "Deploy 100% done", 100))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m2", "t1", "Alice", "Deploy 1000 done", 200))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m3", "t1", "Bob", "DEPLOY 100% v2", 300))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m4", "t2", "Bob", "Deploy 100% other", 400))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m5", "t1", "Alice", r"path\to_file", 500))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m6", "t1", "Alice", "pathXtoYfile", 600))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m7", "t1", "Alice", "Kế hoạch của Đức", 700))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m8", "t2", "Alice", "Đức ở nhóm khác", 800))
+            .unwrap();
+
+        assert!(store.search_messages_in_thread("", "deploy", 10).unwrap().is_empty());
+        assert!(store.search_messages_in_thread("t1", "   ", 10).unwrap().is_empty());
+        assert!(store.search_messages_in_thread("t1", "deploy", 0).unwrap().is_empty());
+
+        let pct_hits = store.search_messages_in_thread("t1", "100%", 10).unwrap();
+        let pct_ids: Vec<&str> = pct_hits.iter().map(|m| m.msg_id.as_str()).collect();
+        assert_eq!(pct_ids, vec!["m3", "m1"]);
+
+        let limited = store.search_messages_in_thread("t1", "100%", 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].msg_id, "m3");
+
+        let esc_hits = store.search_messages_in_thread("t1", r"\to_", 10).unwrap();
+        assert_eq!(esc_hits.len(), 1);
+        assert_eq!(esc_hits[0].msg_id, "m5");
+
+        let vn_hits = store.search_messages_in_thread("t1", "đức", 10).unwrap();
+        assert_eq!(vn_hits.len(), 1);
+        assert_eq!(vn_hits[0].msg_id, "m7");
+    }
+
+    #[test]
+    fn sanitize_migrated_file_name_prefixes_windows_reserved_names() {
+        use std::ffi::OsStr;
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("CON")), "_CON");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("CON.pdf")), "_CON.pdf");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("nul.txt")), "_nul.txt");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("com1")), "_com1");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("LPT9.log")), "_LPT9.log");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("report.pdf")), "report.pdf");
+        assert_eq!(sanitize_migrated_file_name(OsStr::new("...")), "zalo_migrated_file");
+    }
+
+    #[test]
+    fn claim_due_saved_items_returns_due_once_then_empty() {
+        let mut store = MessageStore::open(":memory:").expect("open in-memory store");
+        store
+            .upsert_message(&sample_msg("m1", "t1", "Alice", "due soon", 100))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m2", "t1", "Alice", "due later", 200))
+            .unwrap();
+        store
+            .upsert_message(&sample_msg("m3", "t1", "Alice", "no deadline", 300))
+            .unwrap();
+
+        store.set_saved_note_due("m1", "t1", "note1", 1_000).unwrap();
+        store.set_saved_note_due("m2", "t1", "note2", 2_000).unwrap();
+        store.set_saved_note_due("m3", "t1", "note3", 0).unwrap();
+
+        let first = store.claim_due_saved_items(1_500);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].msg_id, "m1");
+
+        let repeat = store.claim_due_saved_items(1_500);
+        assert!(repeat.is_empty());
+
+        let second = store.claim_due_saved_items(2_000);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].msg_id, "m2");
+
+        assert!(store.claim_due_saved_items(2_500).is_empty());
+        assert_eq!(store.list_saved_items().len(), 3);
+    }
+
+    #[test]
+    fn v4_migration_heals_device_content_uri_rows_and_hydrate_updates_cached_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite_v4_heal_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("history.db");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        {
+            let store = MessageStore::open(&db_str).unwrap();
+            let v: i64 = store
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 4);
+        }
+
+        {
+            let conn = Connection::open(&db_str).unwrap();
+            conn.execute(
+                "INSERT INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    "m-uri-1",
+                    "t-uri",
+                    "100",
+                    "Tôi",
+                    "content://media/external/images/media/1000004975",
+                    "webchat",
+                    1_700_000_000_000i64,
+                    1i64,
+                    r#"{"link_url":"content://media/external/images/media/1000004975","link_thumb":"content://media/external/images/media/1000004975"}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+
+        let store = MessageStore::open(&db_str).unwrap();
+        let mut cached = crate::chat::Thread {
+            id: "t-uri".to_string(),
+            name: "Test".to_string(),
+            messages: vec![crate::chat::ChatMessage {
+                id: "m-uri-1".to_string(),
+                text: "content://media/external/images/media/1000004975".to_string(),
+                link_url: Some("content://media/external/images/media/1000004975".to_string()),
+                is_outgoing: true,
+                ts: 1_700_000_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.hydrate_single_thread(&mut cached, 50).unwrap();
+        assert_eq!(cached.messages.len(), 1);
+        let msg = &cached.messages[0];
+        assert_eq!(msg.kind, crate::message_model::MessageKind::Photo);
+        assert_eq!(msg.text, "[Hình ảnh]");
+        assert_eq!(msg.link_src.as_deref(), Some("Hình ảnh Zalo"));
+        assert_eq!(msg.link_url, None);
+        assert_eq!(msg.link_thumb, None);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn xor_encode_payload(plain: &str, key: &str) -> String {
+        let kc: Vec<char> = key.chars().collect();
+        plain
+            .chars()
+            .enumerate()
+            .map(|(i, c)| char::from_u32((c as u32) ^ (kc[i % kc.len()] as u32)).unwrap())
+            .collect()
+    }
+
+    fn create_official_zalo_pc_sqlite(path: &std::path::Path, msg_id: &str, text: &str, xor_key: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (
+                msgId TEXT,
+                cliMsgId TEXT,
+                fromUid TEXT,
+                toUid TEXT,
+                dName TEXT,
+                msgType INTEGER,
+                sendDttm TEXT,
+                message TEXT,
+                quote TEXT
+            );",
+        )
+        .unwrap();
+        let xored = xor_encode_payload(text, xor_key);
+        conn.execute(
+            "INSERT INTO message (msgId, cliMsgId, fromUid, toUid, dName, msgType, sendDttm, message, quote)
+             VALUES (?1, ?2, '999', '111', 'Alice', 1, '1700000000', ?3, NULL)",
+            params![msg_id, msg_id, xored],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn import_history_isolates_zalo_pc_account_uins_and_keeps_aux_dbs_readonly() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_uin_isolation_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let aux_db = root.join("Storage.db");
+        let aux_conn = Connection::open(&aux_db).unwrap();
+        aux_conn
+            .execute_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);")
+            .unwrap();
+        drop(aux_conn);
+
+        let fallback_key = "de039414865b856ea650d3305b1f387f";
+        create_official_zalo_pc_sqlite(
+            &root
+                .join("Database")
+                .join("_production")
+                .join("111111")
+                .join("Core")
+                .join("Message")
+                .join("555.db"),
+            "msg-111",
+            "\"Tin nhắn acc 111\"",
+            fallback_key,
+        );
+        create_official_zalo_pc_sqlite(
+            &root
+                .join("Database")
+                .join("_production")
+                .join("222222")
+                .join("Core")
+                .join("Message")
+                .join("666.db"),
+            "msg-222",
+            "\"Tin nhắn acc 222\"",
+            fallback_key,
+        );
+
+        let dst_db = root.join("dst_111.db");
+        let report = import_history_from_path_for_account(
+            &root,
+            dst_db.to_string_lossy().as_ref(),
+            "111111",
+        )
+        .unwrap();
+        assert_eq!(report.messages_imported, 1);
+        assert_eq!(report.other_account_uins_found, vec!["222222".to_string()]);
+
+        let store = MessageStore::open(dst_db.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(store.recent_messages_for("555", 10).unwrap().len(), 1);
+        assert!(store.recent_messages_for("666", 10).unwrap().is_empty());
+
+        let aux_check = open_sqlite_readonly(&aux_db).unwrap();
+        let has_messages: bool = aux_check
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        assert!(!has_messages, "auxiliary SQLite DB must not be modified");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_zalo_localstorage_key_handles_arbitrary_version_digits_across_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_key_recovery_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ldb_dir = root
+            .join("Partitions")
+            .join("zalo")
+            .join("Local Storage")
+            .join("leveldb");
+        std::fs::create_dir_all(&ldb_dir).unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef";
+        let plain1 = "{\"version\":1,\"list_recent\":[{\"id\":\"thread_alpha\"}]}";
+        let plain2 = "{\"version\":2345,\"list_recent\":[{\"id\":\"thread_beta\"}]}";
+        let enc1 = xor_encode_payload(plain1, key);
+        let enc2 = xor_encode_payload(plain2, key);
+
+        let mut blob: Vec<u8> = Vec::new();
+        for enc in [enc1, enc2] {
+            for u in "z_ecrp_".encode_utf16() {
+                blob.extend_from_slice(&u.to_le_bytes());
+            }
+            for u in enc.encode_utf16() {
+                blob.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        std::fs::write(ldb_dir.join("000003.log"), &blob).unwrap();
+
+        let cands = recover_zalo_localstorage_key_candidates(&root);
+        assert!(
+            cands.contains(&key.to_string()),
+            "expected recovered key {key} in candidates {cands:?}"
+        );
+        assert_eq!(recover_zalo_localstorage_key(&root), key);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_and_migrate_zalo_pc_copies_media_and_skips_duplicates() {
+        let _serial = crate::storage_manager::lock_storage_test_serial();
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_zalo_pc_migrate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("ZaloData");
+        let zrf_dir = root.join("ZaloReceivedFiles");
+        let dest_media = root.join("ctdozlite_media_111111");
+        let dst_db = root.join("history_111111.db");
+
+        create_official_zalo_pc_sqlite(
+            &data_dir
+                .join("Database")
+                .join("_production")
+                .join("111111")
+                .join("Core")
+                .join("Message")
+                .join("777.db"),
+            "msg-777",
+            "\"Chào mừng chuyển dữ liệu\"",
+            "de039414865b856ea650d3305b1f387f",
+        );
+        std::fs::create_dir_all(zrf_dir.join("sub")).unwrap();
+        std::fs::write(zrf_dir.join("photo.jpg"), b"fake-jpeg-bytes").unwrap();
+        std::fs::write(zrf_dir.join("sub").join("report.pdf"), b"fake-pdf-bytes").unwrap();
+
+        let det = detect_zalo_pc_in(
+            Some(&data_dir),
+            Some(&zrf_dir),
+            "111111",
+            true,
+            false,
+        );
+        assert!(det.active_uin_present);
+        assert_eq!(det.account_uins, vec!["111111".to_string()]);
+        assert_eq!(det.message_db_count, 1);
+        assert_eq!(det.received_files_count, 2);
+
+        let first = migrate_from_zalo_pc_with_dirs(
+            "111111",
+            dst_db.to_string_lossy().as_ref(),
+            true,
+            Some(&data_dir),
+            Some(&zrf_dir),
+            false,
+            Some(&dest_media),
+        )
+        .unwrap();
+        assert_eq!(first.import.messages_imported, 1);
+        assert_eq!(first.media_files_copied, 2);
+        assert_eq!(first.media_files_skipped, 0);
+        assert!(first.history_error.is_none());
+        assert!(dest_media.join("Photos").join("photo.jpg").is_file());
+        assert!(dest_media.join("Files").join("report.pdf").is_file());
+
+        let second = migrate_from_zalo_pc_with_dirs(
+            "111111",
+            dst_db.to_string_lossy().as_ref(),
+            true,
+            Some(&data_dir),
+            Some(&zrf_dir),
+            false,
+            Some(&dest_media),
+        )
+        .unwrap();
+        assert_eq!(second.media_files_copied, 0);
+        assert_eq!(second.media_files_skipped, 2);
+        assert!(second.history_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_zalo_pc_surfaces_history_error_on_partial_media_success() {
+        let _serial = crate::storage_manager::lock_storage_test_serial();
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_zalo_pc_partial_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let corrupt_data_dir = root.join("CorruptZaloData");
+        let zrf_dir = root.join("ZaloReceivedFiles");
+        let dest_media = root.join("ctdozlite_media_222222");
+        let corrupt_dst_db = root.join("unreadable_dst.db");
+
+        std::fs::create_dir_all(&corrupt_data_dir).unwrap();
+        std::fs::write(corrupt_data_dir.join("broken.db"), b"not-a-valid-sqlite-db").unwrap();
+        std::fs::create_dir_all(&zrf_dir).unwrap();
+        std::fs::write(zrf_dir.join("doc.pdf"), b"valid-received-file").unwrap();
+        std::fs::create_dir_all(&corrupt_dst_db).unwrap();
+
+        let partial = migrate_from_zalo_pc_with_dirs(
+            "222222",
+            corrupt_dst_db.to_string_lossy().as_ref(),
+            true,
+            Some(&corrupt_data_dir),
+            Some(&zrf_dir),
+            false,
+            Some(&dest_media),
+        )
+        .expect("partial migration with copied media must succeed while recording history_error");
+        assert_eq!(partial.media_files_copied, 1);
+        assert!(
+            partial.history_error.is_some(),
+            "history DB failure must be surfaced in report.history_error"
+        );
+
+        let empty_zrf = root.join("EmptyReceivedFiles");
+        std::fs::create_dir_all(&empty_zrf).unwrap();
+        let full_fail = migrate_from_zalo_pc_with_dirs(
+            "222222",
+            corrupt_dst_db.to_string_lossy().as_ref(),
+            true,
+            Some(&corrupt_data_dir),
+            Some(&empty_zrf),
+            false,
+            Some(&dest_media),
+        );
+        assert!(
+            full_fail.is_err(),
+            "migration must still return Err when neither WASM nor files succeeded"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

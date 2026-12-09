@@ -28,27 +28,61 @@ pub fn host_online() -> bool {
     HOST_ONLINE.load(Ordering::Acquire)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrayState {
+    unread: usize,
+    english: bool,
+}
+
+fn tray_status_text(unread: usize, english: bool) -> String {
+    if unread > 0 {
+        if english {
+            if unread == 1 {
+                "1 unread message".into()
+            } else {
+                format!("{unread} unread messages")
+            }
+        } else {
+            format!("{unread} tin nhắn chưa đọc")
+        }
+    } else {
+        crate::gui::theme::tr(english, "Không có tin nhắn mới", "No new messages").into()
+    }
+}
+
 /// UI-side handle; dropping it shuts the tray thread down.
 pub struct TrayHandle {
-    tx: mpsc::UnboundedSender<usize>,
-    last_sent: Option<usize>,
+    tx: mpsc::UnboundedSender<TrayState>,
+    state: TrayState,
+    last_sent: Option<TrayState>,
 }
 
 impl TrayHandle {
     /// Forward the unread total to the tray when it changed since the last call. Never blocks.
     pub fn set_unread(&mut self, unread: usize) {
-        if self.last_sent == Some(unread) {
+        self.state.unread = unread;
+        self.flush();
+    }
+
+    /// Forward the UI language flag to the tray when it changed since the last call. Never blocks.
+    pub fn set_english(&mut self, english: bool) {
+        self.state.english = english;
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.last_sent == Some(self.state) {
             return;
         }
-        self.last_sent = Some(unread);
-        let _ = self.tx.send(unread);
+        self.last_sent = Some(self.state);
+        let _ = self.tx.send(self.state);
     }
 }
 
 /// Start the tray thread. Returns `None` when the thread cannot be spawned; a desktop without
 /// a tray host is not an error, the icon simply never shows.
 pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<usize>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<TrayState>();
     std::thread::Builder::new()
         .name("ctdozlite-tray".into())
         .spawn(move || {
@@ -61,6 +95,7 @@ pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
             rt.block_on(async move {
                 let tray = AppTray {
                     unread: 0,
+                    english: false,
                     icons: render_icons(),
                     ctx,
                 };
@@ -77,8 +112,15 @@ pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
                         return;
                     }
                 };
-                while let Some(unread) = rx.recv().await {
-                    if handle.update(|t| t.unread = unread).await.is_none() {
+                while let Some(state) = rx.recv().await {
+                    if handle
+                        .update(|t| {
+                            t.unread = state.unread;
+                            t.english = state.english;
+                        })
+                        .await
+                        .is_none()
+                    {
                         break;
                     }
                 }
@@ -88,6 +130,10 @@ pub fn spawn(ctx: egui::Context) -> Option<TrayHandle> {
         .ok()?;
     Some(TrayHandle {
         tx,
+        state: TrayState {
+            unread: 0,
+            english: false,
+        },
         last_sent: None,
     })
 }
@@ -100,6 +146,7 @@ struct TrayIcons {
 
 struct AppTray {
     unread: usize,
+    english: bool,
     icons: TrayIcons,
     ctx: egui::Context,
 }
@@ -135,11 +182,7 @@ impl ksni::Tray for AppTray {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        let description = if self.unread > 0 {
-            format!("{} tin nhắn chưa đọc", self.unread)
-        } else {
-            "Không có tin nhắn mới".into()
-        };
+        let description = tray_status_text(self.unread, self.english);
         ksni::ToolTip {
             title: "ctdozlite".into(),
             description,
@@ -153,11 +196,7 @@ impl ksni::Tray for AppTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        let status = if self.unread > 0 {
-            format!("{} tin nhắn chưa đọc", self.unread)
-        } else {
-            "Không có tin nhắn mới".into()
-        };
+        let status = tray_status_text(self.unread, self.english);
         vec![
             StandardItem {
                 label: status,
@@ -167,13 +206,13 @@ impl ksni::Tray for AppTray {
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
-                label: "Mở ctdozlite".into(),
+                label: crate::gui::theme::tr(self.english, "Mở ctdozlite", "Open ctdozlite").into(),
                 activate: Box::new(|t: &mut Self| t.show_window()),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Thoát".into(),
+                label: crate::gui::theme::tr(self.english, "Thoát", "Quit").into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|t: &mut Self| {
                     QUIT_REQUESTED.store(true, Ordering::Release);
@@ -279,5 +318,19 @@ fn to_ksni_icon(img: image::RgbaImage) -> ksni::Icon {
         width: width as i32,
         height: height as i32,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_status_text_supports_vietnamese_and_english() {
+        assert_eq!(tray_status_text(0, false), "Không có tin nhắn mới");
+        assert_eq!(tray_status_text(2, false), "2 tin nhắn chưa đọc");
+        assert_eq!(tray_status_text(0, true), "No new messages");
+        assert_eq!(tray_status_text(1, true), "1 unread message");
+        assert_eq!(tray_status_text(5, true), "5 unread messages");
     }
 }

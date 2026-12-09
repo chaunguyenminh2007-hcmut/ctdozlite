@@ -201,14 +201,28 @@ pub fn render_terminal(q: &QrLogin) -> Result<String> {
         .build())
 }
 
-/// Write the server-rendered PNG to disk, when there is one.
+struct QrFileCleanup(std::path::PathBuf);
+
+impl QrFileCleanup {
+    fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self(path.into())
+    }
+}
+
+impl Drop for QrFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write the server-rendered PNG to disk atomically with private permissions, when there is one.
 pub fn save_png(q: &QrLogin, path: &str) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     let Some(b64) = q.base64_png.as_deref() else {
         bail!("không có ảnh PNG để lưu");
     };
     let raw = B64.decode(b64.trim())?;
-    std::fs::write(path, raw)?;
+    crate::data_dir::write_private_atomic(std::path::Path::new(path), &raw)?;
     Ok(())
 }
 
@@ -305,15 +319,22 @@ pub async fn confirm(s: &Session, q: &QrLogin) -> Result<Value> {
 pub async fn login_via_qr(s: &mut Session, language: &str) -> Result<Value> {
     let q = request_qr(s, language).await?;
 
-    match render_terminal(&q) {
-        Ok(art) => println!("{art}"),
+    let _qr_cleanup = match render_terminal(&q) {
+        Ok(art) => {
+            println!("{art}");
+            None
+        }
         Err(e) => {
             eprintln!("! không vẽ được QR trong terminal: {e}");
             let path = "qr.png";
             save_png(&q, path)?;
+            let cleanup_path = std::env::current_dir()
+                .map(|dir| dir.join(path))
+                .unwrap_or_else(|_| std::path::PathBuf::from(path));
             println!("  ảnh QR đã lưu: {path}");
+            Some(QrFileCleanup::new(cleanup_path))
         }
-    }
+    };
     println!("Quét mã bằng Zalo trên điện thoại…");
 
     let scanned = wait_for_scan(s, &q).await?;
@@ -390,7 +411,9 @@ async fn get_raw(s: &Session, url: &str) -> Result<(u16, String, Option<String>)
         }
     }
 
-    let text = resp.text().await?;
+    let raw = crate::session::read_response_bytes_limited(resp, 16 * 1024 * 1024).await?;
+    let text = String::from_utf8(raw)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     if s.verbose {
         eprintln!("→ GET {}", crate::session::redact_url(url));
         eprintln!("← {status} {}", crate::session::truncate(&text, 200));
@@ -399,4 +422,57 @@ async fn get_raw(s: &Session, url: &str) -> Result<(u16, String, Option<String>)
         }
     }
     Ok((status, text, sek))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static QR_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    const MINIMAL_1X1_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I',
+        b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn save_png_writes_valid_private_png_and_raii_cleanup_removes_file_on_drop() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ctdozlite-qr-test-{}-{}",
+            std::process::id(),
+            QR_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let png_path = temp_dir.join("qr.png");
+        let png_path_str = png_path.to_str().unwrap();
+
+        let qr = QrLogin {
+            base64_png: Some(B64.encode(MINIMAL_1X1_PNG)),
+            chk_wait_scan: "https://qr-id.zaloapp.com/polling/qr/waiting".to_string(),
+            ..Default::default()
+        };
+
+        save_png(&qr, png_path_str).unwrap();
+        let guard = QrFileCleanup::new(&png_path);
+
+        assert!(png_path.exists());
+        let saved_bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(saved_bytes, MINIMAL_1X1_PNG);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&png_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        drop(guard);
+        assert!(!png_path.exists());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

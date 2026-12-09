@@ -44,9 +44,6 @@ pub const GROUP_BOARD: &str = "https://groupboard-wpa.chat.zalo.me";
 /// `GET https://friendboard-wpa.chat.zalo.me/api/friendboard/create?...&params=<AES>`.
 pub const FRIEND_BOARD: &str = "https://friendboard-wpa.chat.zalo.me";
 
-/// Legacy board host (`apiBoardDomain`); kept as a fallback for `/api/board/pin`.
-pub const BOARD: &str = "https://board-wpa.chat.zalo.me";
-
 /// Look up a service domain by key.
 pub fn service(key: &str) -> Option<&'static str> {
     SERVICE_MAP_V3

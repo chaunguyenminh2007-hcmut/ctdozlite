@@ -69,8 +69,14 @@ pub struct StorageSnapshot {
 }
 
 static CUSTOM_STORAGE_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
+static STORAGE_IO_GATE: RwLock<()> = RwLock::new(());
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static LATEST_SNAPSHOT: Mutex<Option<StorageSnapshot>> = Mutex::new(None);
+
+/// Acquire a shared read guard on `STORAGE_IO_GATE` so media/cache writes cannot run concurrently with root relocation.
+pub fn acquire_storage_write_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    STORAGE_IO_GATE.read().unwrap_or_else(|p| p.into_inner())
+}
 
 /// Configure the custom storage root from `AppSettings`. Empty string = current data directory.
 pub fn set_storage_root(custom: &str) {
@@ -154,6 +160,7 @@ pub fn relocate_storage_root(new_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("Thư mục mới không có quyền ghi: {e}"))?;
     let _ = std::fs::remove_file(&probe);
 
+    let _exclusive = STORAGE_IO_GATE.write().unwrap_or_else(|p| p.into_inner());
     let old_root = storage_root();
     relocate_storage_dirs(&old_root, new_root)?;
     set_storage_root(&new_root.display().to_string());
@@ -252,26 +259,54 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically create a unique empty file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
-/// before the extension on collision) using `create_new(true)`.
-/// Returns `(open_file, final_name, dest_path)`.
-pub fn create_unique_file_atomic(
+const WINDOWS_RESERVED_STEMS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Prefix `"_"` when `name`'s base stem matches a Windows reserved DOS device name.
+pub fn sanitize_windows_reserved_name(name: &str) -> String {
+    let base = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches([' ', '.']);
+    if WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| base.eq_ignore_ascii_case(reserved))
+    {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn create_unique_file_atomic_unlocked(
     target_dir: &Path,
     name: &str,
 ) -> Result<(std::fs::File, String, PathBuf), String> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0' | ':') || c.is_control())
+    {
+        return Err("Tên tập tin không hợp lệ.".to_string());
+    }
+    let safe_name = sanitize_windows_reserved_name(name);
+
     std::fs::create_dir_all(target_dir)
         .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
 
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < name.len() => {
-            (&name[..dot_idx], Some(&name[dot_idx + 1..]))
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < safe_name.len() => {
+            (&safe_name[..dot_idx], Some(&safe_name[dot_idx + 1..]))
         }
-        _ => (name, None),
+        _ => (safe_name.as_str(), None),
     };
 
     for suffix_idx in 0_u32..=10_000 {
         let final_name = if suffix_idx == 0 {
-            name.to_string()
+            safe_name.clone()
         } else {
             match ext {
                 Some(e) => format!("{stem} ({suffix_idx}).{e}"),
@@ -293,6 +328,17 @@ pub fn create_unique_file_atomic(
     Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
 }
 
+/// Atomically create a unique empty file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
+/// before the extension on collision) using `create_new(true)`.
+/// Returns `(open_file, final_name, dest_path)`.
+pub fn create_unique_file_atomic(
+    target_dir: &Path,
+    name: &str,
+) -> Result<(std::fs::File, String, PathBuf), String> {
+    let _io_guard = acquire_storage_write_guard();
+    create_unique_file_atomic_unlocked(target_dir, name)
+}
+
 /// Atomically create a unique file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
 /// before the extension on collision) and write `bytes`. Returns `(final_name, full_path)`.
 pub fn write_unique_file_atomic(
@@ -302,7 +348,8 @@ pub fn write_unique_file_atomic(
 ) -> Result<(String, String), String> {
     use std::io::Write;
 
-    let (mut file, final_name, dest_path) = create_unique_file_atomic(target_dir, name)?;
+    let _io_guard = acquire_storage_write_guard();
+    let (mut file, final_name, dest_path) = create_unique_file_atomic_unlocked(target_dir, name)?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
         drop(file);
         let _ = std::fs::remove_file(&dest_path);
@@ -648,5 +695,146 @@ pub fn open_in_file_manager(path: &Path) {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_storage_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_ROOT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_ROOT_SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct StorageRootRestoreGuard {
+        prev_custom: Option<PathBuf>,
+        temp_dir: PathBuf,
+    }
+
+    impl StorageRootRestoreGuard {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let prev_custom = CUSTOM_STORAGE_ROOT.read().ok().and_then(|g| g.clone());
+            let temp_dir = std::env::temp_dir().join(format!(
+                "ctdz-sm-test-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+            Self {
+                prev_custom,
+                temp_dir,
+            }
+        }
+    }
+
+    impl Drop for StorageRootRestoreGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = CUSTOM_STORAGE_ROOT.write() {
+                *guard = self.prev_custom.clone();
+            }
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    #[test]
+    fn acquire_storage_write_guard_blocks_exclusive_relocation_writer() {
+        let _serial = lock_storage_test_serial();
+        let guard = acquire_storage_write_guard();
+        assert!(STORAGE_IO_GATE.try_write().is_err());
+        drop(guard);
+        assert!(STORAGE_IO_GATE.try_write().is_ok());
+    }
+
+    #[test]
+    fn relocate_storage_root_moves_dirs_and_updates_storage_root() {
+        let _serial = lock_storage_test_serial();
+        let state = StorageRootRestoreGuard::new("relocate");
+        let old_root = state.temp_dir.join("old_root");
+        let new_root = state.temp_dir.join("new_root");
+
+        let src_photo = old_root.join("media").join("100").join("photos").join("a.jpg");
+        std::fs::create_dir_all(src_photo.parent().unwrap()).unwrap();
+        std::fs::write(&src_photo, b"photo").unwrap();
+
+        set_storage_root(&old_root.display().to_string());
+        assert_eq!(storage_root(), old_root);
+
+        relocate_storage_root(&new_root).expect("relocate_storage_root succeeds");
+        assert_eq!(storage_root(), new_root);
+        assert_eq!(
+            std::fs::read(new_root.join("media").join("100").join("photos").join("a.jpg")).unwrap(),
+            b"photo"
+        );
+        assert!(!old_root.join("media").exists());
+    }
+
+    #[test]
+    fn sanitize_windows_reserved_name_prefixes_device_stems() {
+        assert_eq!(sanitize_windows_reserved_name("CON"), "_CON");
+        assert_eq!(sanitize_windows_reserved_name("CON.pdf"), "_CON.pdf");
+        assert_eq!(sanitize_windows_reserved_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_windows_reserved_name("com1"), "_com1");
+        assert_eq!(sanitize_windows_reserved_name("COM1.tar.gz"), "_COM1.tar.gz");
+        assert_eq!(sanitize_windows_reserved_name("AUX "), "_AUX ");
+        assert_eq!(sanitize_windows_reserved_name("CON .pdf"), "_CON .pdf");
+        assert_eq!(sanitize_windows_reserved_name("LPT9.log"), "_LPT9.log");
+        assert_eq!(sanitize_windows_reserved_name("prn"), "_prn");
+
+        assert_eq!(sanitize_windows_reserved_name("console.txt"), "console.txt");
+        assert_eq!(sanitize_windows_reserved_name("COM0.txt"), "COM0.txt");
+        assert_eq!(sanitize_windows_reserved_name("COM10.txt"), "COM10.txt");
+        assert_eq!(sanitize_windows_reserved_name(".con"), ".con");
+        assert_eq!(sanitize_windows_reserved_name("report.pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn create_unique_file_atomic_rejects_traversal_and_invalid_chars() {
+        let _serial = lock_storage_test_serial();
+        let state = StorageRootRestoreGuard::new("traversal");
+        let target = state.temp_dir.join("out");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            r"a\b",
+            "C:evil.txt",
+            "bad\0name.txt",
+            "line\nbreak.txt",
+        ] {
+            assert!(
+                create_unique_file_atomic_unlocked(&target, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn create_unique_file_atomic_normalizes_windows_reserved_names() {
+        let _serial = lock_storage_test_serial();
+        let state = StorageRootRestoreGuard::new("reserved");
+        let target = state.temp_dir.join("out");
+        for (input, expected) in [
+            ("CON", "_CON"),
+            ("CON.pdf", "_CON.pdf"),
+            ("nul.txt", "_nul.txt"),
+            ("com1", "_com1"),
+            ("LPT9.log", "_LPT9.log"),
+        ] {
+            let (_file, final_name, dest_path) =
+                create_unique_file_atomic_unlocked(&target, input).expect("create normalized file");
+            assert_eq!(final_name, expected);
+            assert_eq!(dest_path, target.join(expected));
+        }
+        let (_file, dup_name, _) =
+            create_unique_file_atomic_unlocked(&target, "CON.pdf").expect("create collision file");
+        assert_eq!(dup_name, "_CON (1).pdf");
     }
 }

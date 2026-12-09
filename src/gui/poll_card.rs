@@ -108,23 +108,39 @@ const CARD_MAX_W: f32 = 400.0;
 const ROW_H: f32 = 34.0;
 const VOTER_PREVIEW: usize = 3;
 
-fn voter_line(uids: &[String], names: &HashMap<String, String>, my_uid: &str) -> String {
+fn voter_line(uids: &[String], names: &HashMap<String, String>, my_uid: &str, en: bool) -> String {
     let label = |uid: &String| -> String {
         if !my_uid.is_empty() && uid == my_uid {
-            "Bạn".to_string()
+            crate::gui::theme::tr(en, "Bạn", "You").to_string()
         } else {
             names
                 .get(uid)
                 .cloned()
-                .unwrap_or_else(|| "Thành viên".into())
+                .unwrap_or_else(|| crate::gui::theme::tr(en, "Thành viên", "Member").into())
         }
     };
     let shown: Vec<String> = uids.iter().take(VOTER_PREVIEW).map(label).collect();
     let rest = uids.len().saturating_sub(VOTER_PREVIEW);
     if rest > 0 {
-        format!("{} và {rest} người khác", shown.join(", "))
+        if en {
+            let noun = if rest == 1 { "other" } else { "others" };
+            format!("{} and {rest} {noun}", shown.join(", "))
+        } else {
+            format!("{} và {rest} người khác", shown.join(", "))
+        }
     } else {
         shown.join(", ")
+    }
+}
+
+fn vote_block_label(block: VoteBlock, en: bool) -> &'static str {
+    if !en {
+        return block.label();
+    }
+    match block {
+        VoteBlock::Closed => "Poll closed",
+        VoteBlock::Expired => "Poll expired",
+        VoteBlock::Final => "Vote cannot be changed",
     }
 }
 
@@ -145,10 +161,11 @@ pub(super) fn render_poll_card(
     names: &HashMap<String, String>,
     pal: &ThemePalette,
     now_ms: i64,
+    en: bool,
 ) -> Option<PollCardAction> {
     let mut action = None;
     let avail_w = ui.available_width();
-    let card_w = (avail_w - 24.0).clamp(160.0, CARD_MAX_W);
+    let card_w = (avail_w - 24.0).clamp(160.0, CARD_MAX_W.max(160.0));
     ui.horizontal(|ui| {
         ui.add_space(((avail_w - card_w) * 0.5).max(0.0));
         egui::Frame::none()
@@ -161,7 +178,7 @@ pub(super) fn render_poll_card(
                 ui.set_width(inner_w);
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("BÌNH CHỌN")
+                        RichText::new(crate::gui::theme::tr(en, "BÌNH CHỌN", "POLL"))
                             .size(10.5)
                             .strong()
                             .color(pal.text_muted),
@@ -181,10 +198,9 @@ pub(super) fn render_poll_card(
                         .wrap(),
                     );
                     match (state, detail) {
-                        (_, Some(d)) => {
-                            let st = state.expect("detail implies state");
+                        (Some(st), Some(d)) => {
                             if let Some(a) =
-                                render_poll_body(ui, d, st, my_uid, names, pal, now_ms, inner_w)
+                                render_poll_body(ui, d, st, my_uid, names, pal, now_ms, inner_w, en)
                             {
                                 action = Some(a);
                             }
@@ -194,7 +210,11 @@ pub(super) fn render_poll_card(
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(
-                                    RichText::new("Đang tải bình chọn…")
+                                    RichText::new(crate::gui::theme::tr(
+                                        en,
+                                        "Đang tải bình chọn…",
+                                        "Loading poll…",
+                                    ))
                                         .size(12.5)
                                         .color(pal.text_secondary),
                                 );
@@ -202,19 +222,21 @@ pub(super) fn render_poll_card(
                         }
                         (Some(st), None) if st.error.is_some() => {
                             ui.add_space(6.0);
+                            let err_text = st.error.as_deref().unwrap_or_default();
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "Có lỗi xảy ra khi lấy thông tin bình chọn ({})",
-                                        st.error.as_deref().unwrap_or_default()
-                                    ))
+                                    RichText::new(if en {
+                                        format!("Failed to load poll details ({err_text})")
+                                    } else {
+                                        format!("Có lỗi xảy ra khi lấy thông tin bình chọn ({err_text})")
+                                    })
                                     .size(12.5)
                                     .color(pal.danger_text),
                                 )
                                 .wrap(),
                             );
                             if ui
-                                .button("Thử lại")
+                                .button(crate::gui::theme::tr(en, "Thử lại", "Retry"))
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -242,17 +264,23 @@ fn render_poll_body(
     pal: &ThemePalette,
     now_ms: i64,
     inner_w: f32,
+    en: bool,
 ) -> Option<PollCardAction> {
     let mut action = None;
     let mut flags: Vec<String> = Vec::new();
     if d.allow_multi_choices {
-        flags.push("Chọn nhiều phương án".into());
+        flags.push(crate::gui::theme::tr(en, "Chọn nhiều phương án", "Multiple choices").into());
     }
     if d.is_anonymous {
-        flags.push("Bình chọn ẩn danh".into());
+        flags.push(crate::gui::theme::tr(en, "Bình chọn ẩn danh", "Anonymous poll").into());
     }
     if d.expired_time > 0 {
-        flags.push(format!("Kết thúc lúc {}", format_deadline(d.expired_time)));
+        let dl = format_deadline(d.expired_time);
+        flags.push(if en {
+            format!("Ends at {dl}")
+        } else {
+            format!("Kết thúc lúc {dl}")
+        });
     }
     if !flags.is_empty() {
         ui.label(
@@ -347,7 +375,7 @@ fn render_poll_body(
         if !hidden && !d.is_anonymous && !opt.voters.is_empty() {
             ui.add(
                 egui::Label::new(
-                    RichText::new(voter_line(&opt.voters, names, my_uid))
+                    RichText::new(voter_line(&opt.voters, names, my_uid, en))
                         .size(11.0)
                         .color(pal.text_muted),
                 )
@@ -361,13 +389,23 @@ fn render_poll_body(
     ui.horizontal(|ui| {
         let voters = d.voter_count();
         let summary = if hidden {
-            "Bình chọn để xem kết quả".to_string()
+            crate::gui::theme::tr(en, "Bình chọn để xem kết quả", "Vote to view results")
+                .to_string()
         } else if voters == 0 {
-            "Chưa có ai bình chọn".to_string()
+            crate::gui::theme::tr(en, "Chưa có ai bình chọn", "No votes yet").to_string()
         } else {
             let total = d.vote_total();
             if d.allow_multi_choices && total != voters {
-                format!("{voters} người bình chọn, {total} lượt bình chọn")
+                if en {
+                    let vn = if voters == 1 { "voter" } else { "voters" };
+                    let tn = if total == 1 { "vote" } else { "votes" };
+                    format!("{voters} {vn}, {total} {tn}")
+                } else {
+                    format!("{voters} người bình chọn, {total} lượt bình chọn")
+                }
+            } else if en {
+                let vn = if voters == 1 { "voter" } else { "voters" };
+                format!("{voters} {vn}")
             } else {
                 format!("{voters} người bình chọn")
             }
@@ -385,7 +423,7 @@ fn render_poll_body(
                     lucide::CLOCK
                 };
                 ui.label(
-                    RichText::new(format!("{icon} {}", b.label()))
+                    RichText::new(format!("{icon} {}", vote_block_label(b, en)))
                         .size(11.5)
                         .color(pal.text_muted),
                 );
@@ -394,9 +432,9 @@ fn render_poll_body(
             let current = d.my_choices(my_uid);
             let changed = crate::poll::selection_changed(&selection, &current);
             let label = if current.is_empty() {
-                "Bình chọn"
+                crate::gui::theme::tr(en, "Bình chọn", "Vote")
             } else {
-                "Đổi lựa chọn"
+                crate::gui::theme::tr(en, "Đổi lựa chọn", "Change vote")
             };
             let btn =
                 egui::Button::new(RichText::new(label).size(12.5).strong().color(if changed {
@@ -417,17 +455,45 @@ fn render_poll_body(
             {
                 action = Some(PollCardAction::Submit(selection.clone()));
             }
-            if st.draft.is_some() && changed && ui.small_button("Hủy").clicked() {
+            if st.draft.is_some()
+                && changed
+                && ui
+                    .small_button(crate::gui::theme::tr(en, "Hủy", "Cancel"))
+                    .clicked()
+            {
                 action = Some(PollCardAction::CancelDraft);
             }
         });
     });
     if d.is_hide_vote_preview && block.is_none() {
         ui.label(
-            RichText::new("Bạn không thể thay đổi lựa chọn sau khi bình chọn")
+            RichText::new(crate::gui::theme::tr(
+                en,
+                "Bạn không thể thay đổi lựa chọn sau khi bình chọn",
+                "You cannot change your choice after voting",
+            ))
                 .size(11.0)
                 .color(pal.text_muted),
         );
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voter_line_translates_self_member_and_remainder() {
+        let mut names = HashMap::new();
+        names.insert("u2".to_string(), "An".to_string());
+        let uids: Vec<String> = vec!["me", "u2", "u3", "u4"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(voter_line(&uids, &names, "me", false), "Bạn, An, Thành viên và 1 người khác");
+        assert_eq!(voter_line(&uids, &names, "me", true), "You, An, Member and 1 other");
+        assert_eq!(vote_block_label(VoteBlock::Expired, true), "Poll expired");
+        assert_eq!(vote_block_label(VoteBlock::Closed, false), "Bình chọn đã đóng");
+    }
 }

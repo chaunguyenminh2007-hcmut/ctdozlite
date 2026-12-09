@@ -1177,7 +1177,6 @@ dependencies = [
  "egui-winit",
  "flate2",
  "futures-util",
- "generic-array",
  "getrandom 0.3.4",
  "image",
  "ksni",

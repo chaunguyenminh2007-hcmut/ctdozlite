@@ -41,12 +41,9 @@ fn classify(kind: MessageKind, link_src: Option<&str>, text: &str) -> &'static s
         _ => {
             let src = link_src.unwrap_or("");
             let t = text.trim();
-            if src == "Hình ảnh Zalo"
-                || t == "[Hình ảnh]"
-                || t.starts_with("[Hình ảnh] ")
-            {
+            if src == "Hình ảnh Zalo" || crate::chat::is_photo_prefix_text(t) {
                 "photo"
-            } else if src == "Tập tin Zalo" || t.starts_with("[Tập tin]") {
+            } else if src == "Tập tin Zalo" || crate::chat::is_file_prefix_text(t) {
                 "file"
             } else if src == "Thoại Zalo"
                 || t == "[Tin nhắn thoại]"

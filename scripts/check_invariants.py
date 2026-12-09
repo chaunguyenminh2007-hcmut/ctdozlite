@@ -16,46 +16,20 @@ from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-GUI_FILES = [
-    ROOT / "src/gui.rs",
-    ROOT / "src/gui/app_lock_ui.rs",
-    ROOT / "src/gui/attachments.rs",
-    ROOT / "src/gui/messages.rs",
-    ROOT / "src/gui/modals.rs",
-    ROOT / "src/gui/theme.rs",
-    ROOT / "src/gui/windows_tray.rs",
-    ROOT / "src/gui/worker.rs",
-    ROOT / "src/gui/workspace.rs",
-]
+def _rel_posix(path: pathlib.Path) -> str:
+    return path.relative_to(ROOT).as_posix()
 
-UI_THREAD_FILES = [
-    ROOT / "src/gui.rs",
-    ROOT / "src/gui/app_lock_ui.rs",
-    ROOT / "src/gui/attachments.rs",
-    ROOT / "src/gui/messages.rs",
-    ROOT / "src/gui/modals.rs",
-    ROOT / "src/gui/theme.rs",
-    ROOT / "src/gui/windows_tray.rs",
-    ROOT / "src/gui/workspace.rs",
-]
 
-STRICT_NON_GUI_MODULES = [
-    ROOT / "src/account_manager.rs",
-    ROOT / "src/api_mcp.rs",
-    ROOT / "src/app_lock.rs",
-    ROOT / "src/chat.rs",
-    ROOT / "src/crypto.rs",
-    ROOT / "src/data_dir.rs",
-    ROOT / "src/endpoints.rs",
-    ROOT / "src/history_sync.rs",
-    ROOT / "src/media_resources.rs",
-    ROOT / "src/qr.rs",
-    ROOT / "src/reactions.rs",
-    ROOT / "src/scheduler.rs",
-    ROOT / "src/session.rs",
-    ROOT / "src/store.rs",
-    ROOT / "src/zproto_host.rs",
-]
+def _is_gui_worker_file(path: pathlib.Path) -> bool:
+    rel = _rel_posix(path)
+    return rel in {"src/gui/worker.rs", "src/gui/updater_worker.rs"} or rel.startswith(
+        "src/gui/worker/"
+    )
+
+
+GUI_FILES = sorted([ROOT / "src/gui.rs", *(ROOT / "src/gui").rglob("*.rs")])
+
+UI_THREAD_FILES = [path for path in GUI_FILES if not _is_gui_worker_file(path)]
 
 # Legacy ratchet for modules that still hold historical GuiTx coupling.
 # Counts may only decrease toward 0; new references fail CI immediately.
@@ -64,6 +38,15 @@ LEGACY_GUI_RATCHET: dict[str, int] = {
     "src/media.rs": 10,
     "src/tui.rs": 2,
 }
+
+_NON_STRICT_NON_GUI = {"src/gui.rs", "src/main.rs", "src/lib.rs", *LEGACY_GUI_RATCHET}
+
+STRICT_NON_GUI_MODULES = sorted(
+    path
+    for path in (ROOT / "src").rglob("*.rs")
+    if not _rel_posix(path).startswith("src/gui/")
+    and _rel_posix(path) not in _NON_STRICT_NON_GUI
+)
 
 LITERAL_NUM_RE = re.compile(
     r"^[+-]?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?)(?:_?(?:f32|f64|usize|isize|u\d+|i\d+))?$"

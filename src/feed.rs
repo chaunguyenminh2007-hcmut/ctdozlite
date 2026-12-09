@@ -82,7 +82,7 @@ fn parse_u64_any(val: Option<&Value>) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
 }
 
-pub fn format_vn_timestamp_ms(ts_ms: i64) -> String {
+pub(crate) fn format_vn_timestamp_ms_i18n(ts_ms: i64, en: bool) -> String {
     if ts_ms <= 0 {
         return String::new();
     }
@@ -91,11 +91,22 @@ pub fn format_vn_timestamp_ms(ts_ms: i64) -> String {
     } else {
         ts_ms
     };
-    let tz = FixedOffset::east_opt(7 * 3600).unwrap();
+    let Some(tz) = FixedOffset::east_opt(7 * 3600) else {
+        return String::new();
+    };
+    let fmt = if en {
+        "%d/%m/%Y at %H:%M:%S"
+    } else {
+        "%d/%m/%Y lúc %H:%M:%S"
+    };
     tz.timestamp_millis_opt(normalized_ms)
         .single()
-        .map(|dt| dt.format("%d/%m/%Y lúc %H:%M:%S").to_string())
+        .map(|dt| dt.format(fmt).to_string())
         .unwrap_or_default()
+}
+
+pub fn format_vn_timestamp_ms(ts_ms: i64) -> String {
+    format_vn_timestamp_ms_i18n(ts_ms, crate::i18n::is_english())
 }
 
 pub fn normalize_social_media_url(raw: &str) -> String {
@@ -107,16 +118,20 @@ pub fn normalize_social_media_url(raw: &str) -> String {
     }
 }
 
-pub fn reaction_id_to_label(reaction_id: i64) -> &'static str {
+pub(crate) fn reaction_id_to_label_i18n(reaction_id: i64, en: bool) -> &'static str {
     match reaction_id {
-        1 => "Thích",
-        2 => "Yêu thích",
+        1 => crate::i18n::tr_flag(en, "Thích", "Like"),
+        2 => crate::i18n::tr_flag(en, "Yêu thích", "Love"),
         3 => "Haha",
         4 => "Wow",
-        5 => "Buồn",
-        6 => "Phẫn nộ",
-        _ => "Thích",
+        5 => crate::i18n::tr_flag(en, "Buồn", "Sad"),
+        6 => crate::i18n::tr_flag(en, "Phẫn nộ", "Angry"),
+        _ => crate::i18n::tr_flag(en, "Thích", "Like"),
     }
+}
+
+pub fn reaction_id_to_label(reaction_id: i64) -> &'static str {
+    reaction_id_to_label_i18n(reaction_id, crate::i18n::is_english())
 }
 
 /// Normalize a Zalo UID by trimming whitespace and stripping any `_<version>` suffix.
@@ -496,16 +511,8 @@ pub mod packet {
     pub const CMD_USER_FEED: u16 = 2030;
     pub const SUBCMD_USER_FEED: u8 = 0;
 
-    /// `o41.g`: Post Feed (`cmd = 1234` / `0x04D2`, `subcmd = 8`) & Edit Feed (`cmd = 2045` / `0x07FD`, `subcmd = 0`)
-    pub const CMD_POST_FEED: u16 = 1234;
-    pub const SUBCMD_POST_FEED: u8 = 8;
-    pub const CMD_EDIT_FEED: u16 = 2045;
-    pub const SUBCMD_EDIT_FEED: u8 = 0;
-
-    /// Mã lỗi client trả về khi mất mạng (`!b2.M(false)`) trong `pw0.e`, `mw0.c`, `o41.g`
-    pub const ERR_FEED_NO_NETWORK: i32 = 50001;
-
     /// Phiên bản client Zalo (`AbstractC27691d.f126612a` trong APK 26.10.02)
+    #[allow(clippy::inconsistent_digit_grouping)]
     pub const CLIENT_VERSION: i32 = 26_10_02_903;
     pub const CMD_TYPE_REQUEST: u8 = 3;
 
@@ -799,6 +806,7 @@ impl crate::session::Session {
         let mut items: Vec<FeedItem> = Vec::new();
         let mut seen_feed_ids: HashSet<String> = HashSet::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let en = crate::i18n::is_english();
 
         let my_uid = self
             .login
@@ -809,7 +817,7 @@ impl crate::session::Session {
             .login
             .as_ref()
             .map(|l| l.display_name.clone())
-            .unwrap_or_else(|| "Tôi".to_string());
+            .unwrap_or_else(|| fallback_self_author_name(en));
         let mut my_ava = self
             .login
             .as_ref()
@@ -839,6 +847,12 @@ impl crate::session::Session {
                     .unwrap_or(now_ms);
                 let feed_id = format!("my_album_{my_uid}");
                 seen_feed_ids.insert(feed_id.clone());
+                let (date_str, content, badge) = personal_album_card_strings(
+                    my_ts_ms,
+                    my_profile_opt.as_ref().map(|p| p.status.as_str()),
+                    my_photos.len(),
+                    en,
+                );
                 items.push(FeedItem {
                     feed_id,
                     author: FeedAuthor {
@@ -846,19 +860,9 @@ impl crate::session::Session {
                         display_name: my_name.clone(),
                         avatar_url: my_ava.clone(),
                     },
-                    date_str: if my_ts_ms > 0 {
-                        format_vn_timestamp_ms(my_ts_ms)
-                    } else {
-                        "Kho ảnh cá nhân".to_string()
-                    },
-                    content: my_profile_opt
-                        .as_ref()
-                        .filter(|p| !p.status.trim().is_empty())
-                        .map(|p| p.status.clone())
-                        .unwrap_or_else(|| {
-                            format!("Album ảnh đại diện mạng xã hội ({} ảnh)", my_photos.len())
-                        }),
-                    status_badge: Some("Album ảnh".to_string()),
+                    date_str,
+                    content,
+                    status_badge: Some(badge),
                     media_list: my_photos,
                     reaction: FeedReaction {
                         like_count: 0,
@@ -972,27 +976,12 @@ impl crate::session::Session {
                 .cmp(&a.last_action_time.unwrap_or(0))
         });
 
-        let mut db_candidates = Vec::new();
-        if let Ok(env_db) = std::env::var("ZALO_TIMELINE_DB") {
-            if !env_db.trim().is_empty() {
-                db_candidates.push(env_db);
+        for mut rf in load_account_timeline_from_dir(None, &my_uid) {
+            if !seen_feed_ids.insert(rf.feed_id.clone()) {
+                continue;
             }
-        }
-        db_candidates.push("zalo_history.db".to_string());
-        db_candidates.push("databases/zalo".to_string());
-
-        for db_path in db_candidates {
-            if std::path::Path::new(&db_path).exists() {
-                if let Ok(real_feeds) = load_real_timeline_from_sqlite(&db_path, "") {
-                    for mut rf in real_feeds {
-                        if !seen_feed_ids.insert(rf.feed_id.clone()) {
-                            continue;
-                        }
-                        enrich_feed_item_author_from_profiles(&mut rf, &profiles);
-                        items.push(rf);
-                    }
-                }
-            }
+            enrich_feed_item_author_from_profiles(&mut rf, &profiles);
+            items.push(rf);
         }
 
         let profile_map: HashMap<String, &SocialUserProfile> = profiles
@@ -1035,12 +1024,8 @@ impl crate::session::Session {
                     )
                 };
 
-            let date_str = format_vn_timestamp_ms(ts_ms);
-            let content = if !status_text.trim().is_empty() {
-                status_text
-            } else {
-                format!("Đã chia sẻ {} ảnh/video", media_vec.len())
-            };
+            let (date_str, content, badge) =
+                shared_media_card_strings(ts_ms, &status_text, media_vec.len(), en);
 
             items.push(FeedItem {
                 feed_id,
@@ -1051,7 +1036,7 @@ impl crate::session::Session {
                 },
                 date_str,
                 content,
-                status_badge: Some("Ảnh chia sẻ".to_string()),
+                status_badge: Some(badge),
                 media_list: media_vec.clone(),
                 reaction: FeedReaction {
                     like_count: 0,
@@ -1088,11 +1073,8 @@ impl crate::session::Session {
                 .last_action_time
                 .map(|t| if t < 100_000_000_000 { (t * 1000) as i64 } else { t as i64 })
                 .unwrap_or(0);
-            let date_str = if ts_ms > 0 {
-                format_vn_timestamp_ms(ts_ms)
-            } else {
-                "Hoạt động gần đây".to_string()
-            };
+            let (date_str, badge_text) =
+                profile_activity_card_strings(ts_ms, has_status, has_cover, en);
 
             let mut media_list = Vec::new();
             if has_cover {
@@ -1107,13 +1089,7 @@ impl crate::session::Session {
                 });
             }
 
-            let badge = if has_status && has_cover {
-                Some("Tiểu sử & Ảnh bìa".to_string())
-            } else if has_status {
-                Some("Trạng thái".to_string())
-            } else {
-                Some("Ảnh bìa".to_string())
-            };
+            let badge = Some(badge_text);
 
             items.push(FeedItem {
                 feed_id,
@@ -1148,6 +1124,107 @@ impl crate::session::Session {
     }
 }
 
+const TIMELINE_SQLITE_ROW_LIMIT: usize = 200;
+
+fn fallback_self_author_name(en: bool) -> String {
+    crate::i18n::tr_flag(en, "Tôi", "Me").to_string()
+}
+
+fn personal_album_card_strings(
+    ts_ms: i64,
+    status: Option<&str>,
+    photo_count: usize,
+    en: bool,
+) -> (String, String, String) {
+    let date_str = if ts_ms > 0 {
+        format_vn_timestamp_ms_i18n(ts_ms, en)
+    } else {
+        crate::i18n::tr_flag(en, "Kho ảnh cá nhân", "Personal photo album").to_string()
+    };
+    let content = status
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if en {
+                format!("Social profile avatar album ({photo_count} photos)")
+            } else {
+                format!("Album ảnh đại diện mạng xã hội ({photo_count} ảnh)")
+            }
+        });
+    let badge = crate::i18n::tr_flag(en, "Album ảnh", "Photo album").to_string();
+    (date_str, content, badge)
+}
+
+fn shared_media_card_strings(
+    ts_ms: i64,
+    status_text: &str,
+    media_count: usize,
+    en: bool,
+) -> (String, String, String) {
+    let date_str = format_vn_timestamp_ms_i18n(ts_ms, en);
+    let content = if !status_text.trim().is_empty() {
+        status_text.to_string()
+    } else if en {
+        format!("Shared {media_count} photos/videos")
+    } else {
+        format!("Đã chia sẻ {media_count} ảnh/video")
+    };
+    let badge = crate::i18n::tr_flag(en, "Ảnh chia sẻ", "Shared media").to_string();
+    (date_str, content, badge)
+}
+
+fn profile_activity_card_strings(
+    ts_ms: i64,
+    has_status: bool,
+    has_cover: bool,
+    en: bool,
+) -> (String, String) {
+    let date_str = if ts_ms > 0 {
+        format_vn_timestamp_ms_i18n(ts_ms, en)
+    } else {
+        crate::i18n::tr_flag(en, "Hoạt động gần đây", "Recent activity").to_string()
+    };
+    let badge = if has_status && has_cover {
+        crate::i18n::tr_flag(en, "Tiểu sử & Ảnh bìa", "Bio & Cover").to_string()
+    } else if has_status {
+        crate::i18n::tr_flag(en, "Trạng thái", "Status").to_string()
+    } else {
+        crate::i18n::tr_flag(en, "Ảnh bìa", "Cover photo").to_string()
+    };
+    (date_str, badge)
+}
+
+fn timeline_db_path_for_uid(my_uid: &str) -> Option<String> {
+    let trimmed = my_uid.trim();
+    if trimmed.is_empty() {
+        Some(crate::store::db_path_for_account(""))
+    } else if crate::account_manager::is_safe_uin(trimmed) {
+        Some(crate::store::db_path_for_account(trimmed))
+    } else {
+        None
+    }
+}
+
+fn load_account_timeline_from_dir(
+    base_dir: Option<&std::path::Path>,
+    my_uid: &str,
+) -> Vec<FeedItem> {
+    let Some(rel_db) = timeline_db_path_for_uid(my_uid) else {
+        return Vec::new();
+    };
+    let db_path = match base_dir {
+        Some(dir) => dir.join(&rel_db),
+        None => std::path::PathBuf::from(&rel_db),
+    };
+    if !db_path.exists() {
+        return Vec::new();
+    }
+    let Some(db_str) = db_path.to_str() else {
+        return Vec::new();
+    };
+    load_real_timeline_from_sqlite(db_str, "").unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Default)]
 struct RealtimeFeedStat {
     like_count: Option<u32>,
@@ -1170,9 +1247,13 @@ fn load_realtime_like_comment_map(conn: &rusqlite::Connection) -> HashMap<String
         return map;
     }
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT fid, tot, is_like, tot_cmt FROM table_feed_real_time_like_comment",
-    ) {
+    let ordered_sql = format!(
+        "SELECT fid, tot, is_like, tot_cmt FROM table_feed_real_time_like_comment ORDER BY ROWID DESC LIMIT {TIMELINE_SQLITE_ROW_LIMIT}"
+    );
+    let plain_sql = format!(
+        "SELECT fid, tot, is_like, tot_cmt FROM table_feed_real_time_like_comment LIMIT {TIMELINE_SQLITE_ROW_LIMIT}"
+    );
+    if let Ok(mut stmt) = conn.prepare(&ordered_sql).or_else(|_| conn.prepare(&plain_sql)) {
         if let Ok(rows) = stmt.query_map([], |row| {
             let fid: String = row.get(0)?;
             let tot: i64 = row.get(1).unwrap_or(-1);
@@ -1185,22 +1266,19 @@ fn load_realtime_like_comment_map(conn: &rusqlite::Connection) -> HashMap<String
                 if fid.is_empty() {
                     continue;
                 }
-                map.insert(
-                    fid,
-                    RealtimeFeedStat {
-                        like_count: if tot >= 0 { Some(tot as u32) } else { None },
-                        comment_count: if tot_cmt >= 0 {
-                            Some(tot_cmt as u32)
-                        } else {
-                            None
-                        },
-                        is_liked: if is_like >= 0 {
-                            Some(is_like > 0)
-                        } else {
-                            None
-                        },
+                map.entry(fid).or_insert(RealtimeFeedStat {
+                    like_count: if tot >= 0 { Some(tot as u32) } else { None },
+                    comment_count: if tot_cmt >= 0 {
+                        Some(tot_cmt as u32)
+                    } else {
+                        None
                     },
-                );
+                    is_liked: if is_like >= 0 {
+                        Some(is_like > 0)
+                    } else {
+                        None
+                    },
+                });
             }
         }
     }
@@ -1417,6 +1495,15 @@ fn parse_feed_item_json(
     target_uid: &str,
     rt_stats: &HashMap<String, RealtimeFeedStat>,
 ) -> Option<FeedItem> {
+    parse_feed_item_json_i18n(val, target_uid, rt_stats, crate::i18n::is_english())
+}
+
+fn parse_feed_item_json_i18n(
+    val: &Value,
+    target_uid: &str,
+    rt_stats: &HashMap<String, RealtimeFeedStat>,
+    en: bool,
+) -> Option<FeedItem> {
     let item = val.get("item").unwrap_or(val);
     let author = extract_feed_author(item)?;
     let clean_target = clean_feed_uid(target_uid);
@@ -1437,7 +1524,7 @@ fn parse_feed_item_json(
     }
 
     let cts = item.get("cts").and_then(Value::as_i64).unwrap_or(0);
-    let date_str = format_vn_timestamp_ms(cts);
+    let date_str = format_vn_timestamp_ms_i18n(cts, en);
 
     let content_obj = item.get("content").cloned().unwrap_or(json!({}));
     let caption = content_obj
@@ -1507,7 +1594,7 @@ fn parse_feed_item_json(
         if let Some(top_arr) = rinfo.get("top_reactions").and_then(Value::as_array) {
             for r in top_arr {
                 if let Some(rid) = r.as_i64() {
-                    let label = reaction_id_to_label(rid).to_string();
+                    let label = reaction_id_to_label_i18n(rid, en).to_string();
                     if !top_reactions.contains(&label) {
                         top_reactions.push(label);
                     }
@@ -1516,10 +1603,9 @@ fn parse_feed_item_json(
         }
     }
     if top_reactions.is_empty() && numlike > 0 {
-        top_reactions.push("Thích".to_string());
+        top_reactions.push(crate::i18n::tr_flag(en, "Thích", "Like").to_string());
     }
 
-    // Ghi đè bằng số liệu real-time trong table_feed_real_time_like_comment nếu có
     if let Some(rt) = rt_stats.get(&fid) {
         if let Some(lk) = rt.like_count {
             numlike = lk;
@@ -1534,8 +1620,8 @@ fn parse_feed_item_json(
 
     let privacy = item.get("privacy").and_then(Value::as_i64).unwrap_or(0);
     let status_badge = match privacy {
-        2 => Some("Chỉ mình tôi".to_string()),
-        1 => Some("Bạn bè".to_string()),
+        2 => Some(crate::i18n::tr_flag(en, "Chỉ mình tôi", "Only me").to_string()),
+        1 => Some(crate::i18n::tr_flag(en, "Bạn bè", "Friends").to_string()),
         _ => None,
     };
 
@@ -1560,6 +1646,7 @@ fn parse_feed_item_json(
 /// Nạp dữ liệu bài viết thật từ bảng `timeline_feed_1`, `user_feed` và hợp nhất số liệu real-time từ `table_feed_real_time_like_comment`
 pub fn load_real_timeline_from_sqlite(db_path: &str, target_uid: &str) -> Result<Vec<FeedItem>> {
     let conn = rusqlite::Connection::open(db_path)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
     let rt_stats = load_realtime_like_comment_map(&conn);
 
     let mut feeds = Vec::new();
@@ -1579,8 +1666,15 @@ pub fn load_real_timeline_from_sqlite(db_path: &str, target_uid: &str) -> Result
             continue;
         }
 
-        let query = format!("SELECT content FROM {table_name}");
-        let mut stmt = conn.prepare(&query)?;
+        let ordered_query = format!(
+            "SELECT content FROM {table_name} ORDER BY ROWID DESC LIMIT {TIMELINE_SQLITE_ROW_LIMIT}"
+        );
+        let plain_query =
+            format!("SELECT content FROM {table_name} LIMIT {TIMELINE_SQLITE_ROW_LIMIT}");
+        let mut stmt = match conn.prepare(&ordered_query) {
+            Ok(s) => s,
+            Err(_) => conn.prepare(&plain_query)?,
+        };
         let rows = stmt.query_map([], |row| {
             let content_str: String = row.get(0)?;
             Ok(content_str)
@@ -1598,12 +1692,253 @@ pub fn load_real_timeline_from_sqlite(db_path: &str, target_uid: &str) -> Result
         }
     }
 
-    // Sắp xếp bài đăng mới nhất (timestamp_ms lớn nhất) lên đầu danh sách
     feeds.sort_by(|a, b| {
         b.timestamp_ms
             .cmp(&a.timestamp_ms)
             .then_with(|| b.feed_id.cmp(&a.feed_id))
     });
+    feeds.truncate(TIMELINE_SQLITE_ROW_LIMIT);
 
     Ok(feeds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FEED_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_feed_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ctdozlite-feed-unit-{tag}-{}-{}",
+            std::process::id(),
+            FEED_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_single_feed_db(path: &std::path::Path, fid: &str, author_uid: &str, caption: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE timeline_feed_1 (fid TEXT PRIMARY KEY, content TEXT);")
+            .unwrap();
+        let payload = json!({
+            "fid": fid,
+            "cts": 1_726_500_000_000i64,
+            "header": {
+                "uid": author_uid,
+                "dpn": format!("User {author_uid}")
+            },
+            "content": {
+                "caption": caption
+            }
+        });
+        conn.execute(
+            "INSERT INTO timeline_feed_1 (fid, content) VALUES (?1, ?2)",
+            (fid, payload.to_string()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn multi_account_timeline_db_paths_stay_strictly_isolated() {
+        let uid_a = "100200301";
+        let uid_b = "400500602";
+
+        let path_a = timeline_db_path_for_uid(uid_a).unwrap();
+        let path_b = timeline_db_path_for_uid(uid_b).unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(path_a, "accounts/100200301_history.db");
+        assert_eq!(path_b, "accounts/400500602_history.db");
+        assert_ne!(path_a, "zalo_history.db");
+        assert_ne!(path_b, "zalo_history.db");
+        assert_eq!(
+            timeline_db_path_for_uid("").as_deref(),
+            Some("zalo_history.db")
+        );
+        assert!(timeline_db_path_for_uid("../escape").is_none());
+
+        let dir = temp_feed_dir("isolation");
+        seed_single_feed_db(
+            &dir.join("zalo_history.db"),
+            "root_legacy_post",
+            "999000",
+            "Legacy unscoped root post",
+        );
+        seed_single_feed_db(
+            &dir.join("accounts/100200301_history.db"),
+            "account_a_post",
+            uid_a,
+            "Account A private timeline",
+        );
+
+        let loaded_a = load_account_timeline_from_dir(Some(&dir), uid_a);
+        assert_eq!(loaded_a.len(), 1);
+        assert_eq!(loaded_a[0].feed_id, "account_a_post");
+
+        let loaded_b_empty = load_account_timeline_from_dir(Some(&dir), uid_b);
+        assert!(loaded_b_empty.is_empty());
+
+        seed_single_feed_db(
+            &dir.join("accounts/400500602_history.db"),
+            "account_b_post",
+            uid_b,
+            "Account B private timeline",
+        );
+        let loaded_b = load_account_timeline_from_dir(Some(&dir), uid_b);
+        assert_eq!(loaded_b.len(), 1);
+        assert_eq!(loaded_b[0].feed_id, "account_b_post");
+
+        let loaded_unscoped = load_account_timeline_from_dir(Some(&dir), "");
+        assert_eq!(loaded_unscoped.len(), 1);
+        assert_eq!(loaded_unscoped[0].feed_id, "root_legacy_post");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_timeline_and_realtime_map_enforce_200_row_cap() {
+        let dir = temp_feed_dir("cap200");
+        let db_path = dir.join("large_timeline.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE timeline_feed_1 (fid TEXT PRIMARY KEY, content TEXT);
+             CREATE TABLE user_feed (fid TEXT PRIMARY KEY, content TEXT);
+             CREATE TABLE table_feed_real_time_like_comment (
+                 fid TEXT PRIMARY KEY,
+                 tot INTEGER,
+                 is_like INTEGER,
+                 tot_cmt INTEGER
+             );",
+        )
+        .unwrap();
+
+        for i in 0..260usize {
+            let fid = format!("tl_{i:03}");
+            let cts = if i == 0 {
+                9_999_999_999_999i64
+            } else {
+                1_726_000_000_000i64 + (i as i64) * 1_000
+            };
+            let item = json!({
+                "fid": fid,
+                "cts": cts,
+                "header": { "uid": "12345678", "dpn": "Alice" },
+                "content": { "caption": format!("Post {i}") }
+            });
+            conn.execute(
+                "INSERT INTO timeline_feed_1 (fid, content) VALUES (?1, ?2)",
+                (&fid, item.to_string()),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO table_feed_real_time_like_comment (fid, tot, is_like, tot_cmt) VALUES (?1, ?2, ?3, ?4)",
+                (&fid, (i as i64) + 1, 1i64, (i as i64) % 7),
+            )
+            .unwrap();
+        }
+
+        for i in 0..80usize {
+            let ufid = format!("uf_{i:03}");
+            let item = json!({
+                "fid": ufid,
+                "cts": 1_727_000_000_000i64 + (i as i64) * 1_000,
+                "header": { "uid": "12345678", "dpn": "Alice" },
+                "content": { "caption": format!("User feed {i}") }
+            });
+            conn.execute(
+                "INSERT INTO user_feed (fid, content) VALUES (?1, ?2)",
+                (&ufid, item.to_string()),
+            )
+            .unwrap();
+        }
+
+        let rt_map = load_realtime_like_comment_map(&conn);
+        assert_eq!(rt_map.len(), TIMELINE_SQLITE_ROW_LIMIT);
+        assert!(rt_map.contains_key("tl_259"));
+        assert!(!rt_map.contains_key("tl_000"));
+        drop(conn);
+
+        let feeds = load_real_timeline_from_sqlite(db_path.to_str().unwrap(), "").unwrap();
+        assert_eq!(feeds.len(), TIMELINE_SQLITE_ROW_LIMIT);
+        assert!(!feeds.iter().any(|f| f.feed_id == "tl_000"));
+        assert_eq!(feeds[0].feed_id, "uf_079");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diary_fallback_strings_and_reactions_localize_deterministically() {
+        assert_eq!(fallback_self_author_name(false), "Tôi");
+        assert_eq!(fallback_self_author_name(true), "Me");
+
+        let (d_vi, c_vi, b_vi) = personal_album_card_strings(0, None, 3, false);
+        assert_eq!(d_vi, "Kho ảnh cá nhân");
+        assert_eq!(c_vi, "Album ảnh đại diện mạng xã hội (3 ảnh)");
+        assert_eq!(b_vi, "Album ảnh");
+
+        let (d_en, c_en, b_en) = personal_album_card_strings(0, None, 3, true);
+        assert_eq!(d_en, "Personal photo album");
+        assert_eq!(c_en, "Social profile avatar album (3 photos)");
+        assert_eq!(b_en, "Photo album");
+
+        let (_, sm_vi, smb_vi) = shared_media_card_strings(1_726_408_850_000, "", 4, false);
+        assert_eq!(sm_vi, "Đã chia sẻ 4 ảnh/video");
+        assert_eq!(smb_vi, "Ảnh chia sẻ");
+
+        let (smd_en, sm_en, smb_en) = shared_media_card_strings(1_726_408_850_000, "", 4, true);
+        assert_eq!(smd_en, "15/09/2024 at 21:00:50");
+        assert_eq!(sm_en, "Shared 4 photos/videos");
+        assert_eq!(smb_en, "Shared media");
+
+        assert_eq!(
+            profile_activity_card_strings(0, true, true, true),
+            ("Recent activity".to_string(), "Bio & Cover".to_string())
+        );
+        assert_eq!(
+            profile_activity_card_strings(0, true, false, true),
+            ("Recent activity".to_string(), "Status".to_string())
+        );
+        assert_eq!(
+            profile_activity_card_strings(0, false, true, true),
+            ("Recent activity".to_string(), "Cover photo".to_string())
+        );
+
+        let sample = json!({
+            "fid": "f_en_1",
+            "cts": 1_726_408_850_000i64,
+            "privacy": 2,
+            "header": { "uid": "12345", "dpn": "Bob" },
+            "content": { "caption": "Hello" },
+            "footer": {
+                "numlike": 3,
+                "numcmt": 1,
+                "reaction_info": { "top_reactions": [1, 2, 5, 6] }
+            }
+        });
+        let parsed_en = parse_feed_item_json_i18n(&sample, "", &HashMap::new(), true).unwrap();
+        assert_eq!(parsed_en.status_badge.as_deref(), Some("Only me"));
+        assert_eq!(
+            parsed_en.reaction.top_reactions,
+            vec!["Like", "Love", "Sad", "Angry"]
+        );
+
+        let sample_friends = json!({
+            "fid": "f_en_2",
+            "cts": 1_726_408_850_000i64,
+            "privacy": 1,
+            "header": { "uid": "12345", "dpn": "Bob" },
+            "content": { "caption": "Friends post" },
+            "footer": { "numlike": 1 }
+        });
+        let parsed_friends_en =
+            parse_feed_item_json_i18n(&sample_friends, "", &HashMap::new(), true).unwrap();
+        assert_eq!(parsed_friends_en.status_badge.as_deref(), Some("Friends"));
+        assert_eq!(parsed_friends_en.reaction.top_reactions, vec!["Like"]);
+    }
 }

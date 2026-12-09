@@ -5,6 +5,7 @@
 //! file/network/thread — chỉ API đã đăng ký. Gửi tin KHÔNG trực tiếp: script gọi
 //! `send_queued(thread_id, text)`, worker drain outbox qua `WorkerCmd::SendMessage`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -160,9 +161,30 @@ const TIMEOUT_SECS: u64 = 5;
 const MAX_CODE_BYTES: usize = 50_000;
 const MAX_OUTBOX_PER_RUN: usize = 5;
 const MAX_TOAST_PER_RUN: usize = 5;
+const MAX_LOGS_PER_RUN: usize = 50;
+const MAX_DB_WRITES_PER_RUN: usize = 32;
+const MAX_KV_KEY_BYTES: usize = 128;
+const MAX_KV_VAL_BYTES: usize = 16_384;
+const MAX_NOTE_BYTES: usize = 32_768;
+
+fn consume_db_write_slot(counter: &AtomicUsize) -> bool {
+    loop {
+        let cur = counter.load(Ordering::Relaxed);
+        if cur >= MAX_DB_WRITES_PER_RUN {
+            return false;
+        }
+        if counter
+            .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
 
 fn build_engine(
     db_path: String,
+    bound_tid: String,
     threads: Arc<Vec<crate::chat::Thread>>,
     outbox: Arc<Mutex<Vec<OutboxMsg>>>,
     toasts: Arc<Mutex<Vec<String>>>,
@@ -173,6 +195,10 @@ fn build_engine(
     engine.disable_symbol("import");
     engine.disable_symbol("eval");
     engine.set_max_operations(MAX_OPERATIONS);
+    engine.set_max_string_size(65_536);
+    engine.set_max_array_size(512);
+    engine.set_max_map_size(256);
+    engine.set_max_expr_depths(64, 32);
     let start = Instant::now();
     engine.on_progress(move |_ops| {
         if start.elapsed() > std::time::Duration::from_secs(TIMEOUT_SECS) {
@@ -185,20 +211,26 @@ fn build_engine(
         let logs = logs.clone();
         engine.on_print(move |s: &str| {
             if let Ok(mut l) = logs.lock() {
-                l.push(("info".to_string(), s.to_string()));
+                if l.len() < MAX_LOGS_PER_RUN {
+                    l.push(("info".to_string(), s.to_string()));
+                }
             }
         });
     }
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
         let threads = threads.clone();
         engine.register_fn(
             "get_messages",
             move |tid: &str, limit: i64| -> Array {
+                if tid.trim() != bound {
+                    return Array::new();
+                }
                 let lim = limit.clamp(1, 200) as usize;
                 let mut rows: Vec<(i64, String, String, String, bool)> = Vec::new();
-                if let Ok(store) = crate::store::MessageStore::open(&db) {
-                    if let Ok(all) = store.messages_for_all(tid) {
+                if let Ok(store) = crate::store::MessageStore::open_no_migrate(&db) {
+                    if let Ok(all) = store.recent_messages_for(tid, lim) {
                         for m in all {
                             rows.push((m.ts, m.msg_id, m.sender_name, m.text, m.is_outgoing));
                         }
@@ -232,15 +264,26 @@ fn build_engine(
     // ── get_note / set_note ──
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
         engine.register_fn("get_note", move |tid: &str| -> String {
-            crate::store::MessageStore::open(&db)
+            if tid.trim() != bound {
+                return String::new();
+            }
+            crate::store::MessageStore::open_no_migrate(&db)
                 .map(|s| s.get_group_note(tid))
                 .unwrap_or_default()
         });
     }
+    let db_writes = Arc::new(AtomicUsize::new(0));
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
+        let writes = db_writes.clone();
         engine.register_fn("set_note", move |tid: &str, note: &str| -> bool {
+            if tid.trim() != bound || note.len() > MAX_NOTE_BYTES || !consume_db_write_slot(&writes)
+            {
+                return false;
+            }
             let now = crate::login::unix_now();
             crate::store::MessageStore::open(&db)
                 .and_then(|mut s| {
@@ -253,8 +296,12 @@ fn build_engine(
     }
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
         engine.register_fn("kv_get", move |tid: &str, key: &str| -> String {
-            crate::store::MessageStore::open(&db)
+            if tid.trim() != bound {
+                return String::new();
+            }
+            crate::store::MessageStore::open_no_migrate(&db)
                 .ok()
                 .and_then(|s| s.thread_kv_get(tid, key))
                 .unwrap_or_default()
@@ -262,10 +309,22 @@ fn build_engine(
     }
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
+        let writes = db_writes;
         engine.register_fn("kv_set", move |tid: &str, key: &str, val: &str| -> bool {
+            let trimmed_key = key.trim();
+            if tid.trim() != bound
+                || trimmed_key.is_empty()
+                || trimmed_key.starts_with("__")
+                || trimmed_key.len() > MAX_KV_KEY_BYTES
+                || val.len() > MAX_KV_VAL_BYTES
+                || !consume_db_write_slot(&writes)
+            {
+                return false;
+            }
             crate::store::MessageStore::open(&db)
                 .and_then(|mut s| {
-                    s.thread_kv_set(tid, key, val)?;
+                    s.thread_kv_set(tid, trimmed_key, val)?;
                     Ok(())
                 })
                 .map(|_| true)
@@ -279,7 +338,11 @@ fn build_engine(
 
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
         engine.register_fn("kv_list", move |tid: &str| -> Array {
+            if tid.trim() != bound {
+                return Array::new();
+            }
             crate::store::MessageStore::open(&db)
                 .map(|s| {
                     s.thread_kv_list(tid)
@@ -292,9 +355,13 @@ fn build_engine(
     }
     {
         let db = db_path.clone();
+        let bound = bound_tid.clone();
         let threads = threads.clone();
         engine.register_fn("thread_stats", move |tid: &str| -> Map {
             let mut map = Map::new();
+            if tid.trim() != bound {
+                return map;
+            }
             let store = crate::store::MessageStore::open(&db).ok();
             let thread = threads.iter().find(|t| t.id == tid);
             let st = crate::group_stats::compute_group_stats(store.as_ref(), thread);
@@ -323,11 +390,12 @@ fn build_engine(
         });
     }
     {
+        let bound = bound_tid;
         engine.register_fn(
             "send_queued",
             move |tid: &str, text: &str| -> bool {
                 let t = text.trim();
-                if t.is_empty() {
+                if tid.trim() != bound || t.is_empty() {
                     return false;
                 }
                 let short: String = t.chars().take(2000).collect();
@@ -357,7 +425,9 @@ fn build_engine(
         let logs = logs.clone();
         engine.register_fn("log", move |msg: &str| {
             if let Ok(mut l) = logs.lock() {
-                l.push(("info".to_string(), msg.to_string()));
+                if l.len() < MAX_LOGS_PER_RUN {
+                    l.push(("info".to_string(), msg.to_string()));
+                }
             }
         });
     }
@@ -379,12 +449,12 @@ pub fn run_script(
     if script.code.len() > MAX_CODE_BYTES {
         anyhow::bail!("script quá dài (> 50KB)");
     }
-    let _ = crate::store::MessageStore::open(db_path);
     let outbox: Arc<Mutex<Vec<OutboxMsg>>> = Arc::new(Mutex::new(Vec::new()));
     let toasts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let engine = build_engine(
         db_path.to_string(),
+        thread_id.to_string(),
         Arc::new(threads.to_vec()),
         outbox.clone(),
         toasts.clone(),
@@ -516,5 +586,237 @@ pub fn builtin_template_code(id: &str) -> Option<(&'static str, &'static str)> {
         "nhac-deadline" => Some((TEMPLATE_DEADLINE, "on_interval_60")),
         "chao-thanh-vien-moi" => Some((TEMPLATE_WELCOME, "on_message")),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDbGuard {
+        dir: PathBuf,
+        db_path: String,
+    }
+
+    impl TempDbGuard {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ctdz-ts-test-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let db_path = dir.join("script_test.db").to_string_lossy().to_string();
+            Self { dir, db_path }
+        }
+    }
+
+    impl Drop for TempDbGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn make_script(name: &str, code: &str) -> ThreadScript {
+        ThreadScript {
+            id: 1,
+            thread_id: "t-script".to_string(),
+            name: name.to_string(),
+            code: code.to_string(),
+            trigger: "manual".to_string(),
+            trigger_arg: String::new(),
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn send_queued_caps_outbox_at_five_per_run() {
+        let tmp = TempDbGuard::new("outbox-cap");
+        let script = make_script(
+            "outbox-cap",
+            r#"
+            for i in 0..12 {
+                send_queued(thread_id, `msg ${i}`);
+            }
+            "done"
+            "#,
+        );
+        let out = run_script(
+            &tmp.db_path,
+            &[],
+            "t-script",
+            &script,
+            &ScriptEvent::manual(),
+        )
+        .expect("script should finish");
+        assert!(out.outbox.len() <= 5);
+        assert_eq!(out.outbox.len(), 5);
+        assert_eq!(out.output, "done");
+    }
+
+    #[test]
+    fn infinite_loop_terminates_with_operation_limit_error() {
+        let tmp = TempDbGuard::new("op-limit");
+        let script = make_script("inf", "loop {}");
+        let err = run_script(
+            &tmp.db_path,
+            &[],
+            "t-script",
+            &script,
+            &ScriptEvent::manual(),
+        )
+        .expect_err("infinite loop must hit operation limit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Too many operations") || msg.contains("operations"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn get_messages_returns_only_newest_two_rows_from_sqlite() {
+        let tmp = TempDbGuard::new("recent-2");
+        let mut store = crate::store::MessageStore::open(&tmp.db_path).expect("open store");
+        for i in 1..=5_i64 {
+            store
+                .upsert_message(&crate::store::StoredMessage {
+                    msg_id: format!("m{i}"),
+                    thread_id: "t-script".to_string(),
+                    sender_id: format!("u{i}"),
+                    sender_name: "Alice".to_string(),
+                    text: format!("msg-{i}"),
+                    msg_type: "chat.text".to_string(),
+                    ts: i * 100,
+                    is_outgoing: false,
+                    raw_json: "{}".to_string(),
+                })
+                .unwrap();
+        }
+        drop(store);
+
+        let script = make_script(
+            "recent",
+            r#"
+            let msgs = get_messages(thread_id, 2);
+            `${msgs.len()}:${msgs[0]["text"]},${msgs[1]["text"]}`
+            "#,
+        );
+        let out = run_script(
+            &tmp.db_path,
+            &[],
+            "t-script",
+            &script,
+            &ScriptEvent::manual(),
+        )
+        .expect("get_messages script succeeds");
+        assert_eq!(out.output, "2:msg-4,msg-5");
+    }
+
+    #[test]
+    fn sandbox_blocks_string_bomb_cross_thread_access_and_privacy_key_tampering() {
+        let tmp = TempDbGuard::new("sandbox-hard");
+        let mut store = crate::store::MessageStore::open(&tmp.db_path).expect("open store");
+        store
+            .upsert_message(&crate::store::StoredMessage {
+                msg_id: "other-m1".to_string(),
+                thread_id: "other-thread".to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "Bob".to_string(),
+                text: "secret-other".to_string(),
+                msg_type: "chat.text".to_string(),
+                ts: 100,
+                is_outgoing: false,
+                raw_json: "{}".to_string(),
+            })
+            .unwrap();
+        store
+            .set_group_note("other-thread", "original-note", 100)
+            .unwrap();
+        drop(store);
+
+        let bomb = make_script(
+            "bomb",
+            r#"
+            let s = "a";
+            for i in 0..24 {
+                s += s;
+            }
+            s
+            "#,
+        );
+        assert!(
+            run_script(&tmp.db_path, &[], "t-script", &bomb, &ScriptEvent::manual()).is_err(),
+            "string-doubling bomb must fail cleanly via max_string_size"
+        );
+
+        let probe = make_script(
+            "cross-thread",
+            r#"
+            let other_msgs = get_messages("other-thread", 10);
+            let set_other = set_note("other-thread", "pwned");
+            let queued_other = send_queued("other-thread", "spam");
+            let priv_tamper = kv_set(thread_id, "__llm_read_attachments", "true");
+            `${other_msgs.len()}:${set_other}:${queued_other}:${priv_tamper}`
+            "#,
+        );
+        let out = run_script(
+            &tmp.db_path,
+            &[],
+            "t-script",
+            &probe,
+            &ScriptEvent::manual(),
+        )
+        .expect("sandbox probe succeeds with closed denials");
+        assert_eq!(out.output, "0:false:false:false");
+        assert!(out.outbox.is_empty());
+
+        let verify = crate::store::MessageStore::open_no_migrate(&tmp.db_path).unwrap();
+        assert_eq!(verify.get_group_note("other-thread"), "original-note");
+        assert!(!privacy_allowed(&verify, "t-script"));
+        drop(verify);
+
+        let limits = make_script(
+            "limits",
+            r#"
+            let big = "a";
+            for i in 0..14 {
+                big += big;
+            }
+            let big_key = "";
+            for i in 0..130 {
+                big_key += "k";
+            }
+            let r_big_key = kv_set(thread_id, big_key, "x");
+            let r_big_val = kv_set(thread_id, "ok", big + "x");
+            let r_big_note = set_note(thread_id, big + big + "x");
+            let ok_writes = 0;
+            let fail_writes = 0;
+            for i in 0..40 {
+                if kv_set(thread_id, `k_${i}`, "v") {
+                    ok_writes += 1;
+                } else {
+                    fail_writes += 1;
+                }
+            }
+            `${r_big_key}:${r_big_val}:${r_big_note}:${ok_writes}:${fail_writes}`
+            "#,
+        );
+        let limit_out = run_script(
+            &tmp.db_path,
+            &[],
+            "t-script",
+            &limits,
+            &ScriptEvent::manual(),
+        )
+        .expect("limits probe completes cleanly");
+        assert_eq!(limit_out.output, "false:false:false:32:8");
+        let verify_limits = crate::store::MessageStore::open_no_migrate(&tmp.db_path).unwrap();
+        assert!(verify_limits.thread_kv_list("t-script").len() <= MAX_DB_WRITES_PER_RUN);
     }
 }

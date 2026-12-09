@@ -25,71 +25,6 @@ pub enum MessageKind {
     Unknown,
 }
 impl MessageKind {
-    /// Original shared-worker-original.js, module 1pet, UTF-8 bytes 1505800..1505954.
-    /// Internal UI codes are not archive or live protocol numeric codes.
-    pub fn from_original_internal_code(code: i64) -> Self {
-        match code {
-            1 => Self::Text,
-            2 | 11 => Self::Photo,
-            3 => Self::Voice,
-            4 => Self::Sticker,
-            6 => Self::Contact,
-            7 => Self::Gif,
-            17 => Self::Location,
-            18 => Self::Video,
-            19 => Self::File,
-            20 => Self::Recall,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Original pc-dist/shared-worker.06caa1ffa528545b8f43.js:
-    /// Ai at CP209938..210486 and ji at CP210841..211325. These are archive codes.
-    pub fn from_archive_code(code: i64) -> Self {
-        match code {
-            0 => Self::Text,
-            2 | 3 | 4 | 31 => Self::Photo,
-            6 => Self::Voice,
-            10 => Self::Sticker,
-            12 => Self::Contact,
-            15 => Self::Action,
-            18 => Self::Location,
-            19 | 25 => Self::Video,
-            22 => Self::File,
-            23 => Self::Gif,
-            24 | 53 => Self::WebContent,
-            33 => Self::Delete,
-            // Named Ai variants absent from ji have no verified archive decoder.
-            20 | 21 | 26 | 36 => Self::Unknown,
-            _ => Self::Unknown,
-        }
-    }
-    pub fn archive_code_name(code: i64) -> Option<&'static str> {
-        Some(match code {
-            0 => "Text",
-            2 => "Doodle",
-            3 => "Photo",
-            4 => "Photo_V2",
-            6 => "Voice",
-            10 => "Sticker",
-            12 => "Contact",
-            15 => "OA",
-            18 => "Location",
-            19 => "Video",
-            20 => "ChatInfo",
-            21 => "ECard",
-            22 => "File",
-            23 => "Gift",
-            24 => "Webcontent",
-            25 => "VideoLive",
-            26 => "Poll",
-            31 => "PhotoV2",
-            33 => "ChatDelete",
-            36 => "Undo",
-            53 => "WebcontentV2",
-            _ => return None,
-        })
-    }
     /// Exact ji mapping. Missing decoder names remain opaque, not fabricated wire types.
     pub fn archive_wire_name(code: i64) -> Option<&'static str> {
         Some(match code {
@@ -199,7 +134,7 @@ impl WireMessageRef {
     pub fn from_raw(raw: &Value) -> Self {
         let pick = |keys: &[&str]| keys.iter().find_map(|k| raw.get(*k).cloned());
         Self {
-            server_id: pick(&["msgId", "globalMsgId", "lastMsgId", "id"]),
+            server_id: pick(&["msgId", "globalMsgId", "globalId", "lastMsgId", "id"]),
             client_id: pick(&["cliMsgId", "clientId", "client_message_id"]),
             sender: pick(&["uidFrom", "fromUid", "fromId", "senderId", "sender"]),
             destination: pick(&["idTo", "toId", "toUid", "grid", "groupId"]),
@@ -207,7 +142,7 @@ impl WireMessageRef {
             cmd: pick(&["cmd"]),
             st: pick(&["st"]),
             at: pick(&["at"]),
-            ts: pick(&["ts"]),
+            ts: pick(&["ts", "timestamp"]),
             fields: raw
                 .as_object()
                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())

@@ -36,7 +36,7 @@ pub enum FindingLevel {
 
 pub struct LoggerState {
     pub dev_mode: bool,
-    pub entries: Vec<LogEntry>,
+    pub entries: std::collections::VecDeque<LogEntry>,
     pub max_entries: usize,
     counter: usize,
 }
@@ -45,10 +45,17 @@ impl Default for LoggerState {
     fn default() -> Self {
         Self {
             dev_mode: false,
-            entries: Vec::new(),
+            entries: std::collections::VecDeque::new(),
             max_entries: 500,
             counter: 0,
         }
+    }
+}
+
+fn push_entry(state: &mut LoggerState, entry: LogEntry) {
+    state.entries.push_back(entry);
+    while state.entries.len() > state.max_entries {
+        state.entries.pop_front();
     }
 }
 
@@ -104,10 +111,7 @@ pub fn log_request(
             error_msg: error_msg.map(str::to_string),
         };
 
-        state.entries.push(entry);
-        if state.entries.len() > state.max_entries {
-            state.entries.remove(0);
-        }
+        push_entry(&mut state, entry);
     }
 }
 
@@ -138,42 +142,49 @@ pub fn log_error(context: &str, err: &str) {
             error_msg: Some(err.to_string()),
         };
 
-        state.entries.push(entry);
-        if state.entries.len() > state.max_entries {
-            state.entries.remove(0);
-        }
+        push_entry(&mut state, entry);
     }
 }
 
 /// Ghi log sync ra file `sync_debug.log` (luôn ghi, kể cả production) để
 /// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
 pub fn log_sync(msg: &str) {
+    write_sync_log_to(std::path::Path::new("sync_debug.log"), msg);
+}
+
+fn write_sync_log_to(path: &std::path::Path, msg: &str) {
+    if !is_dev_mode() {
+        return;
+    }
     use std::io::Write;
-    let candidates: [std::path::PathBuf; 2] = [
-        std::path::PathBuf::from("sync_debug.log"),
-        std::env::temp_dir().join("ctdozlite_sync_debug.log"),
-    ];
-    for path in &candidates {
-        if path.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let now = crate::login::unix_now();
-            let _ = writeln!(
-                f,
-                "[{:02}:{:02}:{:02}] {}",
-                (now / 3600) % 24,
-                (now / 60) % 60,
-                now % 60,
-                msg.chars().take(500).collect::<String>()
-            );
-            return;
-        }
+    if path.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
+        let _ = std::fs::remove_file(path);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(path) {
+        let now = crate::login::unix_now();
+        let _ = writeln!(
+            f,
+            "[{:02}:{:02}:{:02}] {}",
+            (now / 3600) % 24,
+            (now / 60) % 60,
+            now % 60,
+            msg.chars().take(500).collect::<String>()
+        );
     }
 }
 
 pub fn get_entries() -> Vec<LogEntry> {
-    LOGGER.lock().map(|s| s.entries.clone()).unwrap_or_default()
+    LOGGER
+        .lock()
+        .map(|s| s.entries.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 pub fn clear_entries() {
@@ -261,4 +272,30 @@ pub fn scan_logs() -> Vec<ScanFinding> {
     }
 
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_log_does_not_write_when_dev_mode_disabled() {
+        let dir = std::env::temp_dir().join(format!("ctdz-logger-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sync_debug.log");
+
+        let prev = is_dev_mode();
+        init(false);
+        assert!(!is_dev_mode());
+        write_sync_log_to(&path, "sensitive payload");
+        assert!(!path.exists());
+
+        init(true);
+        write_sync_log_to(&path, "dev diagnostic");
+        assert!(path.exists());
+
+        init(prev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -44,7 +44,10 @@ fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
         let entry = &ico[entry_off..entry_off + 16];
         let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
         let img_off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        if img_off + bytes_in_res > ico.len() {
+        if img_off
+            .checked_add(bytes_in_res)
+            .is_none_or(|end| end > ico.len())
+        {
             return Err("ICO image slice out of bounds".into());
         }
         let icon_id = (i + 1) as u16;
@@ -71,18 +74,24 @@ fn embed_windows_icon() -> Result<(), Box<dyn std::error::Error>> {
     res.extend_from_slice(&ver_blob);
     align4(&mut res);
 
-    // 5. Emit RT_MANIFEST (type = 24, id = 1) with asInvoker + Win10/11 compatibility (#58)
-    let manifest = build_windows_manifest(&pkg_ver);
-    write_res_header(&mut res, manifest.len() as u32, 24, 1, 0x1030);
-    res.extend_from_slice(manifest.as_bytes());
-    align4(&mut res);
+    let is_gnu = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu");
+
+    // 5. Emit RT_MANIFEST (type = 24, id = 1) with asInvoker + Win10/11 compatibility (#58).
+    // Skip on MinGW GNU because gcc's built-in *endfile spec links `default-manifest.o`, which
+    // triggers `ld.exe: .rsrc merge failure: multiple non-default manifests` on customized builds.
+    if !is_gnu {
+        let manifest = build_windows_manifest(&pkg_ver);
+        write_res_header(&mut res, manifest.len() as u32, 24, 1, 0x1030);
+        res.extend_from_slice(manifest.as_bytes());
+        align4(&mut res);
+    }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
     let res_path = out_dir.join("app_icon.res");
     std::fs::write(&res_path, &res)?;
 
     // GNU ld cannot read a raw .res; windres (MinGW binutils) converts it to a COFF object.
-    let link_path = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+    let link_path = if is_gnu {
         let obj_path = out_dir.join("app_icon.o");
         let ok = std::process::Command::new("windres")
             .args(["-J", "res", "-O", "coff", "-i"])
@@ -119,6 +128,7 @@ fn write_res_header(buf: &mut Vec<u8>, data_size: u32, res_type: u16, res_name: 
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::manual_is_multiple_of)]
 fn align4(buf: &mut Vec<u8>) {
     while buf.len() % 4 != 0 {
         buf.push(0);
@@ -237,7 +247,7 @@ fn build_windows_manifest(pkg_ver: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="ctdoteam1110.ctdozlite" version="{major}.{minor}.{patch}.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="ctdoteam1110.ctdozlite" version="{major}.{minor}.{patch}.0" processorArchitecture="*"/>
   <description>ctdozlite Native Desktop Client</description>
   <dependency>
     <dependentAssembly>

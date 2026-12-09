@@ -483,12 +483,7 @@ pub struct TuiApp<'a> {
 
 impl<'a> TuiApp<'a> {
     pub fn new(session: &'a mut Session, mut threads: Vec<Thread>) -> Self {
-        let uin = session
-            .login
-            .as_ref()
-            .map(|l| l.uin.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let uin = session_uin(session).to_string();
         if !uin.is_empty() {
             crate::account_manager::set_active_uin(&uin);
         }
@@ -916,7 +911,7 @@ impl<'a> TuiApp<'a> {
 
     fn save_threads_cache_prod(&self) {
         #[cfg(not(test))]
-        chat::save_threads_cache(&self.threads);
+        chat::save_threads_cache_for(session_uin(self.session), &self.threads);
     }
 
     fn persist_snapshot(&mut self, threads: &[Thread]) {
@@ -924,9 +919,12 @@ impl<'a> TuiApp<'a> {
             let _ = crate::store::persist_threads(st, threads);
         } else {
             #[cfg(not(test))]
-            if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
-                let _ = crate::store::persist_threads(&mut st, threads);
-                self.store = Some(st);
+            {
+                let db_path = crate::store::db_path_for_account(session_uin(self.session));
+                if let Ok(mut st) = crate::store::MessageStore::open(&db_path) {
+                    let _ = crate::store::persist_threads(&mut st, threads);
+                    self.store = Some(st);
+                }
             }
             #[cfg(test)]
             let _ = threads;
@@ -953,9 +951,10 @@ impl<'a> TuiApp<'a> {
         #[cfg(not(test))]
         {
             let snapshot = self.threads.clone();
+            let db_path = crate::store::db_path_for_account(session_uin(self.session));
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(mut st) = crate::store::MessageStore::open("zalo_history.db") {
+                    if let Ok(mut st) = crate::store::MessageStore::open(&db_path) {
                         let _ = crate::store::persist_threads(&mut st, &snapshot);
                     }
                 })
@@ -1495,7 +1494,12 @@ impl<'a> TuiApp<'a> {
                                     if let Some(o) = v.as_object_mut() {
                                         o.insert("llm_base_url".into(), serde_json::Value::String(url.clone()));
                                         o.insert("llm_model".into(), serde_json::Value::String(id.clone()));
-                                        let _ = std::fs::write("app_settings.json", serde_json::to_string_pretty(&v).unwrap_or_default());
+                                        if let Ok(json) = serde_json::to_string_pretty(&v) {
+                                            let _ = crate::data_dir::write_private_atomic(
+                                                std::path::Path::new("app_settings.json"),
+                                                json.as_bytes(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1751,13 +1755,7 @@ impl<'a> TuiApp<'a> {
                                 let _ = st2.push_script_log(&tid, "privacy", "info", "TUI /sum WITH attachments (consent on)");
                             }
                         }
-                        // Unified provider: env/CTDOZ_* > opencode.json > ollama local.
-                        let p = if let Some((url, id)) = ov.clone() {
-                            let (key, _) = crate::auth::resolve_key(&std::fs::read_to_string("app_settings.json").ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default());
-                            crate::llm::UnifiedProvider::from_parts(&url, &key, &id, "manual")
-                        } else {
-                            crate::llm::UnifiedProvider::from_settings("", "", "")
-                        };
+                        let p = TuiApp::resolve_llm_provider(ov);
                         let (sys, user) = p.sys_and_user(&gctx, if arg_q.is_empty() { None } else { Some(arg_q.as_str()) });
                         crate::llm::chat_completions(&p.ep, &sys, &user).await
                     }
@@ -2025,8 +2023,12 @@ impl<'a> TuiApp<'a> {
             .and_then(|m| m.link_url.clone().or_else(|| m.link_src.clone()));
         match url {
             Some(u) if !u.is_empty() => {
-                open_external_url(&u);
-                self.status = format!("Mở liên kết: {u}");
+                if let Some(safe) = sanitize_external_url(&u) {
+                    open_external_url(&safe);
+                    self.status = format!("Mở liên kết: {safe}");
+                } else {
+                    self.status = "Liên kết không hợp lệ".into();
+                }
             }
             _ => self.status = "Tin nhắn không có liên kết".into(),
         }
@@ -2035,9 +2037,12 @@ impl<'a> TuiApp<'a> {
     fn run_confirm(&mut self, action: ConfirmAction) {
         match action.kind {
             ConfirmKind::Logout => {
+                let uin = session_uin(self.session).to_string();
+                self.store = None;
                 let _ = std::fs::remove_file("session.json");
-                let _ = std::fs::remove_file("threads_cache.json");
+                remove_tui_logout_caches_in(std::path::Path::new("."), &uin);
                 self.session.logout();
+                crate::account_manager::set_active_uin("");
                 self.threads.clear();
                 self.filtered.clear();
                 self.list_state.select(None);
@@ -2048,8 +2053,12 @@ impl<'a> TuiApp<'a> {
             }
             ConfirmKind::WipeLocalData => {
                 // History only: the session and the thread list stay usable (#21).
-                let _ = std::fs::remove_file("zalo_history.db");
-                let _ = std::fs::remove_file("threads_cache.json");
+                let uin = session_uin(self.session).to_string();
+                self.store = None;
+                let scoped_db = (crate::account_manager::is_safe_uin(&uin)
+                    && crate::account_manager::accounts_dir().is_dir())
+                .then(|| crate::store::db_path_for_account(&uin));
+                remove_tui_local_data_in(std::path::Path::new("."), &uin, scoped_db.as_deref());
                 for t in self.threads.iter_mut() {
                     t.messages.clear();
                 }
@@ -2691,24 +2700,19 @@ impl<'a> TuiApp<'a> {
         self.cached_models.as_ref().map(|(_, l)| l.clone()).unwrap_or_default()
     }
 
+    fn resolve_llm_provider(llm_override: Option<(String, String)>) -> crate::llm::UnifiedProvider {
+        if let Some((url, id)) = llm_override {
+            let (_, settings_key, _) = crate::llm::load_saved_llm_settings();
+            let mut prov = crate::llm::UnifiedProvider::from_settings(&url, &settings_key, &id);
+            prov.ep = prov.ep.with_source("manual");
+            return prov;
+        }
+        crate::llm::UnifiedProvider::from_saved_settings()
+    }
+
     /// Provider honoring the session `/model` override (else global resolve).
     fn llm_provider(&self) -> crate::llm::UnifiedProvider {
-        if let Some((url, id)) = self.llm_override.clone() {
-            // key still via auth chain (env → keychain → settings)
-            let (key, _) = crate::auth::resolve_key("");
-            let settings_key = std::fs::read_to_string("app_settings.json")
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("llm_api_key").and_then(|k| k.as_str()).map(str::to_string))
-                .unwrap_or_default();
-            let (key, _) = if !key.trim().is_empty() {
-                (key, crate::auth::KeySource::Env)
-            } else {
-                crate::auth::resolve_key(&settings_key)
-            };
-            return crate::llm::UnifiedProvider::from_parts(&url, &key, &id, "manual");
-        }
-        crate::llm::UnifiedProvider::from_settings("", "", "")
+        Self::resolve_llm_provider(self.llm_override.clone())
     }
 
     fn model_label(&mut self) -> &str {
@@ -3826,7 +3830,11 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     let title = m.link_title.clone().unwrap_or_default();
     let fname = if !title.trim().is_empty() {
         title.trim().to_string()
-    } else if m.text.trim().starts_with("[Hình ảnh") || m.text.trim() == "[Hình ảnh]" {
+    } else if m.text.trim().starts_with("[Hình ảnh")
+        || m.text.trim() == "[Hình ảnh]"
+        || m.text.trim().starts_with("[Photo")
+        || m.text.trim() == "[Photo]"
+    {
         String::new()
     } else {
         m.text.trim().chars().take(60).collect()
@@ -3834,6 +3842,7 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     let has_url = m.link_url.as_deref().map(|u| !u.is_empty()).unwrap_or(false);
     let url = m.link_url.clone().filter(|u| !u.is_empty());
     let is_img = m.text.trim().starts_with("[Hình ảnh")
+        || crate::chat::is_photo_prefix_text(&m.text)
         || m.link_src.as_deref() == Some("Hình ảnh Zalo");
     if m.sticker_id.unwrap_or(0) > 0 {
         v.push((format!("[Sticker #{}]", m.sticker_id.unwrap_or(0)), None));
@@ -4152,11 +4161,25 @@ fn unix_now_ms() -> i64 {
     crate::login::unix_now() * 1000
 }
 
-fn open_external_url(url: &str) {
+fn sanitize_external_url(url: &str) -> Option<String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return;
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
     }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.host_str().is_some_and(|h| !h.is_empty()) {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn open_external_url(url: &str) {
+    let Some(safe_url) = sanitize_external_url(url) else {
+        return;
+    };
     #[cfg(target_os = "windows")]
     {
         #[link(name = "shell32")]
@@ -4171,7 +4194,7 @@ fn open_external_url(url: &str) {
             ) -> isize;
         }
         let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let mut file: Vec<u16> = trimmed.encode_utf16().collect();
+        let mut file: Vec<u16> = safe_url.encode_utf16().collect();
         file.push(0);
         unsafe {
             let _ = ShellExecuteW(
@@ -4186,11 +4209,11 @@ fn open_external_url(url: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+        let _ = std::process::Command::new("open").arg(&safe_url).spawn();
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&safe_url).spawn();
     }
 }
 
@@ -4729,6 +4752,43 @@ fn render_log_modal(f: &mut Frame, area: Rect, scroll: usize) {
     f.render_widget(p, modal_area);
 }
 
+fn session_uin(session: &Session) -> &str {
+    session
+        .login
+        .as_ref()
+        .map(|l| l.uin.as_str())
+        .unwrap_or("")
+}
+
+fn remove_db_and_sidecars(db_path: &std::path::Path) {
+    let _ = std::fs::remove_file(db_path);
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(wal);
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(shm);
+}
+
+fn remove_tui_logout_caches_in(base: &std::path::Path, uin: &str) {
+    if crate::account_manager::is_safe_uin(uin) {
+        let _ =
+            std::fs::remove_file(base.join(crate::account_manager::threads_snapshot_path(uin)));
+    }
+    let _ = std::fs::remove_file(base.join("threads_cache.json"));
+}
+
+fn remove_tui_local_data_in(base: &std::path::Path, uin: &str, scoped_db: Option<&str>) {
+    if crate::account_manager::is_safe_uin(uin) {
+        if let Some(db) = scoped_db {
+            remove_db_and_sidecars(&base.join(db));
+        }
+        let _ =
+            std::fs::remove_file(base.join(crate::account_manager::threads_snapshot_path(uin)));
+    }
+    crate::account_manager::remove_legacy_shared_caches_in(base);
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -4747,4 +4807,109 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_uin_reads_logged_in_uin_or_empty_fallback() {
+        let mut s = Session::new(false, false, false).unwrap();
+        assert_eq!(session_uin(&s), "");
+        assert_eq!(
+            crate::store::db_path_for_account(session_uin(&s)),
+            "zalo_history.db"
+        );
+        s.login = Some(crate::session::LoginInfo {
+            uin: "424242".into(),
+            ..Default::default()
+        });
+        assert_eq!(session_uin(&s), "424242");
+    }
+
+    #[test]
+    fn tui_logout_and_wipe_remove_scoped_and_legacy_files_without_touching_other_accounts() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ctdo-tui-wipe-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _guard = TempDirGuard(root.clone());
+        let acc = root.join("accounts");
+        std::fs::create_dir_all(&acc).unwrap();
+
+        let touch = |p: &std::path::Path| std::fs::write(p, b"x").unwrap();
+        let a1_cache = acc.join("111_threads.json");
+        let a1_db = acc.join("111_history.db");
+        let a1_wal = acc.join("111_history.db-wal");
+        let a1_shm = acc.join("111_history.db-shm");
+        let a2_cache = acc.join("222_threads.json");
+        let a2_db = acc.join("222_history.db");
+        let leg_cache = root.join("threads_cache.json");
+        let leg_db = root.join("zalo_history.db");
+        let leg_wal = root.join("zalo_history.db-wal");
+        let leg_shm = root.join("zalo_history.db-shm");
+
+        for p in [
+            &a1_cache, &a1_db, &a1_wal, &a1_shm, &a2_cache, &a2_db, &leg_cache, &leg_db, &leg_wal,
+            &leg_shm,
+        ] {
+            touch(p);
+        }
+
+        remove_tui_logout_caches_in(&root, "111");
+        assert!(!a1_cache.exists());
+        assert!(!leg_cache.exists());
+        assert!(a1_db.exists());
+        assert!(leg_db.exists());
+        assert!(a2_cache.exists());
+        assert!(a2_db.exists());
+
+        touch(&a1_cache);
+        touch(&leg_cache);
+        remove_tui_local_data_in(&root, "111", Some("accounts/111_history.db"));
+        for p in [&a1_cache, &a1_db, &a1_wal, &a1_shm, &leg_cache, &leg_db, &leg_wal, &leg_shm] {
+            assert!(!p.exists(), "expected removed: {}", p.display());
+        }
+        assert!(a2_cache.exists());
+        assert!(a2_db.exists());
+
+        touch(&leg_cache);
+        touch(&leg_db);
+        remove_tui_local_data_in(&root, "", None);
+        assert!(!leg_cache.exists());
+        assert!(!leg_db.exists());
+        assert!(a2_cache.exists());
+        assert!(a2_db.exists());
+
+        remove_tui_local_data_in(&root, "../escape", Some("accounts/222_history.db"));
+        assert!(a2_db.exists());
+    }
+
+    #[test]
+    fn sanitize_external_url_allows_valid_http_and_rejects_injection_or_bad_schemes() {
+        assert_eq!(
+            sanitize_external_url("https://example.com/a?b=1").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(
+            sanitize_external_url("  http://example.com/path  ").as_deref(),
+            Some("http://example.com/path")
+        );
+        assert_eq!(sanitize_external_url("http://evil.com\0calc"), None);
+        assert_eq!(sanitize_external_url("https://a.com/foo bar"), None);
+        assert_eq!(sanitize_external_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_external_url("file:///etc/passwd"), None);
+        assert_eq!(sanitize_external_url("https://a.com\r\nfoo"), None);
+        assert_eq!(sanitize_external_url(""), None);
+        assert_eq!(sanitize_external_url("https://"), None);
+    }
 }

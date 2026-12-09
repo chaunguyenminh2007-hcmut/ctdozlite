@@ -70,14 +70,26 @@ fn packaged_helper(executable: &Path) -> Option<PathBuf> {
             .join("Helpers/DailyNotifier.app/Contents/MacOS/DailyNotifier"),
     )
 }
-fn helper_path() -> PathBuf {
-    let packaged = std::env::current_exe()
-        .ok()
-        .and_then(|path| packaged_helper(&path));
-    packaged.filter(|path| path.is_file()).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("native/macos/build/DailyNotifier.app/Contents/MacOS/DailyNotifier")
-    })
+fn resolve_helper_path(executable: Option<&Path>) -> Option<PathBuf> {
+    let packaged = executable
+        .and_then(packaged_helper)
+        .filter(|path| path.is_file());
+    #[cfg(debug_assertions)]
+    {
+        packaged.or_else(|| {
+            Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("native/macos/build/DailyNotifier.app/Contents/MacOS/DailyNotifier"),
+            )
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        packaged
+    }
+}
+fn helper_path() -> Option<PathBuf> {
+    resolve_helper_path(std::env::current_exe().ok().as_deref())
 }
 /// Spawn the helper, retrying briefly on `ETXTBSY`: a write handle to a freshly written executable
 /// can still be held by a concurrently forked child that has not reached `exec` yet.
@@ -155,7 +167,8 @@ async fn platform_invoke(
     if !cfg!(target_os = "macos") {
         return Err(NotificationError::HelperUnavailable);
     }
-    invoke(&helper_path(), command, deadline).await
+    let path = helper_path().ok_or(NotificationError::HelperUnavailable)?;
+    invoke(&path, command, deadline).await
 }
 /// Read authorization without asking for permission or posting a notification.
 ///
@@ -205,5 +218,53 @@ impl AuthorizationState {
             self.pending = None;
             self.result = Some(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_helper_path_prefers_packaged_helper() {
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite-notify-helper-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("Contents").join("MacOS").join("ctdozlite");
+        let helper = root
+            .join("Contents")
+            .join("Helpers")
+            .join("DailyNotifier.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("DailyNotifier");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, b"stub").unwrap();
+
+        assert_eq!(resolve_helper_path(Some(&exe)), Some(helper));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_helper_path_gates_manifest_fallback_to_debug() {
+        let missing_exe = std::env::temp_dir()
+            .join(format!("ctdozlite-notify-missing-{}", std::process::id()))
+            .join("Contents")
+            .join("MacOS")
+            .join("ctdozlite");
+        let resolved = resolve_helper_path(Some(&missing_exe));
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            resolved,
+            Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("native/macos/build/DailyNotifier.app/Contents/MacOS/DailyNotifier")
+            )
+        );
+        #[cfg(not(debug_assertions))]
+        assert_eq!(resolved, None);
     }
 }

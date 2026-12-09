@@ -726,6 +726,7 @@ fn mix_peer_bridge_audio(for_slot: u16, frame: &mut [f32]) {
 
 /// True if a raw relay-framed datagram is RTCP (PT 200..=207) containing a PLI or FIR.
 
+#[allow(clippy::empty_line_after_doc_comments)]
 const VIDEO_PT: u8 = 97;
 
 /// Zalo video wire format, observed in two live calls (`voip.log` 2026-10-30, peer -> us), NOT RFC 6184:
@@ -1013,6 +1014,7 @@ fn depacketize_h264(
 
 /// Middle 32 bits of the NTP timestamp of the first Sender Report in a (compound) RTCP packet (the `LSR`
 /// value a receiver echoes back in its report block), or `None` if there is no SR.
+#[allow(clippy::empty_line_after_doc_comments)]
 fn sr_middle_ntp(rtcp: &[u8]) -> Option<u32> {
     let mut i = 0usize;
     while i + 4 <= rtcp.len() {
@@ -1832,6 +1834,7 @@ fn send_dgram(
 /// True if a (compound) RTCP packet contains a PLI (PSFB fmt 1) or FIR (PSFB fmt 4).
 
 /// Extract the Opus payload slice from a standard RFC 3550 RTP v2 packet (handling CSRC & header extensions).
+#[allow(clippy::empty_line_after_doc_comments)]
 fn extract_rtp_opus_payload(rtp: &[u8]) -> Option<&[u8]> {
     if rtp.len() < 12 || (rtp[0] & 0xC0) != 0x80 {
         return None;
@@ -1893,6 +1896,28 @@ fn select_outbound_video_au(
     } else {
         *vid_gop_pos += 1;
         Some(annexb_au(&[p_nal]))
+    }
+}
+
+const MAX_ROOM_PARTNERS: usize = 64;
+const AUDIO_BUF_MAX_SAMPLES: usize = FRAME_SAMPLES * 25;
+
+fn is_expected_media_peer(
+    peer: std::net::SocketAddr,
+    rtp_sock_addr: Option<std::net::SocketAddr>,
+    rtcp_sock_addr: Option<std::net::SocketAddr>,
+) -> bool {
+    match (rtp_sock_addr, rtcp_sock_addr) {
+        (None, None) => true,
+        (rtp, rtcp) => rtp == Some(peer) || rtcp == Some(peer),
+    }
+}
+
+fn push_capped_audio_samples(buf: &mut Vec<f32>, samples: &[f32], max_samples: usize) {
+    buf.extend_from_slice(samples);
+    if buf.len() > max_samples {
+        let drop_n = buf.len() - max_samples;
+        buf.drain(0..drop_n);
     }
 }
 
@@ -2165,7 +2190,7 @@ fn run_media_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let mut frame: Vec<f32> = {
-            let mut b = input_buf.lock().unwrap();
+            let mut b = input_buf.lock().unwrap_or_else(|e| e.into_inner());
             if b.len() >= FRAME_SAMPLES {
                 b.drain(0..FRAME_SAMPLES).collect()
             } else {
@@ -2446,6 +2471,9 @@ fn run_media_loop(
             let Some((n, peer)) = recv_info else {
                 break;
             };
+            if !is_expected_media_peer(peer, rtp_sock_addr, rtcp_sock_addr) {
+                continue;
+            }
             incoming_dgrams.push((
                 crate::voip_log::Via::RtpSock,
                 peer.to_string(),
@@ -2473,7 +2501,11 @@ fn run_media_loop(
                             raw_pkt[idx + 3],
                         ]);
                         idx += 4;
-                        if p_uid != 0 && p_uid != from_uid_u32 && !room_partners.contains(&p_uid) {
+                        if p_uid != 0
+                            && p_uid != from_uid_u32
+                            && room_partners.len() < MAX_ROOM_PARTNERS
+                            && !room_partners.contains(&p_uid)
+                        {
                             room_partners.push(p_uid);
                             added = true;
                         }
@@ -2511,6 +2543,7 @@ fn run_media_loop(
                     u32::from_le_bytes([raw_pkt[10], raw_pkt[11], raw_pkt[12], raw_pkt[13]]);
                 if sender_uid != 0
                     && sender_uid != from_uid_u32
+                    && room_partners.len() < MAX_ROOM_PARTNERS
                     && !room_partners.contains(&sender_uid)
                 {
                     room_partners.push(sender_uid);
@@ -2629,7 +2662,7 @@ fn run_media_loop(
                             REMOTE_AUDIO_ACTIVE.store(r_peak > 0.025, Ordering::Relaxed);
                             push_peer_bridge_audio(slot_idx, &pcm);
                             if let Ok(mut b) = output_buf.lock() {
-                                b.extend_from_slice(&pcm);
+                                push_capped_audio_samples(&mut b, &pcm, AUDIO_BUF_MAX_SAMPLES);
                             }
                         }
                     }
@@ -2844,16 +2877,26 @@ fn depacketize_rfc6184_h264(
             let start_bit = (fu_hdr & 0x80) != 0;
             let end_bit = (fu_hdr & 0x40) != 0;
             let orig_nal_hdr = (fu_ind & 0xE0) | (fu_hdr & 0x1F);
+            let body = &payload[2..];
             if start_bit {
                 fu_a_buf.clear();
-                fu_a_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, orig_nal_hdr]);
-                fu_a_buf.extend_from_slice(&payload[2..]);
-            } else if !fu_a_buf.is_empty() {
-                fu_a_buf.extend_from_slice(&payload[2..]);
-                if end_bit {
-                    let completed = std::mem::take(fu_a_buf);
-                    let _ = h264_tx.try_send(completed);
+                if body.len().saturating_add(5) > ZALO_FRAG_BUF_MAX {
+                    return;
                 }
+                fu_a_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, orig_nal_hdr]);
+                fu_a_buf.extend_from_slice(body);
+            } else if !fu_a_buf.is_empty() {
+                if fu_a_buf.len().saturating_add(body.len()) > ZALO_FRAG_BUF_MAX {
+                    fu_a_buf.clear();
+                    return;
+                }
+                fu_a_buf.extend_from_slice(body);
+            } else {
+                return;
+            }
+            if end_bit {
+                let completed = std::mem::take(fu_a_buf);
+                let _ = h264_tx.try_send(completed);
             }
         }
         _ => {}
@@ -3200,4 +3243,82 @@ pub fn play_notification_chime() {
         tx
     });
     let _ = tx.try_send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn is_expected_media_peer_filters_unknown_sources() {
+        let rtp: SocketAddr = "120.138.68.10:3000".parse().unwrap();
+        let rtcp: SocketAddr = "120.138.68.10:3500".parse().unwrap();
+        let wrong_port: SocketAddr = "120.138.68.10:4000".parse().unwrap();
+        let wrong_ip: SocketAddr = "1.1.1.1:3000".parse().unwrap();
+
+        assert!(is_expected_media_peer(rtp, Some(rtp), Some(rtcp)));
+        assert!(is_expected_media_peer(rtcp, Some(rtp), Some(rtcp)));
+        assert!(!is_expected_media_peer(wrong_port, Some(rtp), Some(rtcp)));
+        assert!(!is_expected_media_peer(wrong_ip, Some(rtp), Some(rtcp)));
+        assert!(is_expected_media_peer(rtp, Some(rtp), None));
+        assert!(!is_expected_media_peer(rtcp, Some(rtp), None));
+        assert!(is_expected_media_peer(rtcp, None, Some(rtcp)));
+        assert!(is_expected_media_peer(wrong_ip, None, None));
+    }
+
+    #[test]
+    fn push_capped_audio_samples_drains_oldest_on_overflow() {
+        let mut buf = Vec::new();
+        push_capped_audio_samples(&mut buf, &[1.0, 2.0, 3.0], 4);
+        assert_eq!(buf, vec![1.0, 2.0, 3.0]);
+        push_capped_audio_samples(&mut buf, &[4.0, 5.0, 6.0], 4);
+        assert_eq!(buf, vec![3.0, 4.0, 5.0, 6.0]);
+        push_capped_audio_samples(&mut buf, &[7.0, 8.0, 9.0, 10.0, 11.0], 4);
+        assert_eq!(buf, vec![8.0, 9.0, 10.0, 11.0]);
+
+        let mut full = Vec::new();
+        let chunk = [0.25_f32; FRAME_SAMPLES];
+        for _ in 0..40 {
+            push_capped_audio_samples(&mut full, &chunk, AUDIO_BUF_MAX_SAMPLES);
+        }
+        assert_eq!(full.len(), AUDIO_BUF_MAX_SAMPLES);
+    }
+
+    #[test]
+    fn depacketize_rfc6184_h264_caps_buffer_and_flushes_single_fua() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let mut fu_a_buf = Vec::new();
+
+        // Single FU-A packet with both start and end bits set flushes immediately.
+        depacketize_rfc6184_h264(&[0x7C, 0xC5, 0xAA, 0xBB], &mut fu_a_buf, &tx);
+        assert!(fu_a_buf.is_empty());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB]
+        );
+
+        // Multi-fragment FU-A overflowing ZALO_FRAG_BUF_MAX clears the buffer and drops the unit.
+        let half = (ZALO_FRAG_BUF_MAX / 2) + 16;
+        let mut start_pkt = vec![0x7C, 0x85];
+        start_pkt.resize(2 + half, 0x11);
+        depacketize_rfc6184_h264(&start_pkt, &mut fu_a_buf, &tx);
+        assert_eq!(fu_a_buf.len(), 5 + half);
+
+        let mut overflow_pkt = vec![0x7C, 0x05];
+        overflow_pkt.resize(2 + half, 0x22);
+        depacketize_rfc6184_h264(&overflow_pkt, &mut fu_a_buf, &tx);
+        assert!(fu_a_buf.is_empty());
+
+        depacketize_rfc6184_h264(&[0x7C, 0x45, 0x33], &mut fu_a_buf, &tx);
+        assert!(fu_a_buf.is_empty());
+        assert!(rx.try_recv().is_err());
+
+        // Oversized start-bit FU-A (even with end-bit) is dropped without sending.
+        let mut huge_start = vec![0x7C, 0xC5];
+        huge_start.resize(2 + ZALO_FRAG_BUF_MAX, 0x44);
+        depacketize_rfc6184_h264(&huge_start, &mut fu_a_buf, &tx);
+        assert!(fu_a_buf.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
 }

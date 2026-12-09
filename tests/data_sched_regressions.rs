@@ -210,11 +210,15 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     let db_path = base.path().join("sched.db");
     let db_str = db_path.to_str().expect("utf8 db path");
 
-    let msg = schedule_message(db_str, "thread-42", "Alice", false, "ping later", 2_000, 1_000)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let msg = schedule_message(db_str, "thread-42", "Alice", false, "ping later", now + 1_000, now)
         .expect("schedule message");
     assert_eq!(msg.status, "pending");
 
-    let claimed = claim_due_scheduled_messages(db_str, 2_500).expect("claim due");
+    let claimed = claim_due_scheduled_messages(db_str, now + 1_500).expect("claim due");
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].id, msg.id);
 
@@ -226,10 +230,10 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     assert_eq!(items[0].status, "failed");
     assert!(!items[0].error_msg.is_empty());
 
-    let claimed_again = claim_due_scheduled_messages(db_str, 3_000).expect("claim after recovery");
+    let claimed_again = claim_due_scheduled_messages(db_str, now + 2_000).expect("claim after recovery");
     assert!(claimed_again.is_empty(), "failed message must not be auto-claimed");
 
-    let updated = update_scheduled_message(db_str, msg.id, "ping updated", 4_000)
+    let updated = update_scheduled_message(db_str, msg.id, "ping updated", now + 3_000)
         .expect("update failed scheduled message");
     assert!(updated);
 

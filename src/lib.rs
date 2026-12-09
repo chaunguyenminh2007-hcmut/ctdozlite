@@ -12,12 +12,15 @@ pub mod endpoints;
 pub mod feed;
 pub mod gui;
 pub mod history_sync;
+pub mod i18n;
 pub mod logger;
 pub mod login;
 pub mod media;
 pub mod message_model;
 /// Exact quoted-message references in loaded conversations.
 pub mod message_navigation;
+/// Outbound URL and IP SSRF validation policy.
+pub mod net_policy;
 pub mod param_cipher;
 /// Group poll detail, vote state and request params.
 pub mod poll;

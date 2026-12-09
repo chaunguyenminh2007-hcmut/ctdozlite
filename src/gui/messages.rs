@@ -1,5 +1,129 @@
 use super::*;
 
+static UI_ENGLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set whether user-facing labels in `messages` render in English (`true`) or Vietnamese (`false`).
+pub(super) fn set_ui_english(en: bool) {
+    UI_ENGLISH.store(en, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ui_en() -> bool {
+    UI_ENGLISH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn mt<'a>(vi: &'a str, en_text: &'a str) -> &'a str {
+    crate::gui::theme::tr(ui_en(), vi, en_text)
+}
+
+fn recalled_display_label(en: bool) -> String {
+    format!(
+        "{} {}",
+        lucide::BAN,
+        crate::gui::theme::tr(en, "Tin nhắn đã được thu hồi", "Message recalled")
+    )
+}
+
+fn vanished_display_label(en: bool) -> String {
+    format!(
+        "{} {}",
+        lucide::BAN,
+        crate::gui::theme::tr(en, crate::chat::VANISH_EXPIRED_TEXT, "[Message disappeared]")
+    )
+}
+
+fn localize_placeholder_display(text: &str, en: bool) -> std::borrow::Cow<'_, str> {
+    if !en {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let trimmed = text.trim();
+    match trimmed {
+        "[Tin nhắn đã thu hồi]" => return std::borrow::Cow::Borrowed("[Message recalled]"),
+        "[Tin nhắn đã bị xóa]" => return std::borrow::Cow::Borrowed("[Message deleted]"),
+        "[Tin nhắn đã tự xóa]" => return std::borrow::Cow::Borrowed("[Message expired]"),
+        "[Tin nhắn đã biến mất]" => return std::borrow::Cow::Borrowed("[Message disappeared]"),
+        "Bạn đã thu hồi tin nhắn" => return std::borrow::Cow::Borrowed("You recalled a message"),
+        "[Thiệp]" => return std::borrow::Cow::Borrowed("[Card]"),
+        _ => {}
+    }
+    const PREFIX_MAP: &[(&str, &str)] = &[
+        ("[Hình ảnh]", "[Photo]"),
+        ("[Ảnh]", "[Photo]"),
+        ("[Tập tin]", "[File]"),
+        ("[Nhãn dán]", "[Sticker]"),
+        ("[Tin nhắn thoại]", "[Voice message]"),
+        ("[Âm thanh]", "[Audio]"),
+        ("[Vị trí]", "[Location]"),
+        ("[Danh thiếp]", "[Contact]"),
+        ("[Bình chọn]", "[Poll]"),
+        ("[Khảo sát]", "[Poll]"),
+        ("[Chia sẻ]", "[Shared]"),
+        ("[Liên kết]", "[Link]"),
+        ("[Mã hóa đầu cuối]", "[End-to-end encrypted]"),
+    ];
+    for &(vi_tag, en_tag) in PREFIX_MAP {
+        if trimmed == vi_tag {
+            return std::borrow::Cow::Borrowed(en_tag);
+        }
+        if let Some(rest) = trimmed.strip_prefix(vi_tag) {
+            if rest.starts_with(char::is_whitespace) {
+                return std::borrow::Cow::Owned(format!("{en_tag}{rest}"));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(text)
+}
+
+fn reaction_tooltip<'a>(key: &str, vi_fallback: &'a str, en: bool) -> &'a str {
+    if !en {
+        return vi_fallback;
+    }
+    match key {
+        "like" => "Like",
+        "heart" => "Love",
+        "smile" => "Haha",
+        "surprised" => "Wow",
+        "cry" => "Sad",
+        "rage" => "Angry",
+        _ => vi_fallback,
+    }
+}
+
+fn format_delivery_status_label(
+    time: &str,
+    delivery: crate::message_model::DeliveryState,
+    is_latest_outgoing: bool,
+    edited: bool,
+    en: bool,
+) -> String {
+    let base = match delivery {
+        crate::message_model::DeliveryState::Pending => format!(
+            "{time} · {}",
+            crate::gui::theme::tr(en, "Đang gửi…", "Sending…")
+        ),
+        crate::message_model::DeliveryState::Failed => format!(
+            "{time} · {}",
+            crate::gui::theme::tr(en, "Lỗi gửi", "Failed to send")
+        ),
+        crate::message_model::DeliveryState::Read if is_latest_outgoing => format!(
+            "{time} · {}",
+            crate::gui::theme::tr(en, "Đã xem", "Seen")
+        ),
+        _ if is_latest_outgoing => format!(
+            "{time} · {}",
+            crate::gui::theme::tr(en, "Đã nhận", "Delivered")
+        ),
+        _ => time.to_string(),
+    };
+    if edited {
+        format!(
+            "{base} · {}",
+            crate::gui::theme::tr(en, "(đã sửa)", "(edited)")
+        )
+    } else {
+        base
+    }
+}
+
 // Chat Bubble & Sticker Widget Rendering
 
 pub(super) fn strip_recall_prefix(s: &str) -> &str {
@@ -83,6 +207,26 @@ pub(super) struct CallCardView {
 
 /// Detect whether `msg` is a voice/video call log entry and parse its structured metadata.
 pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> {
+    extract_call_card_view_lang(msg, ui_en())
+}
+
+fn translate_call_reason_en(reason: &str) -> String {
+    if reason.contains("gián đoạn") || reason.contains("từ chối") {
+        "Declined or connection interrupted".to_string()
+    } else if reason.contains("đang bận") {
+        "Recipient busy or declined".to_string()
+    } else if reason.contains("không nghe máy") {
+        "Recipient didn't answer".to_string()
+    } else if reason.contains("bỏ lỡ") {
+        "You missed this call".to_string()
+    } else if reason.contains("đã hủy") {
+        "Cancelled".to_string()
+    } else {
+        reason.to_string()
+    }
+}
+
+fn extract_call_card_view_lang(msg: &ChatMessage, en: bool) -> Option<CallCardView> {
     let raw = strip_recall_prefix(msg.text.trim());
     let is_call_id = msg.id.starts_with("call_");
     let colon_secs = crate::history_sync::parse_colon_duration_secs(raw);
@@ -154,9 +298,9 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
     };
 
     let call_kind_label = if is_video {
-        "Cuộc gọi video"
+        crate::gui::theme::tr(en, "Cuộc gọi video", "Video call")
     } else {
-        "Cuộc gọi thoại"
+        crate::gui::theme::tr(en, "Cuộc gọi thoại", "Voice call")
     };
     let is_cancelled_by_caller = !is_incoming
         && is_missed_or_failed
@@ -173,27 +317,27 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
             ));
 
     let title = if is_cancelled_by_caller {
-        "Bạn đã hủy".to_string()
+        crate::gui::theme::tr(en, "Bạn đã hủy", "You cancelled").to_string()
     } else if is_missed_incoming {
-        "Bạn bị nhỡ".to_string()
+        crate::gui::theme::tr(en, "Bạn bị nhỡ", "Missed call").to_string()
     } else if is_video {
         if is_incoming {
             if is_missed_or_failed {
-                "Cuộc gọi video nhỡ".to_string()
+                crate::gui::theme::tr(en, "Cuộc gọi video nhỡ", "Missed video call").to_string()
             } else {
-                "Cuộc gọi video đến".to_string()
+                crate::gui::theme::tr(en, "Cuộc gọi video đến", "Incoming video call").to_string()
             }
         } else {
-            "Cuộc gọi video đi".to_string()
+            crate::gui::theme::tr(en, "Cuộc gọi video đi", "Outgoing video call").to_string()
         }
     } else if is_incoming {
         if is_missed_or_failed {
-            "Cuộc gọi thoại nhỡ".to_string()
+            crate::gui::theme::tr(en, "Cuộc gọi thoại nhỡ", "Missed voice call").to_string()
         } else {
-            "Cuộc gọi thoại đến".to_string()
+            crate::gui::theme::tr(en, "Cuộc gọi thoại đến", "Incoming voice call").to_string()
         }
     } else {
-        "Cuộc gọi thoại đi".to_string()
+        crate::gui::theme::tr(en, "Cuộc gọi thoại đi", "Outgoing voice call").to_string()
     };
 
     let arrow = if is_incoming { "↙" } else { "↗" };
@@ -205,28 +349,54 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
                 let reason_txt = raw_reason
                     .as_deref()
                     .filter(|r| !r.is_empty())
-                    .map(str::to_string)
+                    .map(|r| {
+                        if en {
+                            translate_call_reason_en(r)
+                        } else {
+                            r.to_string()
+                        }
+                    })
                     .unwrap_or_else(|| {
                         if is_incoming {
-                            "Bạn đã bỏ lỡ cuộc gọi này".to_string()
+                            crate::gui::theme::tr(
+                                en,
+                                "Bạn đã bỏ lỡ cuộc gọi này",
+                                "You missed this call",
+                            )
+                            .to_string()
                         } else {
-                            "Người nhận không nghe máy".to_string()
+                            crate::gui::theme::tr(
+                                en,
+                                "Người nhận không nghe máy",
+                                "Recipient didn't answer",
+                            )
+                            .to_string()
                         }
                     });
                 format!("{arrow} {reason_txt}")
             }
             (false, Some(s)) if s >= 3600 => {
-                format!(
-                    "{arrow} {} giờ {} phút {} giây",
-                    s / 3600,
-                    (s % 3600) / 60,
-                    s % 60
-                )
+                if en {
+                    format!("{arrow} {}h {}m {}s", s / 3600, (s % 3600) / 60, s % 60)
+                } else {
+                    format!(
+                        "{arrow} {} giờ {} phút {} giây",
+                        s / 3600,
+                        (s % 3600) / 60,
+                        s % 60
+                    )
+                }
             }
             (false, Some(s)) => {
-                format!("{arrow} {} phút {} giây", s / 60, s % 60)
+                if en {
+                    format!("{arrow} {}m {}s", s / 60, s % 60)
+                } else {
+                    format!("{arrow} {} phút {} giây", s / 60, s % 60)
+                }
             }
-            (false, None) => format!("{arrow} Đã kết thúc"),
+            (false, None) => {
+                format!("{arrow} {}", crate::gui::theme::tr(en, "Đã kết thúc", "Ended"))
+            }
         }
     };
 
@@ -237,9 +407,19 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
     } else {
         raw_reason.map(|r| {
             if r.contains("gián đoạn") || r.contains("từ chối") {
-                "Người nhận từ chối hoặc kết nối gián đoạn".to_string()
+                crate::gui::theme::tr(
+                    en,
+                    "Người nhận từ chối hoặc kết nối gián đoạn",
+                    "Declined or connection interrupted",
+                )
+                .to_string()
             } else if r.contains("đang bận") {
-                "Người nhận đang bận hoặc từ chối".to_string()
+                crate::gui::theme::tr(
+                    en,
+                    "Người nhận đang bận hoặc từ chối",
+                    "Recipient busy or declined",
+                )
+                .to_string()
             } else {
                 r
             }
@@ -332,9 +512,9 @@ pub(super) fn render_call_card_widget(
         ui.add_space(6.0);
 
         let btn_label = if card.is_video {
-            format!("{}  Gọi video lại", lucide::VIDEO)
+            format!("{}  {}", lucide::VIDEO, mt("Gọi video lại", "Video call again"))
         } else {
-            format!("{}  Gọi lại", lucide::PHONE)
+            format!("{}  {}", lucide::PHONE, mt("Gọi lại", "Call again"))
         };
         let call_btn = egui::Button::new(
             RichText::new(btn_label)
@@ -360,84 +540,263 @@ pub(super) fn render_call_card_widget(
     action
 }
 
-/// Open a URL in the user's default system browser. Trả `Err` thân thiện để
+/// Validate and normalize an external HTTP(S) URL before passing it to an OS launcher.
+///
+/// # Errors
+/// Returns an error when the input is empty, contains control characters, looks like a local
+/// or UNC filesystem path, uses a non-HTTP(S) scheme, or has a malformed authority.
+pub fn normalize_external_http_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(mt("Liên kết trống", "Empty link").into());
+    }
+    if trimmed.chars().any(char::is_control)
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('/')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "{}: {trimmed}",
+            mt("Không mở được liên kết không an toàn", "Cannot open unsafe link")
+        ));
+    }
+
+    let http_rest = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(("https://", &trimmed[8..]))
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(("http://", &trimmed[7..]))
+    } else {
+        None
+    };
+
+    if let Some((scheme, rest)) = http_rest {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty()
+            || authority.starts_with('/')
+            || authority.starts_with('\\')
+            || authority.contains('\\')
+            || authority.contains(char::is_whitespace)
+        {
+            return Err(format!(
+                "{}: {trimmed}",
+                mt("Không mở được liên kết không an toàn", "Cannot open unsafe link")
+            ));
+        }
+        return Ok(format!("{scheme}{rest}"));
+    }
+
+    if !trimmed.contains("://") && trimmed.contains('.') && !trimmed.contains(char::is_whitespace) {
+        let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        let host_valid = if let Some((host, port)) = authority.split_once(':') {
+            host.contains('.')
+                && !host.starts_with('.')
+                && !host.ends_with('.')
+                && !host.contains('\\')
+                && !host.contains('@')
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        } else {
+            authority.contains('.')
+                && !authority.starts_with('.')
+                && !authority.ends_with('.')
+                && !authority.contains('\\')
+                && !authority.contains('@')
+        };
+        if host_valid {
+            return Ok(format!("https://{trimmed}"));
+        }
+    }
+
+    Err(format!(
+        "{}: {trimmed}",
+        mt("Không mở được liên kết không an toàn", "Cannot open unsafe link")
+    ))
+}
+
+/// Validate that `path` refers to an existing regular local media file rather than a UNC
+/// network path or executable/script payload.
+///
+/// # Errors
+/// Returns an error if the path is empty, UNC/network-prefixed, contains NUL bytes, does not
+/// point to an existing regular file, lacks an extension, or uses a blocked executable/script
+/// extension.
+pub fn validate_local_media_file(path: &std::path::Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    let lower_raw = raw.to_ascii_lowercase();
+    if raw.trim().is_empty()
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || lower_raw.starts_with(r"\\?\unc\")
+        || raw.contains('\0')
+    {
+        return Err(mt(
+            "Đường dẫn tệp media cục bộ không hợp lệ",
+            "Invalid local media file path",
+        )
+        .into());
+    }
+    if !path.is_file() {
+        return Err(mt("Không tìm thấy tệp media cục bộ", "Local media file not found").into());
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return Err(mt(
+            "Tệp media không có phần mở rộng hợp lệ",
+            "Media file has no valid extension",
+        )
+        .into());
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if ext_lower.is_empty()
+        || matches!(
+            ext_lower.as_str(),
+            "exe"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "hta"
+                | "scr"
+                | "msi"
+                | "msp"
+                | "com"
+                | "pif"
+                | "lnk"
+                | "url"
+                | "scf"
+                | "jar"
+                | "cpl"
+                | "reg"
+                | "dll"
+                | "inf"
+                | "chm"
+        )
+    {
+        return Err(mt(
+            "Không mở tệp có phần mở rộng không an toàn",
+            "Cannot open file with unsafe extension",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute_open_utf16(mut wide_target: Vec<u16>, err_msg: &str) -> Result<(), String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    wide_target.push(0);
+    /* SAFETY: `op` and `wide_target` are NUL-terminated UTF-16 buffers kept alive across the
+     * synchronous `ShellExecuteW` call; `ShellExecuteW` does not retain the pointers after return. */
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            wide_target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            5,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(err_msg.to_string())
+    }
+}
+
+/// Open a validated local media file with the system's default player instead of the URL opener.
+///
+/// # Errors
+/// Returns an error if validation fails or the OS handler refuses/fails to launch the file.
+pub(crate) fn open_local_media_file(path: &std::path::Path) -> Result<(), String> {
+    validate_local_media_file(path)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        shell_execute_open_utf16(
+            path.as_os_str().encode_wide().collect(),
+            mt("Không mở được tệp media cục bộ", "Failed to open local media file"),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match std::process::Command::new("open").arg(path).spawn() {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!(
+                "{} ({e})",
+                mt("Không mở được tệp media cục bộ", "Failed to open local media file")
+            )),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        match std::process::Command::new("xdg-open").arg(path).spawn() {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!(
+                "{} ({e})",
+                mt("Không mở được tệp media cục bộ", "Failed to open local media file")
+            )),
+        }
+    }
+}
+
+/// Open an external HTTP(S) URL in the user's default system browser. Trả `Err` thân thiện để
 /// caller toast cho user thay vì fail im lặng (#107).
 pub(super) fn open_external_url(url: &str) -> Result<(), String> {
     open_external_url_with_monitor(url, true)
 }
 
-/// Mở URL; `monitor_exit=true` thì spawn watcher báo lỗi khi opener exit fail
-/// (xdg-open start được nhưng không mở được URL vẫn toast, #2311).
+/// Open a normalized HTTP(S) URL; when `monitor_exit` is true on Linux, log non-zero `xdg-open`
+/// exits without falling back to a shell interpreter (`ShellExecuteW` <= 32 returns `Err` directly).
 pub(super) fn open_external_url_with_monitor(
     url: &str,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] monitor_exit: bool,
 ) -> Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Liên kết trống".into());
-    }
-
-    let is_local_file = trimmed.starts_with("file://")
-        || std::path::Path::new(trimmed).exists()
-        || (trimmed.len() >= 3
-            && trimmed.as_bytes()[1] == b':'
-            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'))
-        || trimmed.starts_with(r"\\")
-        || (cfg!(unix) && trimmed.starts_with('/'));
-
-    // Chuẩn hoá link không scheme (www.x, x.com/abc) thay vì bỏ qua im lặng.
-    let owned;
-    let target = if is_local_file {
-        owned = trimmed.strip_prefix("file://").unwrap_or(trimmed).to_string();
-        &owned
-    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed
-    } else if trimmed.contains('.') && !trimmed.contains(' ') && !trimmed.contains("://") {
-        owned = format!("https://{trimmed}");
-        &owned
-    } else {
-        return Err(format!("Không mở được liên kết: {trimmed}"));
-    };
+    let normalized = normalize_external_http_url(url)?;
+    let target = normalized.as_str();
     #[cfg(target_os = "windows")]
     {
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let mut file: Vec<u16> = target.encode_utf16().collect();
-        file.push(0);
-        let rc = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                5, // SW_SHOW
-            )
-        };
-        // ShellExecuteW trả <= 32 khi lỗi (không có handler, bị chặn AV/policy).
-        // Không fallback qua `cmd /C start`: cmd diễn giải `&` trong URL thành
-        // toán tử shell (`https://x/?a=1&calc` → chạy `calc`). Trả lỗi để caller
-        // hiện toast thay vì thực thi lệnh ngoài ý muốn.
-        if rc > 32 {
-            return Ok(());
-        }
-        Err("Không mở được liên kết (hệ thống chặn mở URL)".into())
+        shell_execute_open_utf16(
+            target.encode_utf16().collect(),
+            mt(
+                "Không mở được liên kết (hệ thống chặn mở URL)",
+                "Failed to open link (blocked by system)",
+            ),
+        )
     }
     #[cfg(target_os = "macos")]
     {
         match std::process::Command::new("open").arg(target).spawn() {
             Ok(_) => Ok(()),
-            Err(e) => Err(format!("Không mở được liên kết ({e})")),
+            Err(e) => Err(format!(
+                "{} ({e})",
+                mt("Không mở được liên kết", "Failed to open link")
+            )),
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -445,8 +804,6 @@ pub(super) fn open_external_url_with_monitor(
         match std::process::Command::new("xdg-open").arg(target).spawn() {
             Ok(mut child) => {
                 if monitor_exit {
-                    // Free function không có GuiTx: watcher log stderr; launch-fail
-                    // vẫn trả Err để caller toast ngay (#2311).
                     std::thread::spawn(move || {
                         if let Ok(status) = child.wait() {
                             if !status.success() {
@@ -457,10 +814,25 @@ pub(super) fn open_external_url_with_monitor(
                 }
                 Ok(())
             }
-            Err(e) => Err(format!("Không mở được liên kết ({e})")),
+            Err(e) => Err(format!(
+                "{} ({e})",
+                mt("Không mở được liên kết", "Failed to open link")
+            )),
         }
     }
 }
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_FOLDER_PICKER_TITLE_ENV: &str = "CTDOZLITE_PICKER_TITLE";
+
+/// Literal PowerShell script reading the dialog title from the environment rather than interpolating it.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_FOLDER_PICKER_PS_SCRIPT: &str =
+    "Add-Type -AssemblyName System.Windows.Forms; \
+     $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+     $d.Description = $env:CTDOZLITE_PICKER_TITLE; \
+     $d.ShowNewFolderButton = $true; \
+     if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
 
 /// Native OS folder-picker dialog. Dùng cho chọn thư mục (download dir, data
 /// dir, migrate cả thư mục) — khác `attachments::pick_single_file` chỉ chọn được file
@@ -468,17 +840,20 @@ pub(super) fn open_external_url_with_monitor(
 pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // IFileDialog với FOS_PICKFOLDERS qua PowerShell (tránh COM-FFI tay):
-        // mở dialog chọn thư mục, in ra FullName khi OK.
-        let title_esc = title.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{title_esc}'; $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
-        );
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                WINDOWS_FOLDER_PICKER_PS_SCRIPT,
+            ])
+            .env(WINDOWS_FOLDER_PICKER_TITLE_ENV, title)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
             .output()
         {
             if out.status.success() {
@@ -492,7 +867,10 @@ pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBu
     }
     #[cfg(target_os = "macos")]
     {
-        let prompt = format!("POSIX path of (choose folder with prompt \"{title}\")");
+        let prompt = format!(
+            "POSIX path of (choose folder with prompt \"{}\")",
+            crate::os_notify::escape_osascript(title)
+        );
         if let Ok(out) = std::process::Command::new("osascript")
             .args(["-e", &prompt])
             .output()
@@ -547,10 +925,23 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         None => {
             // Thiếu helper → launch fail có hướng dẫn; user bấm Cancel vẫn là Cancel.
             #[cfg(target_os = "windows")]
-            let missing = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "exit 0"])
-                .output()
-                .is_err();
+            let missing = {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "exit 0",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .is_err()
+            };
             #[cfg(target_os = "macos")]
             let missing = std::process::Command::new("osascript")
                 .args(["-e", "return 1"])
@@ -566,11 +957,20 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
                     .output()
                     .is_err();
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            let hint = "Không mở được hộp chọn thư mục (thiếu zenity/kdialog) — hãy cài một trong hai rồi thử lại";
+            let hint = mt(
+                "Không mở được hộp chọn thư mục (thiếu zenity/kdialog) — hãy cài một trong hai rồi thử lại",
+                "Could not open folder picker (missing zenity/kdialog) — install one and try again",
+            );
             #[cfg(target_os = "macos")]
-            let hint = "Không mở được hộp chọn thư mục (osascript lỗi)";
+            let hint = mt(
+                "Không mở được hộp chọn thư mục (osascript lỗi)",
+                "Could not open folder picker (osascript failed)",
+            );
             #[cfg(target_os = "windows")]
-            let hint = "Không mở được hộp chọn thư mục (thiếu PowerShell)";
+            let hint = mt(
+                "Không mở được hộp chọn thư mục (thiếu PowerShell)",
+                "Could not open folder picker (missing PowerShell)",
+            );
             if missing {
                 return FolderPick::LaunchFailed(hint.into());
             }
@@ -888,24 +1288,16 @@ pub(super) fn clean_display_url(url: &str, max_chars: usize) -> String {
 /// `link_title` / `link_desc` (so `link_desc` is rendered inside the Link Preview Card rather than
 /// duplicated as a large paragraph above the card).
 pub(super) fn extract_clean_domain(url: &str) -> String {
-    url.split("://")
+    let fallback = mt("Liên kết", "Link");
+    let host = url
+        .split("://")
         .nth(1)
         .unwrap_or(url)
         .split('/')
         .next()
-        .unwrap_or("Liên kết")
-        .trim()
-        .strip_prefix("www.")
-        .unwrap_or_else(|| {
-            url.split("://")
-                .nth(1)
-                .unwrap_or(url)
-                .split('/')
-                .next()
-                .unwrap_or("Liên kết")
-                .trim()
-        })
-        .to_string()
+        .unwrap_or(fallback)
+        .trim();
+    host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
 pub(super) fn extract_message_link_view(msg: &ChatMessage) -> Option<(String, String, String)> {
@@ -1009,12 +1401,20 @@ pub(super) fn should_show_time_divider(prev: Option<&ChatMessage>, curr: &ChatMe
 
 /// Format the label for a centered date/time separator pill.
 pub(super) fn format_time_divider_label(msg: &ChatMessage) -> String {
+    format_time_divider_label_at(msg, crate::login::unix_now() as i64, ui_en())
+}
+
+fn format_time_divider_label_at(msg: &ChatMessage, now_unix: i64, en: bool) -> String {
     let ts_ms = normalize_ts_ms(msg.ts);
     if ts_ms <= 0 {
         return if msg.time.is_empty() {
-            "Cuộc trò chuyện".to_string()
+            crate::gui::theme::tr(en, "Cuộc trò chuyện", "Conversation").to_string()
         } else {
-            format!("Hôm nay • {}", msg.time)
+            format!(
+                "{} • {}",
+                crate::gui::theme::tr(en, "Hôm nay", "Today"),
+                msg.time
+            )
         };
     }
     let tz_offset_sec = 7 * 3600;
@@ -1024,14 +1424,20 @@ pub(super) fn format_time_divider_label(msg: &ChatMessage) -> String {
     let hh = sec_of_day / 3600;
     let mm = (sec_of_day % 3600) / 60;
 
-    let now_sec = (crate::login::unix_now() as i64) + tz_offset_sec;
+    let now_sec = now_unix + tz_offset_sec;
     let today_day = now_sec.div_euclid(86_400);
     let (y, m, d) = civil_from_days(msg_day);
 
     if msg_day == today_day {
-        format!("Hôm nay • {hh:02}:{mm:02}")
+        format!(
+            "{} • {hh:02}:{mm:02}",
+            crate::gui::theme::tr(en, "Hôm nay", "Today")
+        )
     } else if msg_day == today_day - 1 {
-        format!("Hôm qua • {hh:02}:{mm:02}")
+        format!(
+            "{} • {hh:02}:{mm:02}",
+            crate::gui::theme::tr(en, "Hôm qua", "Yesterday")
+        )
     } else {
         format!("{d:02}/{m:02}/{y}")
     }
@@ -1097,10 +1503,45 @@ pub(super) fn is_system_notice_message(msg: &ChatMessage) -> bool {
         || t.contains("đã bỏ ghim tin nhắn")
 }
 
+fn display_system_notice_text(raw: &str, en: bool) -> std::borrow::Cow<'_, str> {
+    if !en {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    if let Some(rest) = raw.strip_prefix("[Hệ thống]") {
+        return std::borrow::Cow::Owned(format!("[System]{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix("[Thông báo]") {
+        return std::borrow::Cow::Owned(format!("[Notice]{rest}"));
+    }
+    let no_dot = raw.strip_suffix('.').unwrap_or(raw);
+    if let Some(rest) = no_dot.strip_prefix("Bạn và ") {
+        if let Some(who) = rest.strip_suffix(" đã trở thành bạn bè") {
+            return std::borrow::Cow::Owned(format!("You and {who} are now friends"));
+        }
+    }
+    if let Some((who, new_name)) = no_dot.split_once(" đã đổi tên nhóm thành ") {
+        return std::borrow::Cow::Owned(format!("{who} renamed the group to {new_name}"));
+    }
+    const SUFFIX_MAP: &[(&str, &str)] = &[
+        (" đã thêm bạn vào nhóm", "added you to the group"),
+        (" đã tham gia nhóm", "joined the group"),
+        (" đã rời khỏi nhóm", "left the group"),
+        (" đã đổi tên nhóm", "renamed the group"),
+        (" đã ghim tin nhắn", "pinned a message"),
+        (" đã bỏ ghim tin nhắn", "unpinned a message"),
+    ];
+    for &(vi_suffix, en_suffix) in SUFFIX_MAP {
+        if let Some(who) = no_dot.strip_suffix(vi_suffix) {
+            return std::borrow::Cow::Owned(format!("{who} {en_suffix}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 /// Render a centered system event pill (e.g., friend connected, group event).
 pub(super) fn render_system_notice_pill(ui: &mut egui::Ui, msg: &ChatMessage, pal: &ThemePalette) {
     let avail_w = ui.available_width();
-    let text = msg.text.trim();
+    let text = display_system_notice_text(msg.text.trim(), ui_en());
     ui.horizontal(|ui| {
         let text_w = ui.fonts(|f| {
             f.layout_no_wrap(
@@ -1408,18 +1849,36 @@ fn mention_names(msg: &ChatMessage, text: &str) -> Option<Vec<String>> {
         _ => return None,
     };
     let utf16: Vec<u16> = text.encode_utf16().collect();
+    let alt_stripped = crate::chat::strip_photo_prefix_tag(&msg.text);
+    let alt_utf16: Option<Vec<u16>> =
+        (alt_stripped != text).then(|| alt_stripped.encode_utf16().collect());
+    let raw_utf16: Option<Vec<u16>> =
+        (msg.text.as_str() != text).then(|| msg.text.encode_utf16().collect());
     let num = |v: Option<&serde_json::Value>| {
         v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
             .map(|n| n as usize)
+    };
+    let slice_utf16 = |buf: &[u16], pos: usize, len: usize| -> Option<String> {
+        let slice = buf.get(pos..pos.checked_add(len)?)?;
+        String::from_utf16(slice).ok()
     };
     let mut names: Vec<String> = list
         .iter()
         .filter_map(|m| {
             let pos = num(m.get("pos"))?;
             let len = num(m.get("len"))?;
-            let slice = utf16.get(pos..pos.checked_add(len)?)?;
-            let name = String::from_utf16(slice).ok()?;
-            let name = name.trim().trim_start_matches('@').trim().to_string();
+            let candidates = [
+                slice_utf16(&utf16, pos, len),
+                alt_utf16.as_deref().and_then(|b| slice_utf16(b, pos, len)),
+                raw_utf16.as_deref().and_then(|b| slice_utf16(b, pos, len)),
+            ];
+            let sub = candidates
+                .iter()
+                .flatten()
+                .find(|s| s.trim_start().starts_with('@'))
+                .cloned()
+                .or_else(|| candidates.into_iter().flatten().next())?;
+            let name = sub.trim().trim_start_matches('@').trim().to_string();
             (!name.is_empty()).then_some(name)
         })
         .collect();
@@ -1795,17 +2254,6 @@ fn is_all_mention(mention_with_at: &str) -> bool {
     )
 }
 
-#[allow(dead_code)]
-fn render_markdown_inline_rich(
-    ui: &mut egui::Ui,
-    text: &str,
-    base_size: f32,
-    base_color: Color32,
-    pal: &ThemePalette,
-) -> Option<String> {
-    render_markdown_inline_rich_opts(ui, text, base_size, base_color, pal, true)
-}
-
 fn render_markdown_inline_rich_opts(
     ui: &mut egui::Ui,
     text: &str,
@@ -1856,7 +2304,9 @@ fn render_markdown_inline_rich_opts(
         let mut chunk = egui::text::LayoutJob::default();
         for run in &runs {
             match run {
-                InlineMdRun::Link { label, url } => {
+                InlineMdRun::Link { label, url }
+                    if url.starts_with("https://") || url.starts_with("http://") =>
+                {
                     if !chunk.is_empty() {
                         ui.add(egui::Label::new(std::mem::take(&mut chunk)).wrap());
                     }
@@ -1903,7 +2353,11 @@ fn render_markdown_inline_rich_opts(
                     }
                     if resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("Xem thông tin {clean}"))
+                        .on_hover_text(if ui_en() {
+                            format!("View {clean}'s profile")
+                        } else {
+                            format!("Xem thông tin {clean}")
+                        })
                         .clicked()
                     {
                         clicked_mention = Some(clean);
@@ -1921,7 +2375,6 @@ fn render_markdown_inline_rich_opts(
     clicked_mention
 }
 
-#[allow(dead_code)]
 pub(super) fn render_chat_markdown_block(
     ui: &mut egui::Ui,
     raw: &str,
@@ -2005,7 +2458,11 @@ fn render_code_block(ui: &mut egui::Ui, lang: &str, body: &str, pal: &ThemePalet
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(11.5).color(pal.text_muted).monospace());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("📋 Copy").on_hover_text("Sao chép code").clicked() {
+                    if ui
+                        .small_button("📋 Copy")
+                        .on_hover_text(mt("Sao chép code", "Copy code"))
+                        .clicked()
+                    {
                         ui.ctx().copy_text(body.to_string());
                     }
                 });
@@ -2092,7 +2549,7 @@ fn photo_placeholder_width(max_text_width: f32) -> f32 {
 
 /// Resolve the short single-line status text painted inside an unloaded photo placeholder box.
 fn photo_placeholder_status_label() -> &'static str {
-    "Đang tải hình ảnh..."
+    mt("Đang tải hình ảnh...", "Loading image...")
 }
 
 pub(super) fn render_message_body(
@@ -2122,7 +2579,7 @@ pub(super) fn render_message_body(
     let trimmed_text = msg.text.trim();
     if trimmed_text == crate::chat::VANISH_EXPIRED_TEXT {
         ui.label(
-            RichText::new(format!("{} {}", lucide::BAN, crate::chat::VANISH_EXPIRED_TEXT))
+            RichText::new(vanished_display_label(ui_en()))
                 .color(meta_col)
                 .italics()
                 .size(13.8),
@@ -2133,7 +2590,7 @@ pub(super) fn render_message_body(
         || (msg.is_outgoing && trimmed_text.starts_with("[Đã thu hồi]"))
     {
         ui.label(
-            RichText::new(format!("{} Tin nhắn đã được thu hồi", lucide::BAN))
+            RichText::new(recalled_display_label(ui_en()))
                 .color(meta_col)
                 .italics()
                 .size(13.8),
@@ -2150,10 +2607,14 @@ pub(super) fn render_message_body(
     if is_e2ee {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!("{} Mã hóa đầu cuối", lucide::LOCK))
-                    .size(11.0)
-                    .color(meta_col)
-                    .strong(),
+                RichText::new(format!(
+                    "{} {}",
+                    lucide::LOCK,
+                    mt("Mã hóa đầu cuối", "End-to-end encrypted")
+                ))
+                .size(11.0)
+                .color(meta_col)
+                .strong(),
             );
         });
         ui.add_space(2.0);
@@ -2176,17 +2637,21 @@ pub(super) fn render_message_body(
             .inner_margin(Margin::symmetric(8.0, 3.0))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{} Đã thu hồi (giữ lại)", lucide::SHIELD_CHECK))
-                        .size(11.0)
-                        .color(badge_fg)
-                        .strong(),
+                    RichText::new(format!(
+                        "{} {}",
+                        lucide::SHIELD_CHECK,
+                        mt("Đã thu hồi (giữ lại)", "Recalled (kept)")
+                    ))
+                    .size(11.0)
+                    .color(badge_fg)
+                    .strong(),
                 );
             });
         ui.add_space(4.0);
     }
 
     let sender_label = if msg.is_outgoing {
-        "Bạn".to_string()
+        mt("Bạn", "You").to_string()
     } else if !msg.sender.is_empty() && msg.sender != "0" {
         msg.sender.clone()
     } else {
@@ -2236,7 +2701,7 @@ pub(super) fn render_message_body(
                         && !t.contains("photo-stal")
                         && !t.contains("photo-zmp")
                 })
-                .unwrap_or("Hình ảnh")
+                .unwrap_or_else(|| mt("Hình ảnh", "Image"))
                 .to_string();
 
             if let Some(tex) = sticker_textures.get(&key) {
@@ -2263,9 +2728,12 @@ pub(super) fn render_message_body(
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Ảnh đã hết hạn trên Zalo")
-                                        .size(12.5)
-                                        .color(text_col.linear_multiply(0.6)),
+                                    RichText::new(mt(
+                                        "Ảnh đã hết hạn trên Zalo",
+                                        "Photo expired on Zalo",
+                                    ))
+                                    .size(12.5)
+                                    .color(text_col.linear_multiply(0.6)),
                                 );
                             });
                         });
@@ -2276,7 +2744,10 @@ pub(super) fn render_message_body(
                             Sense::click(),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Bấm để thử mở liên kết ảnh gốc")
+                        .on_hover_text(mt(
+                            "Bấm để thử mở liên kết ảnh gốc",
+                            "Click to try opening original image link",
+                        ))
                         .clicked()
                     {
                         let _ = open_external_url(&open_target);
@@ -2292,12 +2763,15 @@ pub(super) fn render_message_body(
                     let resp = ui
                         .add(img)
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Bấm để xem ảnh phóng to trong ứng dụng");
+                        .on_hover_text(mt(
+                            "Bấm để xem ảnh phóng to trong ứng dụng",
+                            "Click to view full-size photo in app",
+                        ));
                     ui.painter().rect_stroke(
                         resp.rect,
                         Rounding::same(12.0),
                         Stroke::new(
-                            if resp.hovered() { 1.6_f32 } else { 1.0_f32 },
+                            1.0_f32,
                             if resp.hovered() {
                                 pal.primary
                             } else {
@@ -2323,7 +2797,7 @@ pub(super) fn render_message_body(
                         ui.painter().text(
                             pill_r.center(),
                             egui::Align2::CENTER_CENTER,
-                            "Phóng to ảnh",
+                            mt("Phóng to ảnh", "Zoom photo"),
                             FontId::proportional(11.5),
                             Color32::WHITE,
                         );
@@ -2377,20 +2851,30 @@ pub(super) fn render_message_body(
                     clipped.text(
                         rect.center() + Vec2::new(0.0, 10.0),
                         egui::Align2::CENTER_CENTER,
-                        "Ảnh không khả dụng hoặc đã hết hạn",
+                        mt(
+                            "Ảnh không khả dụng hoặc đã hết hạn",
+                            "Photo unavailable or expired",
+                        ),
                         FontId::proportional(12.0),
                         text_col.linear_multiply(0.75),
                     );
                     clipped.text(
                         rect.center() + Vec2::new(0.0, 29.0),
                         egui::Align2::CENTER_CENTER,
-                        "↻ Nhấn để thử tải lại",
+                        format!(
+                            "{} {}",
+                            lucide::REFRESH,
+                            mt("Nhấn để thử tải lại", "Click to retry")
+                        ),
                         FontId::proportional(11.5),
                         pal.link_text,
                     );
                     if resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Ảnh lỗi hoặc đã hết hạn trên Zalo · Nhấn để thử tải lại")
+                        .on_hover_text(mt(
+                            "Ảnh lỗi hoặc đã hết hạn trên Zalo · Nhấn để thử tải lại",
+                            "Photo failed or expired on Zalo · Click to retry",
+                        ))
                         .clicked()
                     {
                         body_action = Some(BubbleAction::RetryMediaFetch {
@@ -2402,13 +2886,13 @@ pub(super) fn render_message_body(
                     clipped.text(
                         rect.center() + Vec2::new(0.0, 20.0),
                         egui::Align2::CENTER_CENTER,
-                        "Đang thử tải lại ảnh...",
+                        mt("Đang thử tải lại ảnh...", "Retrying photo..."),
                         FontId::proportional(12.5),
                         text_col.linear_multiply(0.7),
                     );
                     if resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Nhấn để thử tải lại ngay")
+                        .on_hover_text(mt("Nhấn để thử tải lại ngay", "Click to retry now"))
                         .clicked()
                     {
                         body_action = Some(BubbleAction::RetryMediaFetch {
@@ -2426,7 +2910,10 @@ pub(super) fn render_message_body(
                     );
                     if resp
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Đang tải ảnh · Bấm để xem ảnh phóng to")
+                        .on_hover_text(mt(
+                            "Đang tải ảnh · Bấm để xem ảnh phóng to",
+                            "Loading photo · Click to view full-size",
+                        ))
                         .clicked()
                     {
                         body_action = Some(BubbleAction::OpenImagePopup {
@@ -2438,6 +2925,74 @@ pub(super) fn render_message_body(
                         });
                     }
                 }
+            }
+            if let Some(cap) = extract_photo_user_caption(msg) {
+                ui.add_space(5.0);
+                let cap = crate::chat::text_emoticons_to_emoji(cap);
+                if let Some(name) =
+                    render_chat_markdown_block_opts(ui, &cap, text_col, pal, md.enabled, md.zalo_bold)
+                {
+                    if body_action.is_none() {
+                        body_action = Some(BubbleAction::OpenMentionProfile { name });
+                    }
+                }
+            }
+            return body_action;
+        } else {
+            let disp = media_source_size(msg, None)
+                .map(|src| photo_display_size(src, max_text_width))
+                .unwrap_or_else(|| Vec2::new(photo_placeholder_width(max_text_width), 132.0));
+            let (rect, resp) = ui.allocate_exact_size(disp, Sense::click());
+            let is_hover = resp.hovered();
+            let bg_col = if is_hover {
+                text_col.linear_multiply(0.09)
+            } else {
+                text_col.linear_multiply(0.05)
+            };
+            let stroke_col = if is_hover { pal.primary } else { pal.border };
+            ui.painter().rect_filled(rect, Rounding::same(12.0), bg_col);
+            ui.painter().rect_stroke(
+                rect,
+                Rounding::same(12.0),
+                Stroke::new(1.0_f32, stroke_col),
+            );
+            draw_icon_image(
+                ui.painter(),
+                rect.center() - Vec2::new(0.0, 20.0),
+                26.0,
+                text_col.linear_multiply(0.45),
+            );
+            let clipped = ui.painter().with_clip_rect(rect.shrink(6.0));
+            clipped.text(
+                rect.center() + Vec2::new(0.0, 10.0),
+                egui::Align2::CENTER_CENTER,
+                mt(
+                    "Hình ảnh chưa đồng bộ từ Zalo",
+                    "Photo not synced from Zalo",
+                ),
+                FontId::proportional(12.0),
+                text_col.linear_multiply(0.75),
+            );
+            clipped.text(
+                rect.center() + Vec2::new(0.0, 29.0),
+                egui::Align2::CENTER_CENTER,
+                format!(
+                    "{} {}",
+                    lucide::REFRESH,
+                    mt("Nhấn để tải ảnh từ máy chủ", "Click to load from server")
+                ),
+                FontId::proportional(11.5),
+                pal.link_text,
+            );
+            if resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(mt(
+                    "Đồng bộ lịch sử hội thoại để tải hình ảnh này từ Zalo",
+                    "Sync chat history to load this photo from Zalo",
+                ))
+                .clicked()
+            {
+                body_action = Some(BubbleAction::HydrateThreadHistory);
             }
             if let Some(cap) = extract_photo_user_caption(msg) {
                 ui.add_space(5.0);
@@ -2492,7 +3047,7 @@ pub(super) fn render_message_body(
             .show(ui, |ui| {
                 ui.set_max_width(max_text_width);
                 ui.label(
-                    RichText::new("📍 Vị trí đã chia sẻ")
+                    RichText::new(mt("📍 Vị trí đã chia sẻ", "📍 Shared location"))
                         .size(13.0)
                         .color(text_col)
                         .strong(),
@@ -2515,10 +3070,14 @@ pub(super) fn render_message_body(
             .show(ui, |ui| {
                 ui.set_max_width(max_text_width);
                 ui.label(
-                    RichText::new(format!("{} Danh thiếp Zalo", lucide::USER))
-                        .size(13.0)
-                        .color(text_col)
-                        .strong(),
+                    RichText::new(format!(
+                        "{} {}",
+                        lucide::USER,
+                        mt("Danh thiếp Zalo", "Zalo contact card")
+                    ))
+                    .size(13.0)
+                    .color(text_col)
+                    .strong(),
                 );
                 let detail = card_text
                     .strip_prefix("[Danh thiếp]")
@@ -2535,9 +3094,9 @@ pub(super) fn render_message_body(
         || card_text.starts_with("[Album]")
     {
         let title_tag = if card_text.starts_with("[Album]") {
-            format!("{} Album ảnh", lucide::IMAGE)
+            format!("{} {}", lucide::IMAGE, mt("Album ảnh", "Photo album"))
         } else {
-            "📊 Bình chọn nhóm".to_string()
+            mt("📊 Bình chọn nhóm", "📊 Group poll").to_string()
         };
         let rest = card_text
             .split_once(']')
@@ -2580,7 +3139,8 @@ pub(super) fn render_message_body(
         } else {
             &msg.text
         };
-        let shown = crate::chat::text_emoticons_to_emoji(display_text);
+        let localized = localize_placeholder_display(display_text, ui_en());
+        let shown = crate::chat::text_emoticons_to_emoji(&localized);
         let clicked = with_mention_names(msg, display_text, || {
             render_chat_markdown_block_opts(ui, &shown, text_col, pal, md.enabled, md.zalo_bold)
         });
@@ -2600,7 +3160,7 @@ pub(super) fn render_message_body(
                     && !sticker_textures.contains_key(&crate::gui::thumb_cache_key(th))
             })
             .unwrap_or(false);
-    if needs_meta_enrich {
+    if msg.is_outgoing && needs_meta_enrich {
         let meta_key = format!("linkmeta_{}", crate::crypto::md5_hex(&url));
         if loading_stickers.insert(meta_key) {
             if let Some(tx) = WORKER_TX.get() {
@@ -2731,7 +3291,15 @@ pub(super) fn render_message_body(
     }
     dom_resp.context_menu(|ui| {
         style_context_menu(ui, pal, 164.0);
-        if context_menu_item(ui, Some(lucide::COPY), "Sao chép liên kết", pal, false).clicked() {
+        if context_menu_item(
+            ui,
+            Some(lucide::COPY),
+            mt("Sao chép liên kết", "Copy link"),
+            pal,
+            false,
+        )
+        .clicked()
+        {
             ui.ctx().copy_text(url.clone());
             ui.close_menu();
         }
@@ -2880,12 +3448,12 @@ fn oa_card_badge_label(card: &crate::chat::OaRichCard) -> Option<String> {
                 && card.buttons.is_empty()
                 && card.items.is_empty()
             {
-                Some("Nội dung Zalo OA".to_string())
+                Some(mt("Nội dung Zalo OA", "Zalo OA content").to_string())
             } else {
                 None
             }
         }
-        "ecard" => Some("Thiệp Zalo".to_string()),
+        "ecard" => Some(mt("Thiệp Zalo", "Zalo card").to_string()),
         _ => None,
     }
 }
@@ -2899,7 +3467,14 @@ fn attach_url_copy_menu(resp: &egui::Response, url: &str) {
             ThemePalette::light()
         };
         style_context_menu(ui, &menu_pal, 164.0);
-        if context_menu_item(ui, Some(lucide::COPY), "Sao chép liên kết", &menu_pal, false).clicked()
+        if context_menu_item(
+            ui,
+            Some(lucide::COPY),
+            mt("Sao chép liên kết", "Copy link"),
+            &menu_pal,
+            false,
+        )
+        .clicked()
         {
             ui.ctx().copy_text(owned.clone());
             ui.close_menu();
@@ -2995,11 +3570,7 @@ fn render_oa_rich_card(
                     resp.rect,
                     Rounding::same(8.0),
                     Stroke::new(
-                        if resp.hovered() && primary_url.is_some() {
-                            1.4_f32
-                        } else {
-                            0.8_f32
-                        },
+                        1.0_f32,
                         if resp.hovered() && primary_url.is_some() {
                             pal.primary
                         } else {
@@ -3408,8 +3979,20 @@ fn render_oa_action_button(
             .action
             .as_deref()
             .filter(|a| !a.trim().is_empty())
-            .map(|a| format!("Thao tác Zalo OA ({a}) — không có liên kết web trực tiếp"))
-            .unwrap_or_else(|| "Thao tác Zalo OA — không có liên kết web trực tiếp".to_string());
+            .map(|a| {
+                if ui_en() {
+                    format!("Zalo OA action ({a}) — no direct web link")
+                } else {
+                    format!("Thao tác Zalo OA ({a}) — không có liên kết web trực tiếp")
+                }
+            })
+            .unwrap_or_else(|| {
+                mt(
+                    "Thao tác Zalo OA — không có liên kết web trực tiếp",
+                    "Zalo OA action — no direct web link",
+                )
+                .to_string()
+            });
         resp.on_hover_text(tip);
     }
 }
@@ -3479,18 +4062,52 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
 }
 
 pub(super) fn attachment_kind_label(kind: AttachmentKind) -> (&'static str, &'static str) {
+    attachment_kind_label_lang(kind, ui_en())
+}
+
+fn attachment_kind_label_lang(kind: AttachmentKind, en: bool) -> (&'static str, &'static str) {
     match kind {
-        AttachmentKind::Image => (crate::gui::lucide::IMAGE, "Hình ảnh"),
+        AttachmentKind::Image => (
+            crate::gui::lucide::IMAGE,
+            crate::gui::theme::tr(en, "Hình ảnh", "Image"),
+        ),
         AttachmentKind::Video => (crate::gui::lucide::FILM, "Video"),
-        AttachmentKind::Voice => (crate::gui::lucide::MIC, "Tin nhắn thoại"),
-        AttachmentKind::Audio => (crate::gui::lucide::MIC, "Âm thanh"),
-        AttachmentKind::Pdf => (crate::gui::lucide::FILE_TEXT, "Tài liệu PDF"),
-        AttachmentKind::Word => (crate::gui::lucide::FILE_TEXT, "Tài liệu Word"),
-        AttachmentKind::Excel => (crate::gui::lucide::FILE_TEXT, "Bảng tính Excel"),
-        AttachmentKind::PowerPoint => (crate::gui::lucide::FILE_TEXT, "Bài thuyết trình"),
-        AttachmentKind::Archive => (crate::gui::lucide::FILE_TEXT, "Tập tin nén"),
-        AttachmentKind::Text => (crate::gui::lucide::FILE_TEXT, "Tập tin văn bản"),
-        AttachmentKind::GenericFile => (crate::gui::lucide::PAPERCLIP, "Tập tin"),
+        AttachmentKind::Voice => (
+            crate::gui::lucide::MIC,
+            crate::gui::theme::tr(en, "Tin nhắn thoại", "Voice message"),
+        ),
+        AttachmentKind::Audio => (
+            crate::gui::lucide::MIC,
+            crate::gui::theme::tr(en, "Âm thanh", "Audio"),
+        ),
+        AttachmentKind::Pdf => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Tài liệu PDF", "PDF document"),
+        ),
+        AttachmentKind::Word => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Tài liệu Word", "Word document"),
+        ),
+        AttachmentKind::Excel => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Bảng tính Excel", "Excel spreadsheet"),
+        ),
+        AttachmentKind::PowerPoint => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Bài thuyết trình", "Presentation"),
+        ),
+        AttachmentKind::Archive => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Tập tin nén", "Archive"),
+        ),
+        AttachmentKind::Text => (
+            crate::gui::lucide::FILE_TEXT,
+            crate::gui::theme::tr(en, "Tập tin văn bản", "Text file"),
+        ),
+        AttachmentKind::GenericFile => (
+            crate::gui::lucide::PAPERCLIP,
+            crate::gui::theme::tr(en, "Tập tin", "File"),
+        ),
     }
 }
 
@@ -3652,7 +4269,7 @@ fn render_image_file_card(
                 })
                 .inner
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Bấm để phóng to ảnh");
+                .on_hover_text(mt("Bấm để phóng to ảnh", "Click to zoom photo"));
                 ui.painter().rect_stroke(
                     img_resp.rect,
                     Rounding::same(8.0),
@@ -3685,9 +4302,9 @@ fn render_image_file_card(
                     .unwrap_or_default()
                     .to_ascii_uppercase();
                 let meta = if ext.is_empty() {
-                    "Hình ảnh".to_string()
+                    mt("Hình ảnh", "Image").to_string()
                 } else {
-                    format!("Hình ảnh · {ext}")
+                    format!("{} · {ext}", mt("Hình ảnh", "Image"))
                 };
                 ui.label(
                     RichText::new(meta)
@@ -3705,7 +4322,7 @@ fn render_image_file_card(
                     let open_resp = ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Mở")
+                                RichText::new(mt("Mở", "Open"))
                                     .size(12.0)
                                     .color(Color32::WHITE)
                                     .strong(),
@@ -3716,7 +4333,10 @@ fn render_image_file_card(
                             .min_size(Vec2::new(64.0, 28.0)),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Xem ảnh phóng to trong ứng dụng");
+                        .on_hover_text(mt(
+                            "Xem ảnh phóng to trong ứng dụng",
+                            "View full-size photo in app",
+                        ));
                     if open_resp.clicked() {
                         action = Some(BubbleAction::OpenImagePopup {
                             tex_key: key,
@@ -3729,7 +4349,7 @@ fn render_image_file_card(
                     let save_resp = ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Lưu về máy")
+                                RichText::new(mt("Lưu về máy", "Save"))
                                     .size(12.0)
                                     .color(text_col),
                             )
@@ -3739,7 +4359,10 @@ fn render_image_file_card(
                             .min_size(Vec2::new(98.0, 28.0)),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Tải ảnh về máy (thư mục Downloads)");
+                        .on_hover_text(mt(
+                            "Tải ảnh về máy (thư mục Downloads)",
+                            "Save photo to device (Downloads folder)",
+                        ));
                     if save_resp.clicked() {
                         if let Some(dl_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                             action = Some(BubbleAction::SaveMedia {
@@ -3803,7 +4426,10 @@ fn media_save_overlay(ui: &mut egui::Ui, media_rect: Rect, id: Id) -> bool {
     let resp = ui
         .interact(btn, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Tải về máy (thư mục Downloads)");
+        .on_hover_text(mt(
+            "Tải về máy (thư mục Downloads)",
+            "Save to device (Downloads folder)",
+        ));
     let alpha = if resp.hovered() { 240 } else { 190 };
     ui.painter().circle_filled(
         btn.center(),
@@ -3854,7 +4480,7 @@ pub(super) fn render_video_thumb_block(
         }
     }
     .on_hover_cursor(CursorIcon::PointingHand)
-    .on_hover_text("Bấm để xem video");
+    .on_hover_text(mt("Bấm để xem video", "Click to watch video"));
     let pill_r = egui::Rect::from_center_size(img_resp.rect.center(), Vec2::new(46.0, 46.0));
     ui.painter()
         .circle_filled(pill_r.center(), 23.0, Color32::from_black_alpha(140));
@@ -4016,9 +4642,12 @@ fn render_video_fallback_card(
     let sub_resp = ui
         .add(
             egui::Label::new(
-                RichText::new(format!("{kind_label} · Bấm để xem"))
-                    .size(12.5)
-                    .color(link_col),
+                RichText::new(format!(
+                    "{kind_label} · {}",
+                    mt("Bấm để xem", "Click to watch")
+                ))
+                .size(12.5)
+                .color(link_col),
             )
             .sense(Sense::click()),
         )
@@ -4060,7 +4689,10 @@ fn render_voice_card(
                     .fill(pal.primary),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Bấm để nghe tin nhắn thoại");
+            .on_hover_text(mt(
+                "Bấm để nghe tin nhắn thoại",
+                "Click to play voice message",
+            ));
         draw_icon_play(
             ui.painter(),
             play_resp.rect.center() + Vec2::new(1.5, 0.0),
@@ -4148,6 +4780,187 @@ pub(super) fn previewable_ext(file_name: &str) -> bool {
     )
 }
 
+static UI_FRAME_TIME_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ATTACHMENT_CACHE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone)]
+struct CachedLocalAttachment {
+    gen: u64,
+    cached_at: f64,
+    local_path_prop: String,
+    expected_len: Option<u64>,
+    resolved: Option<(std::path::PathBuf, Option<u64>)>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedNonEmptyFile {
+    gen: u64,
+    cached_at: f64,
+    nonempty: bool,
+}
+
+thread_local! {
+    static LOCAL_ATTACHMENT_CACHE: std::cell::RefCell<HashMap<String, CachedLocalAttachment>> =
+        std::cell::RefCell::new(HashMap::new());
+    static NONEMPTY_FILE_CACHE: std::cell::RefCell<HashMap<std::path::PathBuf, CachedNonEmptyFile>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Records the current egui frame timestamp so disk-existence caches avoid OS calls across frames.
+pub(crate) fn set_ui_frame_time(now_secs: f64) {
+    UI_FRAME_TIME_BITS.store(now_secs.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn current_ui_frame_time() -> f64 {
+    f64::from_bits(UI_FRAME_TIME_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Invalidates cached attachment file lookups immediately after downloads or migrations complete.
+pub(crate) fn invalidate_local_attachment_cache() {
+    ATTACHMENT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn resolve_local_attachment_uncached(
+    msg: &ChatMessage,
+    file_name: &str,
+    uin: &str,
+) -> Option<(std::path::PathBuf, Option<u64>)> {
+    if let Some(lp) = msg
+        .local_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = std::path::PathBuf::from(lp);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.is_file() {
+                return Some((p, Some(meta.len())));
+            }
+        }
+    }
+    let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, "");
+    if clean_name == "tap_tin_zalo" || clean_name.is_empty() {
+        return None;
+    }
+    let cat = crate::storage_manager::MediaCategory::from_filename(&clean_name);
+    let candidate = crate::storage_manager::media_account_dir(uin)
+        .join(cat.folder_name())
+        .join(&clean_name);
+    let meta = std::fs::metadata(&candidate).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if let Some(expected_len) = msg.file_size {
+        if len != expected_len {
+            return None;
+        }
+    }
+    Some((candidate, Some(len)))
+}
+
+fn resolve_local_attachment_with_size(
+    msg: &ChatMessage,
+    file_name: &str,
+) -> Option<(std::path::PathBuf, Option<u64>)> {
+    let uin = crate::account_manager::active_uin();
+    let now = current_ui_frame_time();
+    if now <= 0.0 || !now.is_finite() {
+        return resolve_local_attachment_uncached(msg, file_name, &uin);
+    }
+
+    let gen = ATTACHMENT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let lp_prop = msg.local_path.as_deref().unwrap_or("").trim();
+    let key = format!("{uin}\0{}\0{file_name}", msg.id);
+    if let Some(hit) = LOCAL_ATTACHMENT_CACHE.with(|cell| {
+        let map = cell.borrow();
+        let entry = map.get(&key)?;
+        if entry.gen == gen
+            && (now - entry.cached_at) >= 0.0
+            && (now - entry.cached_at) < 3.0
+            && entry.local_path_prop == lp_prop
+            && entry.expected_len == msg.file_size
+        {
+            Some(entry.resolved.clone())
+        } else {
+            None
+        }
+    }) {
+        return hit;
+    }
+
+    let resolved = resolve_local_attachment_uncached(msg, file_name, &uin);
+    LOCAL_ATTACHMENT_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() > 2048 {
+            map.clear();
+        }
+        map.insert(
+            key,
+            CachedLocalAttachment {
+                gen,
+                cached_at: now,
+                local_path_prop: lp_prop.to_string(),
+                expected_len: msg.file_size,
+                resolved: resolved.clone(),
+            },
+        );
+    });
+    resolved
+}
+
+/// Checks whether a local media cache file exists and is non-empty, using the short UI TTL cache.
+pub(crate) fn cached_file_is_nonempty(path: &std::path::Path) -> bool {
+    let now = current_ui_frame_time();
+    let gen = ATTACHMENT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if now > 0.0 && now.is_finite() {
+        if let Some(hit) = NONEMPTY_FILE_CACHE.with(|cell| {
+            let map = cell.borrow();
+            let entry = map.get(path)?;
+            if entry.gen == gen && (now - entry.cached_at) >= 0.0 && (now - entry.cached_at) < 3.0
+            {
+                Some(entry.nonempty)
+            } else {
+                None
+            }
+        }) {
+            return hit;
+        }
+    }
+
+    let nonempty = std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if now > 0.0 && now.is_finite() {
+        NONEMPTY_FILE_CACHE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() > 1024 {
+                map.clear();
+            }
+            map.insert(
+                path.to_path_buf(),
+                CachedNonEmptyFile {
+                    gen,
+                    cached_at: now,
+                    nonempty,
+                },
+            );
+        });
+    }
+    nonempty
+}
+
+/// Resolve an existing local file on disk for an attachment message: either the explicit
+/// `msg.local_path` from sending/downloading, or the per-account media category directory.
+pub(super) fn resolve_local_attachment_file(
+    msg: &ChatMessage,
+    file_name: &str,
+) -> Option<std::path::PathBuf> {
+    resolve_local_attachment_with_size(msg, file_name).map(|(p, _)| p)
+}
+
 fn render_doc_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -4161,11 +4974,38 @@ fn render_doc_card(
 ) -> Option<BubbleAction> {
     let (icon, kind_label) = attachment_kind_label(kind);
     let mut action = None;
+    let resolved_local = resolve_local_attachment_with_size(msg, file_name);
+    let local_file = resolved_local.as_ref().map(|(p, _)| p.clone());
+    let local_path_str = local_file.as_ref().map(|p| p.display().to_string());
+    let http_url = msg
+        .link_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    let is_pending = msg.delivery == crate::message_model::DeliveryState::Pending;
+    let can_open = !is_pending && (local_file.is_some() || http_url.is_some());
+    let effective_size = msg
+        .file_size
+        .or_else(|| resolved_local.as_ref().and_then(|(_, sz)| *sz));
 
-    // 1. Header: 40x40 Icon Badge on left + File Name & Metadata on right
+    let mut open_clicked = false;
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
-        let (badge_rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
+        let badge_sense = if can_open {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (badge_rect, mut badge_resp) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), badge_sense);
+        if can_open {
+            badge_resp = badge_resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(mt("Mở bằng ứng dụng mặc định", "Open with default app"));
+            if badge_resp.clicked() {
+                open_clicked = true;
+            }
+        }
         let badge_bg = if pal.is_dark {
             Color32::from_rgba_unmultiplied(255, 255, 255, 14)
         } else {
@@ -4187,23 +5027,41 @@ fn render_doc_card(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
             let display_name = truncate_chars(file_name, 50);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(display_name)
-                        .size(13.5)
-                        .color(text_col)
-                        .strong(),
-                )
-                .wrap(),
+            let mut name_lbl = egui::Label::new(
+                RichText::new(display_name)
+                    .size(13.5)
+                    .color(text_col)
+                    .strong(),
             )
-            .on_hover_text(file_name);
+            .wrap();
+            if can_open {
+                name_lbl = name_lbl.sense(Sense::click());
+            }
+            let mut name_resp = ui.add(name_lbl).on_hover_text(file_name);
+            if can_open {
+                name_resp = name_resp.on_hover_cursor(CursorIcon::PointingHand);
+                if name_resp.clicked() {
+                    open_clicked = true;
+                }
+            }
 
             let ext = crate::chat::attachment_file_extension(file_name).to_ascii_uppercase();
-            let meta = if ext.is_empty() {
+            let mut meta = if ext.is_empty() {
                 kind_label.to_string()
             } else {
                 format!("{kind_label} · {ext}")
             };
+            if let Some(sz) = effective_size {
+                meta.push_str(" · ");
+                meta.push_str(&crate::chat::format_file_size(sz));
+            }
+            if is_pending {
+                meta.push_str(mt(" · Đang tải lên…", " · Uploading…"));
+            } else if local_file.is_some() {
+                meta.push_str(mt(" · Đã có trên máy", " · Downloaded"));
+            } else if http_url.is_none() {
+                meta.push_str(mt(" · Chưa có trên máy", " · Not downloaded"));
+            }
             ui.label(
                 RichText::new(meta)
                     .size(11.5)
@@ -4214,68 +5072,167 @@ fn render_doc_card(
 
     ui.add_space(8.0);
 
-    // 2. Action buttons: harmonious dimensions, matching rounding and styling
     let secondary_btn_fill = if pal.is_dark {
         Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else {
         pal.bg_elevated
     };
-    let primary_btn_fill = pal.primary;
+    let primary_btn_fill = if can_open {
+        pal.primary
+    } else {
+        secondary_btn_fill
+    };
     let secondary_btn_stroke = Stroke::new(1.0_f32, pal.border);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-        let open_resp = ui
-            .add(
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        if is_pending {
+            ui.add_enabled(
+                false,
                 egui::Button::new(
-                    RichText::new("Mở")
+                    RichText::new(mt("Đang gửi…", "Sending…"))
                         .size(12.0)
-                        .color(Color32::WHITE)
-                        .strong(),
-                )
-                .fill(primary_btn_fill)
-                .stroke(Stroke::NONE)
-                .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(64.0, 28.0)),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Mở bằng ứng dụng mặc định / trình duyệt");
-        if open_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                if !url.to_ascii_lowercase().contains("/renewmedia") {
-                    let _ = open_external_url(url);
-                } else {
-                    action = Some(BubbleAction::DownloadFile {
-                        url: url.to_string(),
-                        file_name: file_name.to_string(),
-                    });
-                }
-            }
-        }
-        let save_resp = ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Lưu về máy")
-                        .size(12.0)
-                        .color(text_col),
+                        .color(text_col.linear_multiply(0.7)),
                 )
                 .fill(secondary_btn_fill)
                 .stroke(secondary_btn_stroke)
                 .rounding(Rounding::same(6.0))
-                .min_size(Vec2::new(96.0, 28.0)),
+                .min_size(Vec2::new(76.0, 28.0)),
             )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Tải và lưu tập tin về máy tính");
-        if save_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                action = Some(BubbleAction::DownloadFile {
-                    url: url.to_string(),
-                    file_name: file_name.to_string(),
+            .on_hover_text(mt(
+                "Đang tải tập tin lên Zalo…",
+                "Uploading file to Zalo…",
+            ));
+        } else {
+            let open_text_col = if can_open { Color32::WHITE } else { text_col };
+            let open_stroke = if can_open {
+                Stroke::NONE
+            } else {
+                secondary_btn_stroke
+            };
+            let open_resp = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(mt("Mở", "Open"))
+                            .size(12.0)
+                            .color(open_text_col)
+                            .strong(),
+                    )
+                    .fill(primary_btn_fill)
+                    .stroke(open_stroke)
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(64.0, 28.0)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if local_file.is_some() {
+                    mt(
+                        "Mở ngay tập tin bằng ứng dụng mặc định",
+                        "Open file now with default app",
+                    )
+                } else if http_url.is_some() {
+                    mt(
+                        "Tải về và mở bằng ứng dụng mặc định",
+                        "Download and open with default app",
+                    )
+                } else if crate::history_sync::is_server_msg_id(&msg.id) {
+                    mt(
+                        "Nhấn để tải đường dẫn tập tin từ máy chủ Zalo",
+                        "Click to fetch file link from Zalo server",
+                    )
+                } else {
+                    mt(
+                        "Tập tin từ lịch sử cũ không còn đường dẫn tải",
+                        "File from old history no longer has a download link",
+                    )
                 });
+            if open_resp.clicked() {
+                open_clicked = true;
+            }
+        }
+        if !is_pending {
+            let save_resp = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(mt("Lưu về máy", "Save"))
+                            .size(12.0)
+                            .color(text_col),
+                    )
+                    .fill(secondary_btn_fill)
+                    .stroke(secondary_btn_stroke)
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::new(96.0, 28.0)),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(mt(
+                    "Lưu tập tin về thư mục Tải xuống",
+                    "Save file to Downloads folder",
+                ));
+            if save_resp.clicked() {
+                if local_file.is_some() || http_url.is_some() {
+                    action = Some(BubbleAction::DownloadFile {
+                        msg_id: msg.id.clone(),
+                        url: http_url.unwrap_or_default().to_string(),
+                        file_name: file_name.to_string(),
+                        local_path: local_path_str.clone(),
+                    });
+                } else if crate::history_sync::is_server_msg_id(&msg.id) {
+                    action = Some(BubbleAction::HydrateThreadHistory);
+                } else {
+                    action = Some(BubbleAction::ShowToast(
+                        mt(
+                            "Không có dữ liệu tập tin để lưu về máy",
+                            "No file data available to save",
+                        )
+                        .to_string(),
+                    ));
+                }
+            }
+            if let Some(ref lp) = local_path_str {
+                let folder_resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(mt("Mở thư mục", "Open folder"))
+                                .size(12.0)
+                                .color(text_col),
+                        )
+                        .fill(secondary_btn_fill)
+                        .stroke(secondary_btn_stroke)
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(92.0, 28.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(mt(
+                        "Hiển thị tập tin trong thư mục trên máy",
+                        "Show file in folder",
+                    ));
+                if folder_resp.clicked() {
+                    action = Some(BubbleAction::RevealLocalFile { path: lp.clone() });
+                }
             }
         }
     });
-    // Inline preview snippet (text đã trích, session-only) hoặc nút "Xem trước".
+
+    if open_clicked && action.is_none() {
+        if can_open {
+            action = Some(BubbleAction::OpenFile {
+                msg_id: msg.id.clone(),
+                url: http_url.unwrap_or_default().to_string(),
+                file_name: file_name.to_string(),
+                local_path: local_path_str.clone(),
+            });
+        } else if crate::history_sync::is_server_msg_id(&msg.id) {
+            action = Some(BubbleAction::HydrateThreadHistory);
+        } else {
+            action = Some(BubbleAction::ShowToast(
+                mt(
+                    "Tập tin từ lịch sử đồng bộ cũ không còn đường dẫn tải trên máy chủ Zalo",
+                    "File from old synced history no longer has a download link on Zalo server",
+                )
+                .to_string(),
+            ));
+        }
+    }
+
     if let Some(text) = preview {
         let snippet = crate::doc_preview::snippet_lines(text, 6);
         ui.add_space(2.0);
@@ -4295,7 +5252,9 @@ fn render_doc_card(
             let full_resp = ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Xem đầy đủ").size(12.5).color(text_col),
+                        RichText::new(mt("Xem đầy đủ", "View full"))
+                            .size(12.5)
+                            .color(text_col),
                     )
                     .fill(secondary_btn_fill)
                     .stroke(secondary_btn_stroke)
@@ -4303,7 +5262,10 @@ fn render_doc_card(
                     .min_size(Vec2::new(92.0, 26.0)),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Mở toàn bộ nội dung trong app");
+                .on_hover_text(mt(
+                    "Mở toàn bộ nội dung trong app",
+                    "Open full content in app",
+                ));
             if full_resp.clicked() {
                 action = Some(BubbleAction::OpenDocViewer {
                     msg_id: msg.id.clone(),
@@ -4316,7 +5278,7 @@ fn render_doc_card(
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(
-                RichText::new("Đang trích nội dung…")
+                RichText::new(mt("Đang trích nội dung…", "Extracting content…"))
                     .size(12.0)
                     .color(text_col.linear_multiply(0.7)),
             );
@@ -4324,17 +5286,19 @@ fn render_doc_card(
     } else if let Some(err) = preview_error {
         ui.add_space(2.0);
         ui.label(
-            RichText::new(format!("Lỗi: {err}"))
+            RichText::new(format!("{}: {err}", mt("Lỗi", "Error")))
                 .size(12.0)
                 .color(pal.danger_text),
         );
-    } else if previewable_ext(file_name) {
+    } else if previewable_ext(file_name) && can_open {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let prev_resp = ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Xem trước").size(12.5).color(text_col),
+                        RichText::new(mt("Xem trước", "Preview"))
+                            .size(12.5)
+                            .color(text_col),
                     )
                     .fill(secondary_btn_fill)
                     .stroke(secondary_btn_stroke)
@@ -4342,15 +5306,17 @@ fn render_doc_card(
                     .min_size(Vec2::new(92.0, 26.0)),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Đọc nội dung ngay trong app");
+                .on_hover_text(mt(
+                    "Đọc nội dung ngay trong app",
+                    "Read content inside app",
+                ));
             if prev_resp.clicked() {
-                if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                    action = Some(BubbleAction::FetchDocPreview {
-                        url: url.to_string(),
-                        file_name: file_name.to_string(),
-                        msg_id: msg.id.clone(),
-                    });
-                }
+                action = Some(BubbleAction::FetchDocPreview {
+                    url: http_url.unwrap_or_default().to_string(),
+                    file_name: file_name.to_string(),
+                    msg_id: msg.id.clone(),
+                    local_path: local_path_str,
+                });
             }
         });
     }
@@ -4395,18 +5361,32 @@ fn format_duration_mmss(secs: Option<u64>) -> String {
 
 pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
     let trimmed = strip_recall_prefix(&msg.text);
+    let explicit_photo = is_marked_zalo_photo(msg);
+    let explicit_file = msg.kind == crate::message_model::MessageKind::File
+        || msg.link_src.as_deref() == Some("Tập tin Zalo")
+        || crate::chat::is_file_prefix_text(trimmed);
     msg.kind == crate::message_model::MessageKind::Video
-        || msg.kind == crate::message_model::MessageKind::File
-        || matches!(
-            msg.link_src.as_deref(),
-            Some("Tập tin Zalo") | Some("Video Zalo")
-        ) || trimmed.starts_with("[Tập tin]")
+        || explicit_file
+        || msg.link_src.as_deref() == Some("Video Zalo")
         || trimmed.starts_with("[Video]")
         || trimmed.starts_with("[Tin nhắn thoại]")
-        || msg.link_url.as_deref().is_some_and(|u| {
-            let l = u.to_ascii_lowercase();
-            l.contains("/renewmedia") || l.contains("video-") || l.contains(".dlmd.me")
-        })
+        || (!explicit_photo
+            && msg.link_url.as_deref().is_some_and(|u| {
+                let l = u.to_ascii_lowercase();
+                l.contains("/renewmedia") || l.contains("video-") || l.contains(".dlmd.me")
+            }))
+}
+
+fn is_marked_zalo_photo(msg: &ChatMessage) -> bool {
+    let trimmed = strip_recall_prefix(&msg.text);
+    msg.kind == crate::message_model::MessageKind::Photo
+        || msg.link_src.as_deref() == Some("Hình ảnh Zalo")
+        || crate::chat::is_photo_prefix_text(trimmed)
+        || crate::chat::is_device_local_image_uri(trimmed)
+        || msg
+            .link_url
+            .as_deref()
+            .is_some_and(crate::chat::is_device_local_image_uri)
 }
 
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
@@ -4420,18 +5400,16 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
 }
 
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
-    if let Some(th) = msg
-        .link_thumb
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-    {
+    let marked_photo = is_marked_zalo_photo(msg);
+    let accepts_media_url = |u: &str| -> bool {
+        !u.is_empty()
+            && (crate::chat::is_zalo_photo_cdn_url(u)
+                || (marked_photo && crate::chat::is_authoritative_photo_url(u)))
+    };
+    if let Some(th) = msg.link_thumb.as_deref().filter(|u| accepts_media_url(u)) {
         return Some(th);
     }
-    if let Some(lu) = msg
-        .link_url
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-    {
+    if let Some(lu) = msg.link_url.as_deref().filter(|u| accepts_media_url(u)) {
         return Some(lu);
     }
     let t = strip_recall_prefix(&msg.text);
@@ -4658,6 +5636,63 @@ fn render_photo_album_grid(
         ui.horizontal(|ui| {
             for &(member_idx, m) in row {
                 let Some(thumb_url) = photo_effective_url(m, failed_stickers) else {
+                    let size = Vec2::splat(tile);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    let is_hover = resp.hovered();
+                    ui.painter().rect_filled(
+                        rect,
+                        Rounding::same(6.0),
+                        text_col.linear_multiply(if is_hover { 0.10 } else { 0.06 }),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        Rounding::same(6.0),
+                        Stroke::new(
+                            1.0_f32,
+                            if is_hover { pal.primary } else { pal.border },
+                        ),
+                    );
+                    draw_icon_image(
+                        ui.painter(),
+                        rect.center() - Vec2::new(0.0, 9.0),
+                        20.0,
+                        text_col.linear_multiply(0.45),
+                    );
+                    let label_txt = format!("{} {}", lucide::REFRESH, mt("Tải ảnh", "Load photo"));
+                    let clipped = ui.painter().with_clip_rect(rect.shrink(4.0));
+                    clipped.text(
+                        rect.center() + Vec2::new(0.0, 13.0),
+                        egui::Align2::CENTER_CENTER,
+                        label_txt,
+                        FontId::proportional(10.5),
+                        pal.link_text,
+                    );
+                    if let Some(tile_action) = bubble_context_menu(
+                        ui,
+                        &resp,
+                        m,
+                        member_idx,
+                        pal,
+                        emoji_textures,
+                        true,
+                        sender_label,
+                        false,
+                    ) {
+                        action = Some(BubbleAction::AlbumMember {
+                            idx: member_idx,
+                            action: Box::new(tile_action),
+                        });
+                    }
+                    if resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(mt(
+                            "Hình ảnh chưa đồng bộ từ Zalo · Nhấn để tải từ máy chủ",
+                            "Photo not synced from Zalo · Click to load from server",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(BubbleAction::HydrateThreadHistory);
+                    }
                     continue;
                 };
                 let key = crate::gui::thumb_cache_key(thumb_url);
@@ -4668,12 +5703,7 @@ fn render_photo_album_grid(
                     key.clone(),
                     thumb_url.to_string(),
                 );
-                let open_target = m
-                    .link_url
-                    .as_deref()
-                    .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-                    .unwrap_or(thumb_url)
-                    .to_string();
+                let open_target = photo_open_target(m, thumb_url);
                 let size = Vec2::splat(tile);
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
@@ -4707,7 +5737,7 @@ fn render_photo_album_grid(
                             ui.painter().text(
                                 rect.center() + Vec2::new(0.0, 14.0),
                                 egui::Align2::CENTER_CENTER,
-                                "Lỗi ảnh",
+                                mt("Lỗi ảnh", "Image error"),
                                 FontId::proportional(10.5),
                                 text_col.linear_multiply(0.65),
                             );
@@ -4745,15 +5775,21 @@ fn render_photo_album_grid(
                 let open_clicked = resp
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(if is_exhausted {
-                        "Ảnh không khả dụng · Nhấn để thử tải lại"
+                        mt(
+                            "Ảnh không khả dụng · Nhấn để thử tải lại",
+                            "Photo unavailable · Click to retry",
+                        )
                     } else {
-                        "Bấm để xem ảnh phóng to trong ứng dụng"
+                        mt(
+                            "Bấm để xem ảnh phóng to trong ứng dụng",
+                            "Click to view full-size photo in app",
+                        )
                     })
                     .clicked();
                 if save_clicked {
                     action = Some(BubbleAction::SaveMedia {
                         url: open_target,
-                        file_name: "Hình ảnh".to_string(),
+                        file_name: mt("Hình ảnh", "Image").to_string(),
                     });
                 } else if open_clicked {
                     if is_exhausted {
@@ -4765,7 +5801,7 @@ fn render_photo_album_grid(
                         action = Some(BubbleAction::OpenImagePopup {
                             tex_key: key,
                             full_url: open_target,
-                            title: "Hình ảnh".to_string(),
+                            title: mt("Hình ảnh", "Image").to_string(),
                             sender: sender_label.to_string(),
                             time: m.time.clone(),
                         });
@@ -4776,7 +5812,8 @@ fn render_photo_album_grid(
     }
     if let Some(cap) = members.iter().find_map(|(_, m)| extract_photo_user_caption(m)) {
         ui.add_space(5.0);
-        if let Some(name) = render_chat_markdown_block(ui, cap, text_col, pal) {
+        let cap_shown = crate::chat::text_emoticons_to_emoji(cap);
+        if let Some(name) = render_chat_markdown_block(ui, &cap_shown, text_col, pal) {
             if action.is_none() {
                 action = Some(BubbleAction::OpenMentionProfile { name });
             }
@@ -4789,35 +5826,20 @@ pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
     if is_sticker_message(msg).is_some() || is_zalo_file_or_video_message(msg) {
         return false;
     }
-    // msgType photo là authoritative (#118): server đã bảo đây là ảnh thì render
-    // ảnh, kể cả khi link_url lạ/không thuộc allowlist CDN (host mới, renewmedia).
-    let trimmed = strip_recall_prefix(&msg.text);
-    if msg.link_src.as_deref() == Some("Hình ảnh Zalo")
-        || trimmed == "[Hình ảnh]"
-        || trimmed.starts_with("[Hình ảnh] ")
-    {
+    /* msgType photo, link_src, or [Photo]/[Hình ảnh] prefix is authoritative (#118). */
+    if is_marked_zalo_photo(msg) {
         return true;
     }
-    // Marked photo (link_src/[Hình ảnh]) giữ photo card + viewer kể cả khi
-    // link_url extensionless/host lạ — mở bằng photo_primary_url an toàn (#2508).
-    let marked_photo = msg.link_src.as_deref() == Some("Hình ảnh Zalo")
-        || trimmed == "[Hình ảnh]"
-        || trimmed.starts_with("[Hình ảnh] ");
-    // If link_url points to a non-image webpage (e.g. YouTube, Google Docs, News), it is a rich link card, not a photo message.
-    if !marked_photo {
-        if let Some(lu) = msg.link_url.as_deref() {
-            if !lu.is_empty() && !crate::chat::is_zalo_photo_cdn_url(lu) {
-                return false;
-            }
+    let trimmed = strip_recall_prefix(&msg.text);
+    /* Non-image URLs on unmarked messages are rich link cards, not photo messages. */
+    if let Some(lu) = msg.link_url.as_deref() {
+        if !lu.is_empty() && !crate::chat::is_zalo_photo_cdn_url(lu) {
+            return false;
         }
     }
-    msg.link_src.as_deref() == Some("Hình ảnh Zalo")
-        || trimmed == "[Hình ảnh]"
-        || trimmed.starts_with("[Hình ảnh] ")
-        || msg
-            .link_url
-            .as_deref()
-            .is_some_and(crate::chat::is_zalo_photo_cdn_url)
+    msg.link_url
+        .as_deref()
+        .is_some_and(crate::chat::is_zalo_photo_cdn_url)
         || msg
             .link_thumb
             .as_deref()
@@ -4829,7 +5851,7 @@ pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
 pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
     let is_valid_caption = |s: &str| -> bool {
         let t = s.trim();
-        if t.is_empty() || t == "[Hình ảnh]" {
+        if t.is_empty() || t == "[Hình ảnh]" || t == "[Photo]" {
             return false;
         }
         let lower = t.to_ascii_lowercase();
@@ -4843,6 +5865,7 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
         }
         !t.starts_with("http://")
             && !t.starts_with("https://")
+            && !crate::chat::is_device_local_media_uri(t)
             && !t.ends_with(".zdn.vn")
             && !t.ends_with(".zadn.vn")
             && !t.ends_with(".dlfl.vn")
@@ -4851,19 +5874,16 @@ pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
             && !t.contains("zpg-r")
             && Some(t) != msg.link_src.as_deref()
     };
-    if let Some(desc) = msg.link_desc.as_deref().map(str::trim) {
+    if let Some(desc) = msg
+        .link_desc
+        .as_deref()
+        .map(crate::chat::strip_photo_prefix_tag)
+    {
         if is_valid_caption(desc) {
             return Some(desc);
         }
     }
-    let mut trimmed = msg.text.trim();
-    if let Some(s) = trimmed.strip_prefix("[Đã thu hồi]") {
-        trimmed = s.trim();
-    }
-    let stripped = trimmed
-        .strip_prefix("[Hình ảnh]")
-        .map(str::trim)
-        .unwrap_or(trimmed);
+    let stripped = crate::chat::strip_photo_prefix_tag(&msg.text);
     if is_valid_caption(stripped) {
         Some(stripped)
     } else {
@@ -4881,17 +5901,35 @@ pub(super) fn vanish_badge_label(remain_ms: Option<i64>) -> Option<String> {
 
 /// Format thời gian còn lại ngắn gọn: `59p`, `23g`, `6ng`.
 pub(super) fn format_vanish_remaining(remain_ms: i64) -> String {
+    format_vanish_remaining_lang(remain_ms, ui_en())
+}
+
+fn format_vanish_remaining_lang(remain_ms: i64, en: bool) -> String {
     if remain_ms <= 0 {
-        return "hết hạn".to_string();
+        return crate::gui::theme::tr(en, "hết hạn", "expired").to_string();
     }
     let secs = remain_ms / 1000;
     if secs < 3600 {
         let m = (secs / 60).max(1);
-        format!("{m}p")
+        if en {
+            format!("{m}m")
+        } else {
+            format!("{m}p")
+        }
     } else if secs < 86_400 {
-        format!("{}g", secs / 3600)
+        let h = secs / 3600;
+        if en {
+            format!("{h}h")
+        } else {
+            format!("{h}g")
+        }
     } else {
-        format!("{}ng", secs / 86_400)
+        let d = secs / 86_400;
+        if en {
+            format!("{d}d")
+        } else {
+            format!("{d}ng")
+        }
     }
 }
 
@@ -5015,9 +6053,10 @@ pub(super) fn render_chat_bubble(
         } else {
             0.0_f32
         };
+        let q_disp = localize_placeholder_display(&qv.text, ui_en());
         let q_body_w = ui.fonts(|f| {
             f.layout(
-                truncate_chars(&qv.text, 80).into_owned(),
+                truncate_chars(&q_disp, 80).into_owned(),
                 FontId::proportional(12.0),
                 Color32::WHITE,
                 (max_text_width - 28.0 - thumb_extra).max(60.0),
@@ -5029,7 +6068,7 @@ pub(super) fn render_chat_bubble(
             .reply_to_sender
             .as_deref()
             .filter(|sn| !sn.is_empty() && !sn.chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or("Tin nhắn trích dẫn");
+            .unwrap_or_else(|| mt("Tin nhắn trích dẫn", "Quoted message"));
         let q_who_w = ui.fonts(|f| {
             f.layout_no_wrap(who.to_string(), FontId::proportional(11.5), Color32::WHITE)
                 .size()
@@ -5238,16 +6277,18 @@ pub(super) fn render_chat_bubble(
             }
         }
     } else {
-        let recalled_label_str;
-        let display_str = if recalled_plain {
-            recalled_label_str = format!("{} Tin nhắn đã được thu hồi", lucide::BAN);
-            recalled_label_str.clone()
+        let display_str = if vanished {
+            vanished_display_label(ui_en())
+        } else if recalled_plain {
+            recalled_display_label(ui_en())
         } else if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
-            strip_markdown_syntax_for_width(stripped)
+            let localized = localize_placeholder_display(stripped, ui_en());
+            strip_markdown_syntax_for_width(&localized)
         } else {
-            strip_markdown_syntax_for_width(&msg.text)
+            let localized = localize_placeholder_display(&msg.text, ui_en());
+            strip_markdown_syntax_for_width(&localized)
         };
-        let measure_sz = if recalled_plain { 13.8 } else { 14.2 };
+        let measure_sz = if vanished || recalled_plain { 13.8 } else { 14.2 };
         let text_w = ui.fonts(|f| {
             f.layout(
                 display_str,
@@ -5415,38 +6456,32 @@ pub(super) fn render_chat_bubble(
                                 && !is_frameless_photo
                             {
                                 ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
-                                let (status_str, status_col) = match msg.delivery {
-                                    crate::message_model::DeliveryState::Pending => (
-                                        format!("{} · Đang gửi…", msg.time),
-                                        pal.text_muted,
-                                    ),
-                                    crate::message_model::DeliveryState::Failed => (
-                                        format!("{} · Lỗi gửi", msg.time),
-                                        pal.danger_text,
-                                    ),
+                                let status_col = match msg.delivery {
+                                    crate::message_model::DeliveryState::Pending => pal.text_muted,
+                                    crate::message_model::DeliveryState::Failed => pal.danger_text,
                                     crate::message_model::DeliveryState::Read if is_latest_outgoing => {
-                                        (format!("{} · Đã xem", msg.time), pal.primary)
+                                        pal.primary
                                     }
-                                    _ if is_latest_outgoing => {
-                                        (format!("{} · Đã nhận", msg.time), pal.bubble_out_meta)
-                                    }
-                                    _ => (msg.time.clone(), pal.bubble_out_meta),
+                                    _ => pal.bubble_out_meta,
                                 };
                                 // Nhãn "(đã sửa)": tooltip liệt kê bản cũ; click handled
                                 // qua menu "Xem lịch sử sửa" (BubbleAction::ShowEditHistory).
-                                let status_str = if msg.edited {
-                                    format!("{status_str} · (đã sửa)")
-                                } else {
-                                    status_str
-                                };
-                                ui.label(
+                                let status_str = format_delivery_status_label(
+                                    &msg.time,
+                                    msg.delivery,
+                                    is_latest_outgoing,
+                                    msg.edited,
+                                    ui_en(),
+                                );
+                                let status_resp = ui.label(
                                     RichText::new(status_str).size(11.0).color(status_col),
-                                )
-                                .on_hover_text(if msg.edited {
-                                    "Tin này đã được sửa (thu hồi + gửi lại). Mở menu chuột phải → Xem lịch sử sửa."
-                                } else {
-                                    ""
-                                });
+                                );
+                                if msg.edited {
+                                    status_resp.on_hover_text(mt(
+                                        "Tin này đã được sửa (thu hồi + gửi lại). Mở menu chuột phải → Xem lịch sử sửa.",
+                                        "This message was edited (recalled + resent). Right-click → View edit history.",
+                                    ));
+                                }
                             }
                             if !vanished {
                                 if let Some(badge) = vanish_badge_label(vanish_remain) {
@@ -5495,7 +6530,7 @@ pub(super) fn render_chat_bubble(
                             pal,
                             emoji_textures,
                             has_interactive_card,
-                            "Bạn",
+                            mt("Bạn", "You"),
                             pending_translate,
                         )
                     })
@@ -5589,7 +6624,11 @@ pub(super) fn render_chat_bubble(
                                         .sense(Sense::click()),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(format!("Xem thông tin {display_sender}"));
+                                    .on_hover_text(if ui_en() {
+                                        format!("View {display_sender}'s profile")
+                                    } else {
+                                        format!("Xem thông tin {display_sender}")
+                                    });
                                 if sender_resp.clicked() {
                                     sender_action = Some(BubbleAction::OpenMentionProfile {
                                         name: display_sender.to_string(),
@@ -5642,7 +6681,7 @@ pub(super) fn render_chat_bubble(
                             if show_timestamp && !has_sticker && !is_frameless_photo {
                                 ui.add_space(if has_interactive_card { 8.0 } else { 3.5 });
                                 let ts = if msg.edited {
-                                    format!("{} · (đã sửa)", msg.time)
+                                    format!("{} · {}", msg.time, mt("(đã sửa)", "(edited)"))
                                 } else {
                                     msg.time.clone()
                                 };
@@ -5711,11 +6750,9 @@ pub(super) fn render_chat_bubble(
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum BubbleAction {
     Reply,
-    #[allow(dead_code)]
-    Mention(String),
     JumpToQuoted(String),
     Forward,
     /// Open the "who reacted" dialog for this message.
@@ -5749,10 +6786,22 @@ pub(super) enum BubbleAction {
         time: String,
         thumb_key: Option<String>,
     },
-    DownloadFile {
+    OpenFile {
+        msg_id: String,
         url: String,
         file_name: String,
+        local_path: Option<String>,
     },
+    DownloadFile {
+        msg_id: String,
+        url: String,
+        file_name: String,
+        local_path: Option<String>,
+    },
+    RevealLocalFile {
+        path: String,
+    },
+    ShowToast(String),
     /// Save a photo or video into the OS user's Downloads folder.
     SaveMedia {
         url: String,
@@ -5775,6 +6824,7 @@ pub(super) enum BubbleAction {
         url: String,
         file_name: String,
         msg_id: String,
+        local_path: Option<String>,
     },
     /// Mở popup xem đầy đủ text đã trích (session-only).
     OpenDocViewer {
@@ -5786,6 +6836,7 @@ pub(super) enum BubbleAction {
         file_name: String,
         msg_id: String,
     },
+    HydrateThreadHistory,
     Translate,
     TranslateFrom(&'static str),
 }
@@ -6156,7 +7207,7 @@ pub(super) fn bubble_context_menu(
                                 )
                             };
                             let clicked = btn_resp.clicked();
-                            btn_resp.on_hover_text(tooltip);
+                            btn_resp.on_hover_text(reaction_tooltip(key, tooltip, ui_en()));
                             if clicked {
                                 action = Some(BubbleAction::React(code));
                                 close_menu = true;
@@ -6165,14 +7216,14 @@ pub(super) fn bubble_context_menu(
                         if has_reactions {
                             let clear_resp = ui.add(
                                 egui::Button::new(
-                                    RichText::new("✕").size(13.0).color(pal.text_muted),
+                                    RichText::new(lucide::X).size(13.0).color(pal.text_muted),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .min_size(Vec2::splat(20.0))
                                 .rounding(Rounding::same(4.0)),
                             );
                             let clear_clicked = clear_resp.clicked();
-                            clear_resp.on_hover_text("Bỏ thả cảm xúc");
+                            clear_resp.on_hover_text(mt("Bỏ thả cảm xúc", "Remove reaction"));
                             if clear_clicked {
                                 action = Some(BubbleAction::React(
                                     crate::chat::CLEAR_REACTION_CODE,
@@ -6184,28 +7235,46 @@ pub(super) fn bubble_context_menu(
                     ui.separator();
                     if has_reactions
                         && !vanished
-                        && menu_item(ui, "✕", "Bỏ thả cảm xúc", pal.danger_text).clicked()
+                        && menu_item(
+                            ui,
+                            lucide::X,
+                            mt("Bỏ thả cảm xúc", "Remove reaction"),
+                            pal.danger_text,
+                        )
+                        .clicked()
                     {
                         action = Some(BubbleAction::React(crate::chat::CLEAR_REACTION_CODE));
                         close_menu = true;
                     }
                     if !vanished
-                        && menu_item(ui, lucide::QUOTE, "Trả lời", pal.text_primary).clicked()
+                        && menu_item(ui, lucide::QUOTE, mt("Trả lời", "Reply"), pal.text_primary)
+                            .clicked()
                     {
                         action = Some(BubbleAction::Reply);
                         close_menu = true;
                     }
 
                     if !vanished
-                        && menu_item(ui, lucide::FORWARD, "Chia sẻ", pal.text_primary).clicked()
+                        && menu_item(
+                            ui,
+                            lucide::FORWARD,
+                            mt("Chia sẻ", "Forward"),
+                            pal.text_primary,
+                        )
+                        .clicked()
                     {
                         action = Some(BubbleAction::Forward);
                         close_menu = true;
                     }
 
                     if !vanished
-                        && menu_item(ui, lucide::COPY, "Copy tin nhắn", pal.text_primary)
-                            .clicked()
+                        && menu_item(
+                            ui,
+                            lucide::COPY,
+                            mt("Copy tin nhắn", "Copy message"),
+                            pal.text_primary,
+                        )
+                        .clicked()
                     {
                         ui.ctx().copy_text(msg.text.clone());
                         close_menu = true;
@@ -6215,21 +7284,33 @@ pub(super) fn bubble_context_menu(
                     // MyMemory autodetect không đáng tin).
                     if !vanished && !msg.text.trim().is_empty() {
                         if msg.translation.is_some() {
-                            if menu_item(ui, lucide::GLOBE, "Ẩn bản dịch", pal.text_primary)
-                                .clicked()
+                            if menu_item(
+                                ui,
+                                lucide::GLOBE,
+                                mt("Ẩn bản dịch", "Hide translation"),
+                                pal.text_primary,
+                            )
+                            .clicked()
                             {
                                 action = Some(BubbleAction::Translate);
                                 close_menu = true;
                             }
                         } else if pending_translate {
                             ui.add_enabled_ui(false, |ui| {
-                                menu_item(ui, lucide::GLOBE, "Đang dịch…", pal.text_muted);
+                                menu_item(
+                                    ui,
+                                    lucide::GLOBE,
+                                    mt("Đang dịch…", "Translating…"),
+                                    pal.text_muted,
+                                );
                             });
                         } else {
                             let sub_open: bool = ui
                                 .ctx()
                                 .data(|d| d.get_temp(translate_sub_key).unwrap_or(false));
-                            let resp = menu_item(ui, lucide::GLOBE, "Dịch tin nhắn", pal.text_primary);
+                            let translate_label = mt("Dịch tin nhắn", "Translate message");
+                            let resp =
+                                menu_item(ui, lucide::GLOBE, translate_label, pal.text_primary);
                             if sub_open && !resp.hovered() {
                                 // Keep the row highlighted while its flyout is open.
                                 ui.painter().rect_filled(
@@ -6237,7 +7318,13 @@ pub(super) fn bubble_context_menu(
                                     Rounding::same(6.0),
                                     ui.visuals().widgets.hovered.weak_bg_fill,
                                 );
-                                menu_item_paint(ui, resp.rect, lucide::GLOBE, "Dịch tin nhắn", pal.text_primary);
+                                menu_item_paint(
+                                    ui,
+                                    resp.rect,
+                                    lucide::GLOBE,
+                                    translate_label,
+                                    pal.text_primary,
+                                );
                             }
                             ui.painter().text(
                                 Pos2::new(resp.rect.right() - 12.0, resp.rect.center().y),
@@ -6262,9 +7349,9 @@ pub(super) fn bubble_context_menu(
                     }
 
                     let pin_label = if msg.is_pinned {
-                        "Bỏ ghim tin nhắn"
+                        mt("Bỏ ghim tin nhắn", "Unpin message")
                     } else {
-                        "Ghim tin nhắn"
+                        mt("Ghim tin nhắn", "Pin message")
                     };
                     if menu_item(ui, lucide::PIN, pin_label, pal.text_primary).clicked() {
                         action = Some(BubbleAction::TogglePin);
@@ -6272,9 +7359,9 @@ pub(super) fn bubble_context_menu(
                     }
 
                     let star_label = if msg.is_starred {
-                        "Bỏ lưu tin nhắn"
+                        mt("Bỏ lưu tin nhắn", "Unsave message")
                     } else {
-                        "Lưu tin nhắn"
+                        mt("Lưu tin nhắn", "Save message")
                     };
                     if menu_item(ui, lucide::STAR, star_label, pal.text_primary).clicked() {
                         action = Some(BubbleAction::ToggleStar);
@@ -6282,16 +7369,26 @@ pub(super) fn bubble_context_menu(
                     }
 
                     if !vanished
-                        && menu_item(ui, lucide::BELL, "Nhắc tôi về tin này", pal.text_primary)
-                            .clicked()
+                        && menu_item(
+                            ui,
+                            lucide::BELL,
+                            mt("Nhắc tôi về tin này", "Remind me about this"),
+                            pal.text_primary,
+                        )
+                        .clicked()
                     {
                         action = Some(BubbleAction::RemindMessage);
                         close_menu = true;
                     }
 
                     if !vanished
-                        && menu_item(ui, lucide::BELL, "Hẹn giờ / Nhắc hẹn", pal.text_primary)
-                            .clicked()
+                        && menu_item(
+                            ui,
+                            lucide::BELL,
+                            mt("Hẹn giờ / Nhắc hẹn", "Schedule / Reminder"),
+                            pal.text_primary,
+                        )
+                        .clicked()
                     {
                         action = Some(BubbleAction::ScheduleReminder);
                         close_menu = true;
@@ -6299,8 +7396,13 @@ pub(super) fn bubble_context_menu(
 
                     if !vanished && is_zalo_photo_message(msg) {
                         if let Some(thumb_url) = photo_primary_url(msg) {
-                            if menu_item(ui, lucide::SEARCH, "Xem ảnh phóng to", pal.text_primary)
-                                .clicked()
+                            if menu_item(
+                                ui,
+                                lucide::SEARCH,
+                                mt("Xem ảnh phóng to", "View full photo"),
+                                pal.text_primary,
+                            )
+                            .clicked()
                             {
                                 action = Some(BubbleAction::OpenImagePopup {
                                     tex_key: crate::gui::thumb_cache_key(thumb_url),
@@ -6317,9 +7419,9 @@ pub(super) fn bubble_context_menu(
                                                 && !t.starts_with("http://")
                                                 && !t.starts_with("https://")
                                         })
-                                        .unwrap_or_else(|| "Hình ảnh".to_string()),
+                                        .unwrap_or_else(|| mt("Hình ảnh", "Image").to_string()),
                                     sender: if msg.is_outgoing {
-                                        "Bạn".to_string()
+                                        mt("Bạn", "You").to_string()
                                     } else {
                                         msg.sender.clone()
                                     },
@@ -6327,8 +7429,13 @@ pub(super) fn bubble_context_menu(
                                 });
                                 close_menu = true;
                             }
-                            if menu_item(ui, lucide::DOWNLOAD, "Tải ảnh về máy", pal.text_primary)
-                                .clicked()
+                            if menu_item(
+                                ui,
+                                lucide::DOWNLOAD,
+                                mt("Tải ảnh về máy", "Download photo"),
+                                pal.text_primary,
+                            )
+                            .clicked()
                             {
                                 action = Some(BubbleAction::SaveMedia {
                                     url: msg
@@ -6343,54 +7450,71 @@ pub(super) fn bubble_context_menu(
                         }
                     }
 
-                    // 7. Nếu là file / video / voice: Lưu tập tin (+ Nghe thoại cho voice)
                     if !vanished && is_zalo_file_or_video_message(msg) {
-                        if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                            let resolved_name = crate::chat::resolve_attachment_file_name(
-                                msg.link_title.as_deref(),
-                                msg.text.trim(),
-                                url,
-                            );
+                        let url_opt = msg.link_url.as_deref().filter(|u| !u.is_empty());
+                        let url_str = url_opt.unwrap_or_default();
+                        let resolved_name = crate::chat::resolve_attachment_file_name(
+                            msg.link_title.as_deref(),
+                            msg.text.trim(),
+                            url_str,
+                        );
+                        let local_file = resolve_local_attachment_file(msg, &resolved_name);
+                        if url_opt.is_some() || local_file.is_some() {
+                            let save_verb = mt("Lưu", "Save");
                             let label = if resolved_name.chars().count() > 18 {
-                                format!("Lưu \"{}…\"", truncate_chars(&resolved_name, 16))
+                                format!("{save_verb} \"{}…\"", truncate_chars(&resolved_name, 16))
                             } else {
-                                format!("Lưu \"{resolved_name}\"")
+                                format!("{save_verb} \"{resolved_name}\"")
                             };
-                            if matches!(
-                                classify_attachment(msg),
-                                Some(AttachmentKind::Voice | AttachmentKind::Audio)
-                            ) && menu_item(ui, lucide::MIC, "Nghe tin nhắn thoại", pal.text_primary)
+                            if let Some(url) = url_opt {
+                                if matches!(
+                                    classify_attachment(msg),
+                                    Some(AttachmentKind::Voice | AttachmentKind::Audio)
+                                ) && menu_item(
+                                    ui,
+                                    lucide::MIC,
+                                    mt("Nghe tin nhắn thoại", "Play voice message"),
+                                    pal.text_primary,
+                                )
                                 .clicked()
-                            {
-                                action = Some(BubbleAction::PlayVoice {
-                                    url: url.to_string(),
-                                    file_name: resolved_name.clone(),
-                                    msg_id: msg.id.clone(),
-                                });
-                                close_menu = true;
+                                {
+                                    action = Some(BubbleAction::PlayVoice {
+                                        url: url.to_string(),
+                                        file_name: resolved_name.clone(),
+                                        msg_id: msg.id.clone(),
+                                    });
+                                    close_menu = true;
+                                }
                             }
-                            // Photos and videos go to the OS Downloads folder; other files keep
-                            // the configurable per-account download folder.
                             let is_media = matches!(
                                 classify_attachment(msg),
                                 Some(AttachmentKind::Image | AttachmentKind::Video)
                             );
                             if is_media {
-                                if menu_item(ui, lucide::DOWNLOAD, "Tải về máy", pal.text_primary)
+                                if let Some(url) = url_opt {
+                                    if menu_item(
+                                        ui,
+                                        lucide::DOWNLOAD,
+                                        mt("Tải về máy", "Download"),
+                                        pal.text_primary,
+                                    )
                                     .clicked()
-                                {
-                                    action = Some(BubbleAction::SaveMedia {
-                                        url: url.to_string(),
-                                        file_name: resolved_name,
-                                    });
-                                    close_menu = true;
+                                    {
+                                        action = Some(BubbleAction::SaveMedia {
+                                            url: url.to_string(),
+                                            file_name: resolved_name,
+                                        });
+                                        close_menu = true;
+                                    }
                                 }
                             } else if menu_item(ui, lucide::PAPERCLIP, &label, pal.text_primary)
                                 .clicked()
                             {
                                 action = Some(BubbleAction::DownloadFile {
-                                    url: url.to_string(),
+                                    msg_id: msg.id.clone(),
+                                    url: url_str.to_string(),
                                     file_name: resolved_name,
+                                    local_path: local_file.map(|p| p.display().to_string()),
                                 });
                                 close_menu = true;
                             }
@@ -6402,7 +7526,8 @@ pub(super) fn bubble_context_menu(
                     // recall + gửi mới (hạn chế: bên kia thấy thu hồi + tin mới).
                     {
                         if crate::chat::can_edit_message(msg, now_ms)
-                            && menu_item(ui, lucide::SLIDERS, "Sửa", pal.text_primary).clicked()
+                            && menu_item(ui, lucide::SLIDERS, mt("Sửa", "Edit"), pal.text_primary)
+                                .clicked()
                         {
                             action = Some(BubbleAction::EditMessage);
                             close_menu = true;
@@ -6412,7 +7537,7 @@ pub(super) fn bubble_context_menu(
                             && menu_item(
                                 ui,
                                 "🕘",
-                                "Xem lịch sử sửa",
+                                mt("Xem lịch sử sửa", "View edit history"),
                                 pal.text_primary,
                             )
                             .clicked()
@@ -6428,8 +7553,13 @@ pub(super) fn bubble_context_menu(
                         && msg.text.trim() != "[Tin nhắn đã thu hồi]"
                         && !msg.text.starts_with("[Đã thu hồi]")
                     {
-                        if menu_item(ui, lucide::BAN, "Thu hồi", Color32::from_rgb(249, 115, 22))
-                            .clicked()
+                        if menu_item(
+                            ui,
+                            lucide::BAN,
+                            mt("Thu hồi", "Recall"),
+                            Color32::from_rgb(249, 115, 22),
+                        )
+                        .clicked()
                         {
                             action = Some(BubbleAction::RecallForEveryone);
                             close_menu = true;
@@ -6439,7 +7569,7 @@ pub(super) fn bubble_context_menu(
                     if menu_item(
                         ui,
                         lucide::TRASH_2,
-                        "Xóa chỉ ở phía tôi",
+                        mt("Xóa chỉ ở phía tôi", "Delete for me"),
                         Color32::from_rgb(239, 68, 68),
                     )
                     .clicked()
@@ -6523,20 +7653,20 @@ pub(super) fn bubble_context_menu(
                             ui.set_width(FLY_W);
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
                             ui.label(
-                                RichText::new("Dịch từ ngôn ngữ")
+                                RichText::new(mt("Dịch từ ngôn ngữ", "Translate from"))
                                     .size(11.5)
                                     .color(pal.text_muted),
                             );
                             for (code, label) in [
-                                ("auto", "Tự động nhận diện"),
-                                ("en", "Tiếng Anh"),
-                                ("zh", "Tiếng Trung"),
-                                ("ja", "Tiếng Nhật"),
-                                ("ko", "Tiếng Hàn"),
-                                ("fr", "Tiếng Pháp"),
-                                ("es", "Tây Ban Nha"),
-                                ("de", "Tiếng Đức"),
-                                ("ru", "Tiếng Nga"),
+                                ("auto", mt("Tự động nhận diện", "Auto-detect")),
+                                ("en", mt("Tiếng Anh", "English")),
+                                ("zh", mt("Tiếng Trung", "Chinese")),
+                                ("ja", mt("Tiếng Nhật", "Japanese")),
+                                ("ko", mt("Tiếng Hàn", "Korean")),
+                                ("fr", mt("Tiếng Pháp", "French")),
+                                ("es", mt("Tây Ban Nha", "Spanish")),
+                                ("de", mt("Tiếng Đức", "German")),
+                                ("ru", mt("Tiếng Nga", "Russian")),
                             ] {
                                 if menu_text_item(ui, label, pal.text_primary).clicked() {
                                     action = Some(BubbleAction::TranslateFrom(code));
@@ -6652,7 +7782,15 @@ pub(super) fn resolve_quote_view(
         }
     }
 
-    let final_text = text?;
+    let mut final_text = text?;
+    if crate::chat::is_device_local_image_uri(final_text.trim()) {
+        final_text = "[Hình ảnh]".to_string();
+    } else {
+        let converted = crate::chat::text_emoticons_to_emoji(&final_text);
+        if let std::borrow::Cow::Owned(s) = converted {
+            final_text = s;
+        }
+    }
     let is_recalled_quote = matches!(
         final_text.trim(),
         "[Tin nhắn đã thu hồi]" | "[Tin nhắn đã bị xóa]" | "[Tin nhắn đã tự xóa]"
@@ -6709,6 +7847,7 @@ pub(super) fn resolve_quote_view(
             || sticker_key_url.is_some()
             || is_video
             || final_text.starts_with("[Hình ảnh]")
+            || final_text.starts_with("[Photo]")
             || final_text.starts_with("[Ảnh]")
             || final_text.starts_with("[Video]")
             || final_text.starts_with("[Nhãn dán]"));
@@ -6723,9 +7862,8 @@ pub(super) fn resolve_quote_view(
     })
 }
 
-/// Quoted-message block shown at the top of a reply bubble.
-
-/// Quoted-message block with optional thumbnail fetching and `ResourceLru` protection.
+/// Quoted-message block shown at the top of a reply bubble,
+/// with optional thumbnail fetching and `ResourceLru` protection.
 pub(super) fn render_quote_block_with_media(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -6844,11 +7982,12 @@ pub(super) fn render_quote_block_with_media(
                         .reply_to_sender
                         .as_deref()
                         .filter(|sn| !sn.is_empty() && !sn.chars().all(|c| c.is_ascii_digit()))
-                        .unwrap_or("Tin nhắn trích dẫn");
+                        .unwrap_or_else(|| mt("Tin nhắn trích dẫn", "Quoted message"));
                     ui.label(RichText::new(who).color(bar_col).size(11.5).strong());
+                    let q_disp = localize_placeholder_display(&qv.text, ui_en());
                     ui.add(
                         egui::Label::new(
-                            RichText::new(truncate_chars(&qv.text, 84))
+                            RichText::new(truncate_chars(&q_disp, 84))
                                 .color(meta_col)
                                 .size(12.0),
                         )
@@ -6865,10 +8004,64 @@ pub(super) fn render_quote_block_with_media(
     );
     let clicked = response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Đi tới tin nhắn gốc đã tải")
+        .on_hover_text(mt(
+            "Đi tới tin nhắn gốc đã tải",
+            "Jump to original message",
+        ))
         .clicked();
     ui.add_space(5.0);
     clicked.then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
+}
+
+fn top_non_tooltip_layer_at(ctx: &egui::Context, pos: Pos2) -> Option<egui::LayerId> {
+    let fast = ctx.layer_id_at(pos)?;
+    if fast.order != egui::Order::Tooltip {
+        return Some(fast);
+    }
+    let candidates: Vec<egui::LayerId> = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|l| l.order != egui::Order::Tooltip && m.areas().is_visible(l))
+            .collect()
+    });
+    candidates.into_iter().rev().find(|l| {
+        egui::AreaState::load(ctx, l.id)
+            .is_some_and(|st| st.interactable && st.rect().contains(pos))
+    })
+}
+
+fn point_in_reaction_hover_zone(bubble_rect: Rect, bar_rect: Rect, p: Pos2) -> bool {
+    if bubble_rect.expand2(Vec2::new(6.0, 2.5)).contains(p)
+        || bar_rect.expand2(Vec2::new(8.0, 6.0)).contains(p)
+    {
+        return true;
+    }
+    if bar_rect.right() <= bubble_rect.left() {
+        Rect::from_min_max(
+            Pos2::new(bar_rect.right() - 2.0, bar_rect.top() - 4.0),
+            Pos2::new(bubble_rect.left() + 2.0, bar_rect.bottom() + 4.0),
+        )
+        .contains(p)
+    } else if bar_rect.left() >= bubble_rect.right() {
+        Rect::from_min_max(
+            Pos2::new(bubble_rect.right() - 2.0, bar_rect.top() - 4.0),
+            Pos2::new(bar_rect.left() + 2.0, bar_rect.bottom() + 4.0),
+        )
+        .contains(p)
+    } else if bar_rect.bottom() <= bubble_rect.top() {
+        Rect::from_min_max(
+            Pos2::new(bar_rect.left() - 6.0, bar_rect.bottom() - 2.0),
+            Pos2::new(bar_rect.right() + 6.0, bubble_rect.top() + 2.0),
+        )
+        .contains(p)
+    } else if bar_rect.top() >= bubble_rect.bottom() {
+        Rect::from_min_max(
+            Pos2::new(bar_rect.left() - 6.0, bubble_rect.bottom() - 2.0),
+            Pos2::new(bar_rect.right() + 6.0, bar_rect.top() + 2.0),
+        )
+        .contains(p)
+    } else {
+        false
+    }
 }
 
 pub(super) fn render_hover_reaction_bar(
@@ -6886,7 +8079,6 @@ pub(super) fn render_hover_reaction_bar(
         .ctx()
         .data(|d| d.get_temp::<bool>(Id::new("chat_overlay_modal_open")))
         .unwrap_or(false);
-    // Suppress hover bar if any context menu is open
     let ctx_menu_open: bool = ui.ctx().data(|d| {
         d.get_temp::<(String, Pos2, usize)>(Id::new("active_bubble_context_menu"))
             .is_some()
@@ -6904,7 +8096,6 @@ pub(super) fn render_hover_reaction_bar(
 
     let clip_right = ui.clip_rect().right();
     let clip_left = ui.clip_rect().left();
-    // Place compact 3-button action pill beside the bubble (Zalo Desktop style); fall back above/below.
     let lo = clip_left + 8.0;
     let hi = (clip_right - bar_w - 8.0).max(lo);
     let side_gap = 6.0_f32;
@@ -6930,7 +8121,7 @@ pub(super) fn render_hover_reaction_bar(
             let desired_x = (bubble_rect.right() - bar_w).max(bubble_rect.left());
             desired_x.clamp(lo, hi)
         };
-        let fy = if bubble_rect.top() >= bar_h + 6.0 {
+        let fy = if bubble_rect.top() >= ui.clip_rect().top() + bar_h + 6.0 {
             bubble_rect.top() - bar_h - 4.0
         } else {
             bubble_rect.bottom() + 4.0
@@ -6939,37 +8130,36 @@ pub(super) fn render_hover_reaction_bar(
     };
 
     let bar_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_w, bar_h));
-    // The unified hover zone covers both the message bubble and the floating bar + 10px buffer
-    let hover_zone = bubble_rect.union(bar_rect).expand2(Vec2::new(10.0, 10.0));
 
-    let msg_key = format!("{}_{}", msg.id, msg.ts);
+    let msg_key = format!("{}_{}_{}", msg.id, msg.ts, idx);
     let bar_area_id = Id::new(("hover_reaction_bar", idx, msg.ts, &msg.id));
     let bar_layer_id = egui::LayerId::new(egui::Order::Foreground, bar_area_id);
 
     let pointer_pos = ui
         .ctx()
         .input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
-    let top_layer = pointer_pos.and_then(|p| ui.ctx().layer_id_at(p));
+    let top_layer = pointer_pos.and_then(|p| top_non_tooltip_layer_at(ui.ctx(), p));
     let pointer_hits_chat = top_layer.is_none_or(|l| l == ui.layer_id());
     let pointer_hits_chat_or_bar =
         top_layer.is_none_or(|l| l == ui.layer_id() || l == bar_layer_id);
-    let in_hover_zone =
-        pointer_hits_chat_or_bar && pointer_pos.is_some_and(|p| hover_zone.contains(p));
+    let in_hover_zone = pointer_hits_chat_or_bar
+        && pointer_pos.is_some_and(|p| point_in_reaction_hover_zone(bubble_rect, bar_rect, p));
+    let bubble_hit_rect = bubble_rect.expand2(Vec2::new(4.0, 2.0));
     let in_bubble = pointer_hits_chat
-        && pointer_pos.is_some_and(|p| bubble_rect.expand2(Vec2::new(4.0, 4.0)).contains(p));
+        && pointer_pos.is_some_and(|p| bubble_hit_rect.contains(p));
 
-    // Active hover state: (message key, bar rect, frame it was last shown). The bar floats over the
-    // previous message, so without the rect a neighbour's bubble under the bar stole the hover and
-    // the bar vanished as soon as the pointer reached it.
     let frame_now = ui.ctx().cumulative_pass_nr();
     let active_state: Option<(String, Rect, u64)> = ui.ctx().data(|d| d.get_temp(hover_state_id));
     let active_key: Option<String> = ui.ctx().data(|d| d.get_temp(hover_id));
 
+    let claimed_this_frame = active_state
+        .as_ref()
+        .is_some_and(|(key, _, seen)| *seen == frame_now && key != &msg_key);
     let pointer_on_other_bar = match (&active_state, pointer_pos) {
         (Some((key, rect, seen)), Some(p)) => {
             key != &msg_key
                 && frame_now.saturating_sub(*seen) <= 2
-                && rect.expand2(Vec2::new(10.0, 10.0)).contains(p)
+                && rect.expand2(Vec2::new(8.0, 6.0)).contains(p)
         }
         _ => false,
     };
@@ -6984,7 +8174,7 @@ pub(super) fn render_hover_reaction_bar(
             });
             false
         }
-    } else if in_bubble && !pointer_on_other_bar {
+    } else if in_bubble && !claimed_this_frame && !pointer_on_other_bar {
         ui.ctx()
             .data_mut(|d| d.insert_temp(hover_id, msg_key.clone()));
         true
@@ -7034,7 +8224,7 @@ pub(super) fn render_hover_reaction_bar(
                         if let Some(tex) = emoji_textures.get("heart") {
                             let icon = Rect::from_center_size(
                                 h_rect.center(),
-                                Vec2::splat(if h_resp.hovered() { 16.0 } else { 14.0 }),
+                                Vec2::splat(15.0),
                             );
                             ui.painter().image(
                                 tex.id(),
@@ -7053,7 +8243,10 @@ pub(super) fn render_hover_reaction_bar(
                         }
                         if h_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Thả tim · chuột phải vào tin để chọn cảm xúc khác")
+                            .on_hover_text(mt(
+                                "Thả tim · chuột phải vào tin để chọn cảm xúc khác",
+                                "React with heart · right-click message for more reactions",
+                            ))
                             .clicked()
                         {
                             action = Some(BubbleAction::React("❤️"));
@@ -7073,7 +8266,7 @@ pub(super) fn render_hover_reaction_bar(
                         );
                         if r_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Trả lời")
+                            .on_hover_text(mt("Trả lời", "Reply"))
                             .clicked()
                         {
                             action = Some(BubbleAction::Reply);
@@ -7093,7 +8286,7 @@ pub(super) fn render_hover_reaction_bar(
                         );
                         if f_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Chia sẻ")
+                            .on_hover_text(mt("Chia sẻ", "Forward"))
                             .clicked()
                         {
                             action = Some(BubbleAction::Forward);
@@ -7118,7 +8311,7 @@ pub(super) fn render_hover_reaction_bar(
                         let menu_anchor = m_rect.left_bottom();
                         if m_resp
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Thêm tùy chọn")
+                            .on_hover_text(mt("Thêm tùy chọn", "More options"))
                             .clicked()
                         {
                             let current_time = ui.ctx().input(|i| i.time);
@@ -7195,7 +8388,7 @@ pub(super) fn render_reactions(
                         .selectable(false)
                         .wrap_mode(egui::TextWrapMode::Extend),
                     )
-                    .on_hover_text("Tin nhắn đã đánh dấu");
+                    .on_hover_text(mt("Tin nhắn đã đánh dấu", "Starred message"));
                 });
         }
 
@@ -7517,5 +8710,969 @@ mod preview_tests {
             !texts.iter().any(|t| t.contains("4 MB)")),
             "must not leak truncated size as extension, got {texts:?}"
         );
+    }
+
+    #[test]
+    fn normalize_external_http_url_accepts_http_and_safe_domains_only() {
+        assert_eq!(
+            normalize_external_http_url("  https://zalo.me/abc?x=1#y  "),
+            Ok("https://zalo.me/abc?x=1#y".to_string())
+        );
+        assert_eq!(
+            normalize_external_http_url("HTTP://example.com:8080/path"),
+            Ok("http://example.com:8080/path".to_string())
+        );
+        assert_eq!(
+            normalize_external_http_url("www.example.com/a/b"),
+            Ok("https://www.example.com/a/b".to_string())
+        );
+        assert_eq!(
+            normalize_external_http_url("example.com:8443/path"),
+            Ok("https://example.com:8443/path".to_string())
+        );
+        assert_eq!(
+            normalize_external_http_url("en.wikipedia.org/wiki/Portal:Contents"),
+            Ok("https://en.wikipedia.org/wiki/Portal:Contents".to_string())
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///C:/Windows/System32/calc.exe",
+            "file://server/share/payload.exe",
+            r"C:\Windows\System32\calc.exe",
+            "C:/Windows/calc.exe",
+            "D:calc.exe",
+            r"\\server\share\file.exe",
+            "/etc/passwd",
+            "//server/share/file",
+            "javascript:alert(1.0)",
+            "vbscript:foo.bar",
+            "data:text/html,1.0",
+            "mailto:user@example.com",
+            "user@example.com",
+            "https:///etc/passwd",
+            r"https://\evil\share",
+            "https://example.com\ncalc",
+            "https://example .com/foo",
+            "foo/bar.com",
+            ".hidden",
+            "example.com:99999/foo",
+            "evil.scheme:payload",
+        ] {
+            assert!(
+                normalize_external_http_url(rejected).is_err(),
+                "expected rejection for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_local_media_file_rejects_unc_missing_and_executables() {
+        let base = std::env::temp_dir().join(format!(
+            "ctdozlite_media_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+
+        let good_mp4 = base.join("clip.mp4");
+        assert!(std::fs::write(&good_mp4, b"mp4").is_ok());
+        assert!(validate_local_media_file(&good_mp4).is_ok());
+
+        let no_ext = base.join("clip");
+        assert!(std::fs::write(&no_ext, b"raw").is_ok());
+        assert!(validate_local_media_file(&no_ext).is_err());
+
+        for ext in [
+            "exe", "EXE", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta",
+            "scr", "msi", "msp", "com", "pif", "lnk", "url", "scf", "jar", "cpl", "reg", "dll",
+            "inf", "chm",
+        ] {
+            let bad = base.join(format!("payload.{ext}"));
+            assert!(std::fs::write(&bad, b"x").is_ok());
+            assert!(
+                validate_local_media_file(&bad).is_err(),
+                "expected extension .{ext} to be rejected"
+            );
+        }
+
+        assert!(validate_local_media_file(std::path::Path::new("")).is_err());
+        assert!(validate_local_media_file(std::path::Path::new(r"\\server\share\v.mp4")).is_err());
+        assert!(validate_local_media_file(std::path::Path::new("//server/share/v.mp4")).is_err());
+        assert!(
+            validate_local_media_file(std::path::Path::new(r"\\?\UNC\server\share\v.mp4")).is_err()
+        );
+        assert!(validate_local_media_file(std::path::Path::new("bad\0path.mp4")).is_err());
+        assert!(validate_local_media_file(&base).is_err());
+        assert!(validate_local_media_file(&base.join("missing.mp4")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_markdown_inline_rich_ignores_non_http_links_with_mentions() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let mut mention_hit = None;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                mention_hit = render_markdown_inline_rich_opts(
+                    ui,
+                    "@Alice [calc](file:///C:/Windows/System32/calc.exe) [xss](javascript:alert(1.0))",
+                    14.0,
+                    Color32::WHITE,
+                    &palette,
+                    true,
+                );
+            });
+        });
+        assert!(mention_hit.is_none());
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("calc")));
+        assert!(texts.iter().any(|t| t.contains("xss")));
+    }
+
+    #[test]
+    fn english_file_prefix_and_sent_local_pdf_render_and_open_like_zalo() {
+        let legacy_msg = ChatMessage {
+            id: "en-file-1".to_string(),
+            text: "[File] CSE_Research_Group.pdf".to_string(),
+            kind: crate::message_model::MessageKind::Text,
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&legacy_msg), Some(AttachmentKind::Pdf)));
+        let legacy_name = crate::chat::resolve_attachment_file_name(
+            legacy_msg.link_title.as_deref(),
+            &legacy_msg.text,
+            "",
+        );
+        assert_eq!(legacy_name, "CSE_Research_Group.pdf");
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let legacy_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_doc_card(
+                    ui,
+                    &legacy_msg,
+                    AttachmentKind::Pdf,
+                    &legacy_name,
+                    Color32::WHITE,
+                    &palette,
+                    None,
+                    false,
+                    None,
+                );
+            });
+        });
+        let legacy_texts: Vec<String> = legacy_out
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            legacy_texts.iter().any(|t| t == "CSE_Research_Group.pdf"),
+            "expected clean filename, got {legacy_texts:?}"
+        );
+        assert!(
+            legacy_texts
+                .iter()
+                .any(|t| t == "Tài liệu PDF · PDF · Chưa có trên máy"),
+            "expected PDF metadata with missing-url status, got {legacy_texts:?}"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "ctdozlite_doc_card_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let local_pdf = base.join("CSE_Research_Group.pdf");
+        std::fs::write(&local_pdf, b"%PDF-1.4\n").expect("write temp pdf");
+
+        let sent_msg = ChatMessage {
+            id: "sent-file-1".to_string(),
+            text: "[Tập tin] CSE_Research_Group.pdf".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/renewMedia?id=1".to_string()),
+            link_title: Some("CSE_Research_Group.pdf".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            file_size: Some(2048),
+            local_path: Some(local_pdf.display().to_string()),
+            ..Default::default()
+        };
+
+        let render_sent = |events| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_doc_card(
+                            ui,
+                            &sent_msg,
+                            AttachmentKind::Pdf,
+                            "CSE_Research_Group.pdf",
+                            Color32::WHITE,
+                            &palette,
+                            None,
+                            false,
+                            None,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+
+        let (sent_out, _) = render_sent(vec![]);
+        let sent_texts: Vec<String> = sent_out
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sent_texts
+                .iter()
+                .any(|t| t == "Tài liệu PDF · PDF · 2.0 KB · Đã có trên máy"),
+            "expected local size and cached status, got {sent_texts:?}"
+        );
+        assert!(
+            sent_texts.iter().any(|t| t == "Mở thư mục"),
+            "expected reveal-folder button when local file exists, got {sent_texts:?}"
+        );
+
+        let open_pos = sent_out
+            .shapes
+            .iter()
+            .find_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == "Mở" => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("Open button text");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: open_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, clicked_action) = render_sent(vec![
+            egui::Event::PointerMoved(open_pos),
+            click(true),
+            click(false),
+        ]);
+        assert!(
+            matches!(
+                clicked_action,
+                Some(BubbleAction::OpenFile {
+                    ref msg_id,
+                    ref file_name,
+                    local_path: Some(_),
+                    ..
+                }) if msg_id == "sent-file-1" && file_name == "CSE_Research_Group.pdf"
+            ),
+            "expected OpenFile action with local_path, got {clicked_action:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn english_photo_prefix_with_caption_and_non_allowlisted_url_renders_like_zalo() {
+        let caption = "Mình coi lại thì thấy có một số bạn có group seminar và group project khác nhau.";
+        let msg = ChatMessage {
+            id: "en-photo-1".to_string(),
+            text: format!("[Photo] @All {caption}"),
+            kind: crate::message_model::MessageKind::Photo,
+            link_url: Some("https://f48-zpc.zdn.vn/renewMedia?p=abc123".to_string()),
+            link_thumb: Some("https://f48-zpc.zdn.vn/thumb_img?p=abc123".to_string()),
+            link_src: Some("Hình ảnh Zalo".to_string()),
+            ..Default::default()
+        };
+
+        assert!(!is_zalo_file_or_video_message(&msg));
+        assert!(is_zalo_photo_message(&msg));
+        assert_eq!(
+            photo_primary_url(&msg),
+            Some("https://f48-zpc.zdn.vn/thumb_img?p=abc123")
+        );
+        assert_eq!(
+            extract_photo_user_caption(&msg),
+            Some(format!("@All {caption}").as_str())
+        );
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let sticker_textures = HashMap::new();
+        let mut loading_stickers = HashSet::new();
+        let emoji_textures = HashMap::new();
+        let failed_stickers = HashMap::new();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_message_body(
+                    ui,
+                    &msg,
+                    "Seminar Group",
+                    &palette,
+                    false,
+                    360.0,
+                    &sticker_textures,
+                    &mut loading_stickers,
+                    &emoji_textures,
+                    &[],
+                    &failed_stickers,
+                    None,
+                    false,
+                    None,
+                    MdOptions::default(),
+                );
+            });
+        });
+
+        let expected_key = crate::gui::thumb_cache_key("https://f48-zpc.zdn.vn/thumb_img?p=abc123");
+        assert!(
+            loading_stickers.contains(&expected_key),
+            "expected photo thumb fetch to be queued, got {loading_stickers:?}"
+        );
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("[Photo]")),
+            "rendered photo caption must strip [Photo] prefix, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("@All")),
+            "expected mention inside caption, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn urlless_photo_stub_renders_zalo_placeholder_and_emits_hydrate_on_click() {
+        let msg = ChatMessage {
+            id: "photo-stub-1".to_string(),
+            text: "[Photo] @All Mình coi lại thì thấy có một số bạn...".to_string(),
+            kind: crate::message_model::MessageKind::Text,
+            ..Default::default()
+        };
+
+        assert!(is_zalo_photo_message(&msg));
+        let failed_stickers = HashMap::new();
+        assert!(photo_effective_url(&msg, &failed_stickers).is_none());
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let sticker_textures = HashMap::new();
+        let emoji_textures = HashMap::new();
+        let render = |events| {
+            let mut loading = HashSet::new();
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_message_body(
+                            ui,
+                            &msg,
+                            "Seminar Group",
+                            &palette,
+                            false,
+                            360.0,
+                            &sticker_textures,
+                            &mut loading,
+                            &emoji_textures,
+                            &[],
+                            &failed_stickers,
+                            None,
+                            false,
+                            None,
+                            MdOptions::default(),
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+
+        let (initial, _) = render(vec![]);
+        let texts: Vec<String> = initial
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Hình ảnh chưa đồng bộ từ Zalo"),
+            "expected Zalo placeholder box, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("@All")),
+            "expected @All caption below placeholder, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("[Photo]")),
+            "must never leak raw [Photo] prefix, got {texts:?}"
+        );
+
+        let expected_cta = format!("{} Nhấn để tải ảnh từ máy chủ", crate::gui::lucide::REFRESH);
+        let retry_pos = initial
+            .shapes
+            .iter()
+            .find_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == expected_cta => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("hydrate button text");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: retry_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action) = render(vec![
+            egui::Event::PointerMoved(retry_pos),
+            click(true),
+            click(false),
+        ]);
+        assert!(
+            matches!(action, Some(BubbleAction::HydrateThreadHistory)),
+            "expected HydrateThreadHistory action, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn parse_inline_md_runs_for_message_resolves_mentions_after_photo_prefix_strip() {
+        let mut msg = ChatMessage {
+            id: "mention-photo-1".to_string(),
+            text: "[Photo] @All Mình coi lại".to_string(),
+            kind: crate::message_model::MessageKind::Photo,
+            ..Default::default()
+        };
+        msg.wire_ref.fields.insert(
+            "mentions".into(),
+            serde_json::json!([{"uid": "-1", "pos": 0, "len": 4}]),
+        );
+        let cap = extract_photo_user_caption(&msg).expect("stripped caption");
+        assert_eq!(cap, "@All Mình coi lại");
+        let runs = parse_inline_md_runs_for_message(&msg, cap, true);
+        assert!(
+            runs.iter().any(|r| matches!(r, InlineMdRun::Mention(m) if m == "@All")),
+            "expected @All mention run, got {runs:?}"
+        );
+    }
+
+    #[test]
+    fn local_attachment_cache_observes_invalidation_and_file_changes() {
+        let dir = std::env::temp_dir().join(format!("ctdozlite_att_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.bin");
+
+        let msg = ChatMessage {
+            id: "att-cache-test".to_string(),
+            local_path: Some(file.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        set_ui_frame_time(10.0);
+        invalidate_local_attachment_cache();
+        assert!(!cached_file_is_nonempty(&file));
+        assert!(resolve_local_attachment_file(&msg, "sample.bin").is_none());
+
+        std::fs::write(&file, b"hello").unwrap();
+        set_ui_frame_time(10.5);
+        assert!(!cached_file_is_nonempty(&file));
+        invalidate_local_attachment_cache();
+        assert!(cached_file_is_nonempty(&file));
+        assert_eq!(resolve_local_attachment_file(&msg, "sample.bin"), Some(file));
+
+        set_ui_frame_time(0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_missing_urls_renders_clickable_hydrate_tiles_with_caption() {
+        let m1 = ChatMessage {
+            id: "50010".to_string(),
+            text: "content://media/external/images/media/1000004975".to_string(),
+            is_outgoing: true,
+            ts: 1_700_000_001_000,
+            ..Default::default()
+        };
+        let m2 = ChatMessage {
+            id: "50011".to_string(),
+            text: "Mn đóng tiền điện nước tháng 11 nha".to_string(),
+            kind: crate::message_model::MessageKind::Photo,
+            link_src: Some("Hình ảnh Zalo".to_string()),
+            is_outgoing: true,
+            ts: 1_700_000_002_000,
+            ..Default::default()
+        };
+        assert!(is_zalo_photo_message(&m1));
+        assert!(extract_photo_user_caption(&m1).is_none());
+        assert_eq!(
+            extract_photo_user_caption(&m2),
+            Some("Mn đóng tiền điện nước tháng 11 nha")
+        );
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let sticker_textures = HashMap::new();
+        let emoji_textures = HashMap::new();
+        let failed_stickers = HashMap::new();
+        let album = vec![(0usize, &m1), (1usize, &m2)];
+        let render = |events| {
+            let mut loading = HashSet::new();
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_message_body(
+                            ui,
+                            &m1,
+                            "Roommates",
+                            &palette,
+                            true,
+                            360.0,
+                            &sticker_textures,
+                            &mut loading,
+                            &emoji_textures,
+                            &album,
+                            &failed_stickers,
+                            None,
+                            false,
+                            None,
+                            MdOptions::default(),
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+
+        let (initial, _) = render(vec![]);
+        let texts: Vec<String> = initial
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        let expected_tile_cta = format!("{} Tải ảnh", crate::gui::lucide::REFRESH);
+        let tile_positions: Vec<egui::Pos2> = initial
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == expected_tile_cta => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tile_positions.len(), 2, "expected 2 album placeholder tiles, got {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Mn đóng tiền điện nước tháng 11 nha")),
+            "expected album caption, got {texts:?}"
+        );
+
+        let hit = tile_positions[0];
+        let click = |pressed| egui::Event::PointerButton {
+            pos: hit,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action) = render(vec![
+            egui::Event::PointerMoved(hit),
+            click(true),
+            click(false),
+        ]);
+        assert!(
+            matches!(action, Some(BubbleAction::HydrateThreadHistory)),
+            "expected HydrateThreadHistory action on placeholder tile click, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn cursor_move_zero_widget_expansion_and_tooltip_safe_reaction_bar() {
+        for pal in [ThemePalette::dark(), ThemePalette::light()] {
+            let ctx = egui::Context::default();
+            pal.apply_to_ctx_with_anim(&ctx, true, 1.0);
+            let style = ctx.style();
+            for w in [
+                style.visuals.widgets.noninteractive,
+                style.visuals.widgets.inactive,
+                style.visuals.widgets.hovered,
+                style.visuals.widgets.active,
+                style.visuals.widgets.open,
+            ] {
+                assert_eq!(w.expansion, 0.0);
+                assert_eq!(w.bg_stroke.width, 1.0);
+                assert_eq!(w.fg_stroke.width, 1.0);
+            }
+        }
+
+        let pal = ThemePalette::dark();
+        let emoji_textures = HashMap::new();
+        let m0 = ChatMessage {
+            id: "m0".into(),
+            ts: 1_700_000_000_000,
+            is_outgoing: true,
+            text: "first clustered".into(),
+            ..Default::default()
+        };
+        let m1 = ChatMessage {
+            id: "m1".into(),
+            ts: 1_700_000_005_000,
+            is_outgoing: true,
+            text: "second clustered".into(),
+            ..Default::default()
+        };
+
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            pal.apply_to_ctx_with_anim(&ctx, true, 1.0);
+            let mut input_text = "steady".to_string();
+            let mut step = |events: Vec<egui::Event>, show_tooltip: bool| {
+                let mut btn_rect = Rect::NOTHING;
+                let mut edit_rect = Rect::NOTHING;
+                let mut b0_rect = Rect::NOTHING;
+                let mut b1_rect = Rect::NOTHING;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            btn_rect = ui.button("Steady button").rect;
+                            edit_rect = ui.text_edit_singleline(&mut input_text).rect;
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let (r0, _) = ui.allocate_exact_size(Vec2::new(140.0, 32.0), Sense::hover());
+                                b0_rect = r0;
+                                ui.add_space(6.0);
+                                let (r1, _) = ui.allocate_exact_size(Vec2::new(140.0, 32.0), Sense::hover());
+                                b1_rect = r1;
+                                if show_tooltip {
+                                    egui::Area::new(Id::new(("test_tip_layer", ppp.to_bits())))
+                                        .order(egui::Order::Tooltip)
+                                        .fixed_pos(b1_rect.center() - Vec2::new(20.0, 10.0))
+                                        .sense(Sense::hover())
+                                        .show(ctx, |ui| {
+                                            ui.label("tooltip overlay");
+                                        });
+                                }
+                                render_hover_reaction_bar(ui, b0_rect, &m0, 0, true, &pal, &emoji_textures);
+                                render_hover_reaction_bar(ui, b1_rect, &m1, 1, true, &pal, &emoji_textures);
+                            });
+                        });
+                    },
+                );
+                let active: Option<String> =
+                    ctx.data(|d| d.get_temp(Id::new("active_hover_reaction_bubble")));
+                (btn_rect, edit_rect, b0_rect, b1_rect, active)
+            };
+
+            let _ = step(vec![], false);
+            let (base_btn, base_edit, b0_rect, b1_rect, init_active) = step(vec![], false);
+            assert!((ctx.pixels_per_point() - ppp).abs() < 1e-4);
+            assert!(init_active.is_none());
+
+            let assert_same_rect = |a: Rect, b: Rect| {
+                assert!((a.min.x - b.min.x).abs() < 1e-4);
+                assert!((a.min.y - b.min.y).abs() < 1e-4);
+                assert!((a.width() - b.width()).abs() < 1e-4);
+                assert!((a.height() - b.height()).abs() < 1e-4);
+            };
+
+            for _ in 0..2 {
+                let (btn_r, edit_r, _, _, _) =
+                    step(vec![egui::Event::PointerMoved(base_btn.center())], false);
+                assert_same_rect(btn_r, base_btn);
+                assert_same_rect(edit_r, base_edit);
+            }
+            for _ in 0..2 {
+                let (btn_r, edit_r, _, _, _) =
+                    step(vec![egui::Event::PointerMoved(base_edit.center())], false);
+                assert_same_rect(btn_r, base_btn);
+                assert_same_rect(edit_r, base_edit);
+            }
+
+            let (_, _, _, _, active_b0) =
+                step(vec![egui::Event::PointerMoved(b0_rect.center())], false);
+            assert_eq!(active_b0.as_deref(), Some("m0_1700000000000_0"));
+
+            let (_, _, _, _, active_gap) = step(
+                vec![egui::Event::PointerMoved(Pos2::new(
+                    b0_rect.center().x,
+                    b0_rect.bottom() + 2.0,
+                ))],
+                false,
+            );
+            assert_eq!(active_gap.as_deref(), Some("m0_1700000000000_0"));
+
+            for step_idx in 0..4 {
+                let pos = b1_rect.center() + Vec2::new(step_idx as f32 * 0.5, 0.0);
+                let (_, _, _, _, active_b1) =
+                    step(vec![egui::Event::PointerMoved(pos)], step_idx >= 1);
+                assert_eq!(
+                    active_b1.as_deref(),
+                    Some("m1_1700000005000_1"),
+                    "hover bar dropped at step {step_idx} (ppp={ppp})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_folder_picker_script_uses_env_var_without_interpolation() {
+        assert_eq!(WINDOWS_FOLDER_PICKER_TITLE_ENV, "CTDOZLITE_PICKER_TITLE");
+        assert!(WINDOWS_FOLDER_PICKER_PS_SCRIPT
+            .contains("$d.Description = $env:CTDOZLITE_PICKER_TITLE;"));
+        assert!(WINDOWS_FOLDER_PICKER_PS_SCRIPT.contains("FolderBrowserDialog"));
+        assert!(WINDOWS_FOLDER_PICKER_PS_SCRIPT.contains("$d.SelectedPath"));
+        assert!(!WINDOWS_FOLDER_PICKER_PS_SCRIPT.contains("'{"));
+        assert!(!WINDOWS_FOLDER_PICKER_PS_SCRIPT.contains("title_esc"));
+    }
+
+    #[test]
+    fn recalled_vanished_and_placeholder_display_labels_support_vi_and_en() {
+        assert_eq!(
+            recalled_display_label(false),
+            format!("{} Tin nhắn đã được thu hồi", lucide::BAN)
+        );
+        assert_eq!(
+            recalled_display_label(true),
+            format!("{} Message recalled", lucide::BAN)
+        );
+        assert_eq!(
+            vanished_display_label(false),
+            format!("{} {}", lucide::BAN, crate::chat::VANISH_EXPIRED_TEXT)
+        );
+        assert_eq!(
+            vanished_display_label(true),
+            format!("{} [Message disappeared]", lucide::BAN)
+        );
+
+        assert_eq!(
+            localize_placeholder_display("[Tin nhắn đã thu hồi]", false),
+            "[Tin nhắn đã thu hồi]"
+        );
+        assert_eq!(
+            localize_placeholder_display("[Tin nhắn đã thu hồi]", true),
+            "[Message recalled]"
+        );
+        assert_eq!(
+            localize_placeholder_display("[Tin nhắn đã bị xóa]", true),
+            "[Message deleted]"
+        );
+        assert_eq!(
+            localize_placeholder_display("[Tin nhắn đã tự xóa]", true),
+            "[Message expired]"
+        );
+        assert_eq!(
+            localize_placeholder_display("Bạn đã thu hồi tin nhắn", true),
+            "You recalled a message"
+        );
+        assert_eq!(localize_placeholder_display("[Hình ảnh]", true), "[Photo]");
+        assert_eq!(
+            localize_placeholder_display("[Tập tin] report.pdf", true),
+            "[File] report.pdf"
+        );
+        assert_eq!(localize_placeholder_display("[Nhãn dán]", true), "[Sticker]");
+        assert_eq!(
+            localize_placeholder_display("[Tin nhắn thoại]", true),
+            "[Voice message]"
+        );
+        assert_eq!(localize_placeholder_display("hello world", true), "hello world");
+        assert_eq!(strip_recall_prefix("[Đã thu hồi] xin chào"), "xin chào");
+    }
+
+    #[test]
+    fn delivery_status_label_supports_vi_and_en() {
+        use crate::message_model::DeliveryState;
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Pending, true, false, false),
+            "09:15 · Đang gửi…"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Pending, true, false, true),
+            "09:15 · Sending…"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Failed, false, false, false),
+            "09:15 · Lỗi gửi"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Failed, false, false, true),
+            "09:15 · Failed to send"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Read, true, false, false),
+            "09:15 · Đã xem"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Read, true, false, true),
+            "09:15 · Seen"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Delivered, true, true, false),
+            "09:15 · Đã nhận · (đã sửa)"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Delivered, true, true, true),
+            "09:15 · Delivered · (edited)"
+        );
+        assert_eq!(
+            format_delivery_status_label("09:15", DeliveryState::Read, false, true, true),
+            "09:15 · (edited)"
+        );
+    }
+
+    #[test]
+    fn time_divider_vanish_and_system_notice_support_vi_and_en() {
+        let now_unix = 1_700_050_000_i64;
+        let mut msg = ChatMessage::default();
+        assert_eq!(format_time_divider_label_at(&msg, now_unix, false), "Cuộc trò chuyện");
+        assert_eq!(format_time_divider_label_at(&msg, now_unix, true), "Conversation");
+
+        msg.time = "10:30".to_string();
+        assert_eq!(format_time_divider_label_at(&msg, now_unix, false), "Hôm nay • 10:30");
+        assert_eq!(format_time_divider_label_at(&msg, now_unix, true), "Today • 10:30");
+
+        msg.ts = now_unix * 1000;
+        assert!(format_time_divider_label_at(&msg, now_unix, false).starts_with("Hôm nay • "));
+        assert!(format_time_divider_label_at(&msg, now_unix, true).starts_with("Today • "));
+
+        msg.ts = (now_unix - 86_400) * 1000;
+        assert!(format_time_divider_label_at(&msg, now_unix, false).starts_with("Hôm qua • "));
+        assert!(format_time_divider_label_at(&msg, now_unix, true).starts_with("Yesterday • "));
+
+        msg.ts = (now_unix - 3 * 86_400) * 1000;
+        assert_eq!(
+            format_time_divider_label_at(&msg, now_unix, false),
+            format_time_divider_label_at(&msg, now_unix, true)
+        );
+
+        assert_eq!(format_vanish_remaining_lang(0, false), "hết hạn");
+        assert_eq!(format_vanish_remaining_lang(0, true), "expired");
+        assert_eq!(format_vanish_remaining_lang(15 * 60 * 1000, false), "15p");
+        assert_eq!(format_vanish_remaining_lang(15 * 60 * 1000, true), "15m");
+        assert_eq!(format_vanish_remaining_lang(3 * 3600 * 1000, false), "3g");
+        assert_eq!(format_vanish_remaining_lang(3 * 3600 * 1000, true), "3h");
+        assert_eq!(format_vanish_remaining_lang(2 * 86_400 * 1000, false), "2ng");
+        assert_eq!(format_vanish_remaining_lang(2 * 86_400 * 1000, true), "2d");
+
+        assert_eq!(
+            display_system_notice_text("[Hệ thống] Đã bật", false),
+            "[Hệ thống] Đã bật"
+        );
+        assert_eq!(
+            display_system_notice_text("[Hệ thống] test", true),
+            "[System] test"
+        );
+        assert_eq!(
+            display_system_notice_text("[Thông báo] test", true),
+            "[Notice] test"
+        );
+        assert_eq!(
+            display_system_notice_text("Bạn và An đã trở thành bạn bè", true),
+            "You and An are now friends"
+        );
+        assert_eq!(
+            display_system_notice_text("An đã tham gia nhóm", true),
+            "An joined the group"
+        );
+        assert_eq!(
+            display_system_notice_text("An đã đổi tên nhóm thành Team", true),
+            "An renamed the group to Team"
+        );
+    }
+
+    #[test]
+    fn call_card_attachment_and_reaction_labels_support_vi_and_en() {
+        let cancelled = ChatMessage {
+            id: "call_1".to_string(),
+            text: "Bạn đã hủy".to_string(),
+            is_outgoing: true,
+            ..Default::default()
+        };
+        let c_vi = extract_call_card_view_lang(&cancelled, false).unwrap();
+        let c_en = extract_call_card_view_lang(&cancelled, true).unwrap();
+        assert_eq!(c_vi.title, "Bạn đã hủy");
+        assert_eq!(c_vi.status_badge, "↗ Cuộc gọi thoại");
+        assert_eq!(c_en.title, "You cancelled");
+        assert_eq!(c_en.status_badge, "↗ Voice call");
+
+        let done_long = ChatMessage {
+            id: "call_2".to_string(),
+            text: "Cuộc gọi video đến (3665s)".to_string(),
+            is_outgoing: false,
+            ..Default::default()
+        };
+        let d_vi = extract_call_card_view_lang(&done_long, false).unwrap();
+        let d_en = extract_call_card_view_lang(&done_long, true).unwrap();
+        assert_eq!(d_vi.title, "Cuộc gọi video đến");
+        assert_eq!(d_vi.status_badge, "↙ 1 giờ 1 phút 5 giây");
+        assert_eq!(d_en.title, "Incoming video call");
+        assert_eq!(d_en.status_badge, "↙ 1h 1m 5s");
+
+        let missed_reason = ChatMessage {
+            id: "call_3".to_string(),
+            text: "Cuộc gọi đi - Người nhận đang bận".to_string(),
+            is_outgoing: true,
+            ..Default::default()
+        };
+        let m_en = extract_call_card_view_lang(&missed_reason, true).unwrap();
+        assert_eq!(m_en.title, "Outgoing voice call");
+        assert_eq!(m_en.status_badge, "↗ Recipient busy or declined");
+
+        assert_eq!(attachment_kind_label_lang(AttachmentKind::Pdf, false).1, "Tài liệu PDF");
+        assert_eq!(attachment_kind_label_lang(AttachmentKind::Pdf, true).1, "PDF document");
+        assert_eq!(attachment_kind_label_lang(AttachmentKind::Voice, true).1, "Voice message");
+        assert_eq!(attachment_kind_label_lang(AttachmentKind::GenericFile, true).1, "File");
+
+        assert_eq!(reaction_tooltip("like", "Thích", false), "Thích");
+        assert_eq!(reaction_tooltip("like", "Thích", true), "Like");
+        assert_eq!(reaction_tooltip("heart", "Yêu thích", true), "Love");
+        assert_eq!(reaction_tooltip("cry", "Buồn", true), "Sad");
+        assert_eq!(reaction_tooltip("rage", "Phẫn nộ", true), "Angry");
     }
 }
