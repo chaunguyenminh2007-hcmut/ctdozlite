@@ -30,7 +30,10 @@ async fn process_sync_v2_msg_batch(
     )
     .to_string();
     if !crate::history_sync::is_sync_v2_last_seen() {
-        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+        crate::history_sync::set_mobile_sync_state(
+            crate::history_sync::MobileSyncPhase::Confirmed,
+            Some(note.clone()),
+        );
     }
     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
     ctx.request_repaint();
@@ -80,7 +83,12 @@ async fn process_sync_v2_msg_batch(
                     "📥 Đã giải mã {total} tin nhắn (+{count} tin) — đang chờ gói tin tiếp theo từ điện thoại…"
                 )
             };
-            crate::history_sync::set_last_mobile_sync_status(Some(fin.clone()));
+            let phase = if all_done {
+                crate::history_sync::MobileSyncPhase::Completed
+            } else {
+                crate::history_sync::MobileSyncPhase::Confirmed
+            };
+            crate::history_sync::set_mobile_sync_state(phase, Some(fin.clone()));
             if session_matches_active(s) {
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
                 let updated = crate::chat::load_threads_cache_for(uin);
@@ -95,7 +103,10 @@ async fn process_sync_v2_msg_batch(
             } else {
                 format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {e}")
             };
-            crate::history_sync::set_last_mobile_sync_status(Some(err.clone()));
+            crate::history_sync::set_mobile_sync_state(
+                crate::history_sync::MobileSyncPhase::Error,
+                Some(err.clone()),
+            );
             let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
         }
     }
@@ -162,7 +173,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     "📲 Waiting for you to tap 'Sync' on your phone's Zalo screen…",
                 )
                 .to_string();
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::WaitingConfirm,
+                    Some(note.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -180,7 +194,12 @@ pub(super) async fn handle_mobile_sync_controls(
                     )
                     .to_string()
                 };
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                let phase = if trigger_sync_on_login {
+                    crate::history_sync::MobileSyncPhase::WaitingConfirm
+                } else {
+                    crate::history_sync::MobileSyncPhase::Confirmed
+                };
+                crate::history_sync::set_mobile_sync_state(phase, Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -190,7 +209,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     "📲 Phone confirmed sync — compressing and packaging messages…",
                 )
                 .to_string();
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::Confirmed,
+                    Some(note.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -200,7 +222,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     "⚠️ You declined the message sync request on your phone",
                 )
                 .to_string();
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::Rejected,
+                    Some(note.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -221,7 +246,10 @@ pub(super) async fn handle_mobile_sync_controls(
                 } else {
                     format!("📥 Đang tải và giải mã gói đồng bộ tin nhắn ({file_name})…")
                 };
-                crate::history_sync::set_last_mobile_sync_status(Some(status_dl.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::Confirmed,
+                    Some(status_dl.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(status_dl));
                 ctx.request_repaint();
 
@@ -237,7 +265,10 @@ pub(super) async fn handle_mobile_sync_controls(
                                 "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
                             )
                         };
-                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                        crate::history_sync::set_mobile_sync_state(
+                            crate::history_sync::MobileSyncPhase::Completed,
+                            Some(note.clone()),
+                        );
                         if session_matches_active(&s) {
                             let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                             let updated = crate::chat::load_threads_cache_for(&uin);
@@ -250,7 +281,10 @@ pub(super) async fn handle_mobile_sync_controls(
                         } else {
                             format!("⚠️ Không thể giải mã gói đồng bộ ({file_name}): {e}")
                         };
-                        crate::history_sync::set_last_mobile_sync_status(Some(err_note.clone()));
+                        crate::history_sync::set_mobile_sync_state(
+                            crate::history_sync::MobileSyncPhase::Error,
+                            Some(err_note.clone()),
+                        );
                         if session_matches_active(&s) {
                             let _ = gui_tx.send(GuiEvent::StatusUpdate(err_note));
                         }
@@ -295,7 +329,10 @@ pub(super) async fn handle_mobile_sync_controls(
                         "📥 Decrypting sync session metadata from phone…",
                     )
                     .to_string();
-                    crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                    crate::history_sync::set_mobile_sync_state(
+                        crate::history_sync::MobileSyncPhase::Confirmed,
+                        Some(note.clone()),
+                    );
                     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                     ctx.request_repaint();
                     crate::logger::log_sync(&format!("batch meta về: sync={}", sync_id));
@@ -313,7 +350,10 @@ pub(super) async fn handle_mobile_sync_controls(
                                     "📲 Decrypted session metadata from phone — waiting for message batches…",
                                 )
                                 .to_string();
-                                crate::history_sync::set_last_mobile_sync_status(Some(ok_note.clone()));
+                                crate::history_sync::set_mobile_sync_state(
+                                    crate::history_sync::MobileSyncPhase::Confirmed,
+                                    Some(ok_note.clone()),
+                                );
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(ok_note));
                             } else {
                                 let pending_len = pending.len();
@@ -353,7 +393,10 @@ pub(super) async fn handle_mobile_sync_controls(
                                 format!("⚠️ Lỗi giải mã phiên Sync v2 ({sync_id}): {e}")
                             };
                             crate::logger::log_sync(&format!("meta FAIL: sync={} err={}", sync_id, e));
-                            crate::history_sync::set_last_mobile_sync_status(Some(err.clone()));
+                            crate::history_sync::set_mobile_sync_state(
+                                crate::history_sync::MobileSyncPhase::Error,
+                                Some(err.clone()),
+                            );
                             let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
                         }
                     }
@@ -380,7 +423,10 @@ pub(super) async fn handle_mobile_sync_controls(
                                 "⏳ Đã nhận {queued} gói tin nhắn từ điện thoại — đang chờ gói khóa phiên (metadata)…"
                             )
                         };
-                        crate::history_sync::set_last_mobile_sync_status(Some(wait_note.clone()));
+                        crate::history_sync::set_mobile_sync_state(
+                            crate::history_sync::MobileSyncPhase::Confirmed,
+                            Some(wait_note.clone()),
+                        );
                         let _ = gui_tx.send(GuiEvent::StatusUpdate(wait_note));
                         ctx.request_repaint();
                         drop(inflight);
@@ -421,7 +467,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     "🎉 Sync completed (no additional messages needed from phone)!",
                 )
                 .to_string();
-                crate::history_sync::set_last_mobile_sync_status(Some(fin.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::Completed,
+                    Some(fin.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
                 ctx.request_repaint();
             }
@@ -444,7 +493,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     "📱 Zalo on your phone is idle in the background — keep Zalo open on your phone screen to continue syncing…",
                 )
                 .to_string();
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                crate::history_sync::set_mobile_sync_state(
+                    crate::history_sync::MobileSyncPhase::WaitingConfirm,
+                    Some(note.clone()),
+                );
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -470,7 +522,10 @@ pub(super) async fn handle_mobile_sync_controls(
                     } else {
                         format!("⚠️ Lỗi đồng bộ V1 từ điện thoại (mã {code})")
                     };
-                    crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                    crate::history_sync::set_mobile_sync_state(
+                        crate::history_sync::MobileSyncPhase::Error,
+                        Some(note.clone()),
+                    );
                     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                     ctx.request_repaint();
                 }
@@ -502,10 +557,10 @@ pub(super) async fn handle_mobile_sync_controls(
                 ));
                 let total = crate::history_sync::sync_v2_imported_count();
                 let en = crate::i18n::is_english();
-                let note = if !is_last {
+                let (phase, note) = if !is_last {
                     // Cảnh báo cục bộ 1 phân vùng (vd OA `errorCode: 502`, `isLast: 0`):
                     // không đặt chữ "Lỗi" để tiến trình đồng bộ tiếp tục chờ các batch thật phía sau.
-                    if en {
+                    let msg = if en {
                         format!(
                             "⏳ Phone skipped 1 partition (code {err}) — continuing remaining batches…"
                         )
@@ -513,9 +568,10 @@ pub(super) async fn handle_mobile_sync_controls(
                         format!(
                             "⏳ Điện thoại bỏ qua 1 phân vùng (mã {err}) — đang tiếp tục nhận các gói tin còn lại…"
                         )
-                    }
+                    };
+                    (crate::history_sync::MobileSyncPhase::Confirmed, msg)
                 } else if total > 0 {
-                    if en {
+                    let msg = if en {
                         format!(
                             "🎉 Decrypted & synced {total} messages from phone into the app!"
                         )
@@ -523,13 +579,20 @@ pub(super) async fn handle_mobile_sync_controls(
                         format!(
                             "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
                         )
-                    }
+                    };
+                    (crate::history_sync::MobileSyncPhase::Completed, msg)
                 } else if en {
-                    format!("⚠️ Phone sync error (code {err}): {message}")
+                    (
+                        crate::history_sync::MobileSyncPhase::Error,
+                        format!("⚠️ Phone sync error (code {err}): {message}"),
+                    )
                 } else {
-                    format!("⚠️ Lỗi đồng bộ từ điện thoại (mã {err}): {message}")
+                    (
+                        crate::history_sync::MobileSyncPhase::Error,
+                        format!("⚠️ Lỗi đồng bộ từ điện thoại (mã {err}): {message}"),
+                    )
                 };
-                crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                crate::history_sync::set_mobile_sync_state(phase, Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
             }
@@ -2335,6 +2398,16 @@ pub(super) fn spawn_sync_history(
     });
 }
 
+struct PhoneSyncRunGuard;
+
+impl Drop for PhoneSyncRunGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.store(false, Ordering::SeqCst);
+        crate::history_sync::PHONE_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 pub(super) fn spawn_sync_phone_messages(
     mut threads: Vec<Thread>,
     send_phone_prompt: bool,
@@ -2344,24 +2417,57 @@ pub(super) fn spawn_sync_phone_messages(
     egui_ctx: &egui::Context,
 ) {
     use std::sync::atomic::Ordering;
-    if crate::history_sync::PHONE_SYNC_RUNNING.swap(true, Ordering::SeqCst)
-    {
-        let _ = gui_tx.send(GuiEvent::StatusUpdate(
-            crate::i18n::tr(
-                "⚠️ Tiến trình đồng bộ tin nhắn đang chạy ngầm, vui lòng chờ trong giây lát…",
-                "⚠️ Message sync is already running in the background, please wait a moment…",
+    let acquired_now = crate::history_sync::PHONE_SYNC_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    if !acquired_now {
+        if !send_phone_prompt {
+            return;
+        }
+        if crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.load(Ordering::SeqCst) {
+            let msg = crate::i18n::tr(
+                "📲 Đang chờ điện thoại xác nhận yêu cầu đồng bộ — hãy mở Zalo trên điện thoại…",
+                "📲 Waiting for your phone to confirm the sync request — check Zalo on your phone…",
             )
-            .to_string(),
-        ));
-        egui_ctx.request_repaint();
-        return;
+            .to_string();
+            let _ = gui_tx.send(GuiEvent::StatusToast(msg));
+            egui_ctx.request_repaint();
+            return;
+        }
     }
-    crate::history_sync::PHONE_SYNC_CANCEL.store(false, Ordering::Relaxed);
     let session_clone = session.clone();
     let poll_clone = poll_state.clone();
     let gui_tx_clone = gui_tx.clone();
     let ctx_clone = egui_ctx.clone();
     tokio::spawn(async move {
+        if !acquired_now {
+            crate::history_sync::PHONE_SYNC_CANCEL.store(true, Ordering::SeqCst);
+            let mut acquired = false;
+            for _ in 0..80 {
+                if crate::history_sync::PHONE_SYNC_RUNNING
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    acquired = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !acquired {
+                let msg = crate::i18n::tr(
+                    "⚠️ Tiến trình đồng bộ nền đang bận, vui lòng bấm đồng bộ lại sau vài giây…",
+                    "⚠️ Background sync is still finishing, please click Sync again in a moment…",
+                )
+                .to_string();
+                let _ = gui_tx_clone.send(GuiEvent::StatusToast(msg));
+                ctx_clone.request_repaint();
+                return;
+            }
+        }
+        crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.store(send_phone_prompt, Ordering::SeqCst);
+        let _run_guard = PhoneSyncRunGuard;
+        crate::history_sync::PHONE_SYNC_CANCEL.store(false, Ordering::SeqCst);
+
         let s = session_clone.lock().await.clone();
         let gui_tx_prog = gui_tx_clone.clone();
         let ctx_prog = ctx_clone.clone();
@@ -2394,6 +2500,8 @@ pub(super) fn spawn_sync_phone_messages(
                         cancelled,
                         error: None,
                         phone_error,
+                        phone_confirmed: report.phone_confirmed,
+                        phone_imported: report.phone_imported,
                         warnings: report.warnings,
                     });
                 }
@@ -2405,13 +2513,13 @@ pub(super) fn spawn_sync_phone_messages(
                         cancelled,
                         error: Some(e.to_string()),
                         phone_error,
+                        phone_confirmed: false,
+                        phone_imported: 0,
                         warnings: Vec::new(),
                     });
                 }
             }
             ctx_clone.request_repaint();
         }
-        crate::history_sync::PHONE_SYNC_RUNNING
-            .store(false, Ordering::SeqCst);
     });
 }

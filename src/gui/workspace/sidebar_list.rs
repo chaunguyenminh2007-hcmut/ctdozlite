@@ -74,6 +74,27 @@ fn is_visible_stranger_thread(
         && crate::chat::is_stranger_thread(thread, friend_ids, friends_loaded, my_uin, status_map)
 }
 
+/// Determines whether a conversation belongs in the active sidebar tab or drawer.
+/// Strangers stay hidden from `All`, `Direct`, and `Groups` when browsing without a search query,
+/// appearing only inside the `Strangers` tab (or strangers drawer).
+fn thread_matches_sidebar_filter(
+    filter: ThreadFilter,
+    is_group: bool,
+    is_stranger: bool,
+    in_strangers_drawer: bool,
+    query_empty: bool,
+) -> bool {
+    if in_strangers_drawer {
+        return is_stranger;
+    }
+    match filter {
+        ThreadFilter::All => !query_empty || !is_stranger,
+        ThreadFilter::Direct => !is_group && (!query_empty || !is_stranger),
+        ThreadFilter::Groups => is_group,
+        ThreadFilter::Strangers => is_stranger,
+    }
+}
+
 /// Cached sidebar filter+sort result.
 pub(crate) struct ThreadListCacheEntry {
     query: String,
@@ -995,25 +1016,13 @@ impl ZaloGuiApp {
                             );
                             let in_strangers_drawer =
                                 self.strangers_drawer_open && query.is_empty() && !pin_query_matched;
-                            let collapse_strangers_in_all = self.thread_filter == ThreadFilter::All
-                                && !self.strangers_drawer_open
-                                && query.is_empty()
-                                && !pin_query_matched
-                                && self.settings.active_chat_folder.is_empty();
-                            let pass_filter = if in_strangers_drawer {
-                                is_stranger
-                            } else {
-                                match self.thread_filter {
-                                    ThreadFilter::All => {
-                                        !collapse_strangers_in_all
-                                            || !is_stranger
-                                            || *idx == self.selected_thread_index
-                                    }
-                                    ThreadFilter::Direct => !t.is_group,
-                                    ThreadFilter::Groups => t.is_group,
-                                    ThreadFilter::Strangers => is_stranger,
-                                }
-                            };
+                            let pass_filter = thread_matches_sidebar_filter(
+                                self.thread_filter,
+                                t.is_group,
+                                is_stranger,
+                                in_strangers_drawer,
+                                query.is_empty(),
+                            );
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
@@ -1407,26 +1416,24 @@ impl ZaloGuiApp {
                                         badge_n.to_string()
                                     };
                                     let bw = if badge_n >= 10 { 24.0 } else { 19.0 };
-                                    let preview_line = match latest_thread {
-                                        Some(lt) => {
-                                            let lt_out = lt
-                                                .messages
-                                                .last()
-                                                .map(|m| m.is_outgoing)
-                                                .unwrap_or(false);
-                                            let pv = if lt.preview.trim().is_empty() {
-                                                crate::gui::theme::tr(
-                                                    en,
-                                                    "Tin nhắn mới",
-                                                    "New message",
-                                                )
-                                                .to_string()
+                                    let preview_line = if stranger_unread_total > 0 {
+                                        if en {
+                                            if stranger_unread_total == 1 {
+                                                "1 unread message".to_string()
                                             } else {
-                                                localize_sidebar_preview(&lt.preview, lt_out, en)
-                                            };
-                                            format!("{}: {pv}", lt.name)
+                                                format!("{stranger_unread_total} unread messages")
+                                            }
+                                        } else {
+                                            format!("{stranger_unread_total} tin nhắn chưa đọc")
                                         }
-                                        None => String::new(),
+                                    } else if en {
+                                        if stranger_cnt == 1 {
+                                            "1 conversation".to_string()
+                                        } else {
+                                            format!("{stranger_cnt} conversations")
+                                        }
+                                    } else {
+                                        format!("{stranger_cnt} cuộc trò chuyện")
                                     };
                                     let snip_font = FontId::proportional(12.5);
                                     let avail_snip_w =
@@ -1480,7 +1487,9 @@ impl ZaloGuiApp {
                                 f_resp
                             };
                             if f_resp.clicked() {
-                                toggle_strangers_drawer = Some(true);
+                                self.thread_filter = ThreadFilter::Strangers;
+                                self.strangers_drawer_open = false;
+                                self.thread_list_cache = None;
                             }
                         }
                         if let Some(open_drawer) = toggle_strangers_drawer {
@@ -2794,6 +2803,73 @@ mod tests {
         let cloud = make("me123", "Cloud của tôi", false);
         assert!(!is_visible_stranger_thread(
             &cloud, &friends, true, "me123", &status_map, false, true
+        ));
+    }
+
+    #[test]
+    fn sidebar_filter_hides_strangers_outside_strangers_tab() {
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Direct,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Groups,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::Strangers,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::Direct,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Strangers,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
+            true,
+            false,
+            false
         ));
     }
 }

@@ -2509,11 +2509,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ctx_clone.request_repaint();
 
                                                         let mut list: Vec<Thread> = Vec::new();
-                                                        if let Ok(friends) =
-                                                            crate::chat::get_friends(&s).await
+                                                        if let Ok((friends, friend_ids)) =
+                                                            crate::chat::get_friends_with_ids(&s).await
                                                         {
                                                             if session_matches_active(&s) {
-                                                                emit_friends_loaded(&gui_tx_clone, &uin, &friends);
+                                                                crate::chat::save_friend_ids_cache_for(&uin, &friend_ids);
+                                                                emit_friends_loaded(&gui_tx_clone, &uin, friend_ids);
                                                             }
                                                             for ft in friends {
                                                                 if let Some(ex) = list
@@ -2760,10 +2761,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         .to_string();
                                     let mut list = crate::chat::load_threads_cache_for(&refresh_uin);
                                     let mut errors = Vec::new();
-                                    match crate::chat::get_friends(&s).await {
-                                        Ok(friends) => {
+                                    match crate::chat::get_friends_with_ids(&s).await {
+                                        Ok((friends, friend_ids)) => {
                                             if session_matches_active(&s) {
-                                                emit_friends_loaded(&gui_tx_clone, &refresh_uin, &friends);
+                                                crate::chat::save_friend_ids_cache_for(&refresh_uin, &friend_ids);
+                                                emit_friends_loaded(&gui_tx_clone, &refresh_uin, friend_ids);
                                             }
                                             for ft in friends {
                                                 if let Some(ex) = list.iter_mut().find(|t| t.id == ft.id) {
@@ -4605,11 +4607,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ctx_clone.request_repaint();
 
                                                 let mut list: Vec<Thread> = Vec::new();
-                                                if let Ok(friends) =
-                                                    crate::chat::get_friends(&s).await
+                                                if let Ok((friends, friend_ids)) =
+                                                    crate::chat::get_friends_with_ids(&s).await
                                                 {
                                                     if session_matches_active(&s) {
-                                                        emit_friends_loaded(&gui_tx_clone, &uin, &friends);
+                                                        crate::chat::save_friend_ids_cache_for(&uin, &friend_ids);
+                                                        emit_friends_loaded(&gui_tx_clone, &uin, friend_ids);
                                                     }
                                                     for ft in friends {
                                                         if let Some(ex) =
@@ -5354,18 +5357,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     }
 }
 
-fn collect_friend_ids(friends: &[Thread]) -> Vec<String> {
-    friends
-        .iter()
-        .filter(|t| !t.is_group && !t.id.is_empty())
-        .map(|t| t.id.clone())
-        .collect()
-}
-
-fn emit_friends_loaded(gui_tx: &GuiTx, account_uin: &str, friends: &[Thread]) {
+fn emit_friends_loaded(gui_tx: &GuiTx, account_uin: &str, friend_ids: Vec<String>) {
     let _ = gui_tx.send(GuiEvent::FriendsLoaded {
         account_uin: account_uin.to_string(),
-        friend_ids: collect_friend_ids(friends),
+        friend_ids,
     });
 }
 
@@ -6398,7 +6393,7 @@ mod streaming_download_tests {
             mk("g999", "Team", true),
             mk("1002", "Bob", false),
         ];
-        assert_eq!(collect_friend_ids(&list), vec!["1001", "1002"]);
+        assert_eq!(crate::chat::extract_server_friend_ids(&list), vec!["1001", "1002"]);
     }
 
     #[test]

@@ -65,10 +65,29 @@ static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> 
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WS_SYNC_REQ_ACK_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WS_SYNC_REQ_LAST_ERR: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
     WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Generation counter incremented whenever the server replies to `CMD_SYNC_REQUEST` (`cmd 590`).
+pub fn sync_request_ack_gen() -> u64 {
+    WS_SYNC_REQ_ACK_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Returns the server's `error_code` for a `CMD_SYNC_REQUEST` (`cmd 590`) reply received after `since_gen`.
+pub fn sync_request_ack_since(since_gen: u64) -> Option<i64> {
+    let cur = WS_SYNC_REQ_ACK_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if cur > since_gen {
+        Some(WS_SYNC_REQ_LAST_ERR.load(std::sync::atomic::Ordering::Acquire))
+    } else {
+        None
+    }
 }
 
 struct ActiveConnGuard(bool);
@@ -103,8 +122,12 @@ pub fn send_mobile_wakeup(sync_id: &str) -> bool {
     send_ws_frame(CMD_SYNC_MOBILE_WAKE_UP, 0, 1, Some(&body))
 }
 
-/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live WebSocket.
+/// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live authenticated WebSocket.
+/// Returns `false` when the socket is not yet authenticated so callers fall back to HTTP `cmd 12888`.
 pub fn send_sync_message_ws_request(payload: &Value) -> bool {
+    if !is_connected() {
+        return false;
+    }
     let req_id = format!("req_590_{}", now_ms());
     let body = json!({
         "reqId": req_id,
@@ -775,8 +798,13 @@ async fn run_once(
                 {
                     let err_code = payload
                         .get("error_code")
+                        .or_else(|| payload.pointer("/data/error_code"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
+                    if cmd == CMD_SYNC_REQUEST {
+                        WS_SYNC_REQ_LAST_ERR.store(err_code, std::sync::atomic::Ordering::Release);
+                        WS_SYNC_REQ_ACK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
                     crate::logger::log_sync(&format!("WS về cmd={cmd} error_code={err_code}"));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {

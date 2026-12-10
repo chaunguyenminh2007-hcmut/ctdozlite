@@ -1929,11 +1929,48 @@ pub fn save_threads_cache_for(uin: &str, threads: &[Thread]) {
     }
 }
 
-/// `/api/social/friend/getfriends` — the friend list.
+/// Load cached server-confirmed friend IDs for `uin` (`accounts/<uin>_friends.json`).
+pub fn load_friend_ids_cache_for(uin: &str) -> Option<Vec<String>> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return None;
+    }
+    let path = crate::account_manager::friend_ids_snapshot_path(uin);
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Vec<String>>(&raw).ok()
+}
+
+/// Persist server-confirmed friend IDs strictly for `uin` (`accounts/<uin>_friends.json`).
+pub fn save_friend_ids_cache_for(uin: &str, friend_ids: &[String]) {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(friend_ids) {
+        let _ = std::fs::create_dir_all("accounts");
+        let path = crate::account_manager::friend_ids_snapshot_path(uin);
+        let _ = crate::data_dir::write_private_atomic(&path, text.as_bytes());
+    }
+}
+
+/// Extracts confirmed non-group, non-OA friend IDs directly from a raw `/api/social/friend/getfriends`
+/// payload before SQLite history hydration or group merging appends non-friend conversations.
+pub fn extract_server_friend_ids(raw_friends: &[Thread]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw_friends
+        .iter()
+        .filter(|t| !t.is_group && !t.id.trim().is_empty() && t.presentation.is_oa != Some(true))
+        .filter_map(|t| {
+            let id = t.id.trim().to_string();
+            seen.insert(id.clone()).then_some(id)
+        })
+        .collect()
+}
+
+/// `/api/social/friend/getfriends` — the friend list hydrated with local history and groups,
+/// paired with the exact server-confirmed friend IDs (excluding SQLite-only stranger threads).
 ///
 /// Uses `s.domains.friend` (defaulting to `tt-friend-wpa.chat.zalo.me`), falling back
 /// to `s.domains.profile` only if `domains.friend` is empty.
-pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
+pub async fn get_friends_with_ids(s: &Session) -> Result<(Vec<Thread>, Vec<String>)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -1980,6 +2017,7 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
             .unwrap_or_default(),
         _ => Vec::new(),
     };
+    let server_friend_ids = extract_server_friend_ids(&threads);
 
     // If Cloud của tôi (send2me) is available, place it at the top
     if let Some(li) = &s.login {
@@ -2024,7 +2062,15 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
 
     resolve_thread_names(s, &mut threads).await;
 
-    Ok(threads)
+    Ok((threads, server_friend_ids))
+}
+
+/// `/api/social/friend/getfriends` — the friend list.
+///
+/// Uses `s.domains.friend` (defaulting to `tt-friend-wpa.chat.zalo.me`), falling back
+/// to `s.domains.profile` only if `domains.friend` is empty.
+pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
+    get_friends_with_ids(s).await.map(|(threads, _)| threads)
 }
 
 /// Detect Official Account / System account status from Zalo wire profile (`type >= 1` or object `oaInfo`).
@@ -11413,6 +11459,22 @@ pub async fn send_seen_v2(
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
+/// Maximum conversations included in a single Sync V2 `cmd 590` / `cmd 12888` query batch
+/// so profile resolution stays fast and the request never trips server payload caps.
+const MAX_SYNC_V2_PARTITIONS: usize = 100;
+
+/// Preserves outer `error_code: 0` when `maybe_decrypt` unwraps an encrypted payload object
+/// that omits its own `error_code` field.
+pub(crate) fn normalize_decrypted_sync_response(outer: &Value, mut decrypted: Value) -> Value {
+    let outer_ok = outer.get("error_code").and_then(Value::as_i64) == Some(0);
+    if outer_ok {
+        if let Some(obj) = decrypted.as_object_mut() {
+            obj.entry("error_code").or_insert_with(|| json!(0));
+        }
+    }
+    decrypted
+}
+
 /// Request mobile message sync (`pullMobileMsg` @ `app.asar`, cmd `12000`, `file` endpoint, #68, #73).
 /// Sends a wake-up/sync signal with a 2048-bit RSA SPKI DER public key to the user's phone Zalo client.
 pub async fn request_phone_sync(s: &Session, public_key: &str) -> Result<Value> {
@@ -11440,23 +11502,27 @@ pub async fn request_phone_sync_with_temp_key(
         "imei": s.imei
     });
     let params = s.encoded_params(&body)?;
-    let path = format!(
+    let get_path = format!(
         "/api/message/pull_mobile_msg?{}&params={params}",
         s.common_params()
     );
-    if let Ok(resp) = s.get_endpoint("file", &path).await {
-        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    if let Ok(resp) = s.get_endpoint("file", &get_path).await {
+        let dec = normalize_decrypted_sync_response(
+            &resp,
+            s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+        );
         if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
             return Ok(dec);
         }
     }
-    let post_url = format!(
-        "{}/api/message/pull_mobile_msg?{}",
-        s.domains.file,
-        s.common_params()
-    );
-    let resp = s.post_form(&post_url, format!("params={params}")).await?;
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    let post_path = format!("/api/message/pull_mobile_msg?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("file", &post_path, format!("params={params}"))
+        .await?;
+    Ok(normalize_decrypted_sync_response(
+        &resp,
+        s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+    ))
 }
 
 /// Wake-up điện thoại cho Sync V2 (`cmd 592`). Zalo PC gửi wake-up TRƯỚC, chờ
@@ -11552,7 +11618,7 @@ pub fn build_sync_v2_payload(
 }
 
 /// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
-/// Zalo PC gọi hàm này (`ge.requestSyncMessage`) song song hoặc trước WebSocket để đăng ký phiên sync với server.
+/// Sends POST form first so multi-partition payloads never hit HTTP 414 URI limits, with GET fallback for short params.
 pub async fn request_phone_sync_v2_http(
     s: &Session,
     req_id: &str,
@@ -11566,26 +11632,83 @@ pub async fn request_phone_sync_v2_http(
         "data": sync_data.to_string()
     });
     let params = s.encoded_params(&body)?;
-    let path = format!(
+    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
+    let post_res = s
+        .post_endpoint_form("file", &post_path, format!("params={params}"))
+        .await;
+    match post_res {
+        Ok(resp) => {
+            let dec = normalize_decrypted_sync_response(
+                &resp,
+                s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+            );
+            if dec.get("error_code").and_then(Value::as_i64) == Some(0) || params.len() > 1500 {
+                return Ok(dec);
+            }
+        }
+        Err(err) if params.len() > 1500 => return Err(err),
+        Err(_) => {}
+    }
+    let get_path = format!(
         "/api/transfer-sync-v2/request-sync?{}&params={params}",
         s.common_params()
     );
-    if let Ok(resp) = s.get_endpoint("file", &path).await {
-        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
-            return Ok(dec);
+    let resp = s.get_endpoint("file", &get_path).await?;
+    Ok(normalize_decrypted_sync_response(
+        &resp,
+        s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+    ))
+}
+
+/// Selects up to `max_count` unique numeric 1-1 and group thread IDs prioritized by recency
+/// (threads with messages first) for Sync V2 partition resolution.
+pub(crate) fn select_sync_partition_candidates(
+    threads: &[Thread],
+    send2me_id: &str,
+    max_count: usize,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut ranked: Vec<(bool, i64, &Thread)> = threads
+        .iter()
+        .filter(|t| {
+            let tid = t.id.trim();
+            !tid.is_empty() && (send2me_id.is_empty() || tid != send2me_id)
+        })
+        .map(|t| {
+            let has_msg = !t.messages.is_empty() || !t.preview.trim().is_empty();
+            let last_ts = t
+                .messages
+                .last()
+                .map(|m| crate::clock::normalize_ts_ms(m.ts))
+                .unwrap_or(0);
+            (has_msg, last_ts, t)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut fids: Vec<String> = Vec::new();
+    let mut gids: Vec<(String, String)> = Vec::new();
+    for (_, _, t) in ranked {
+        if fids.len() + gids.len() >= max_count {
+            break;
+        }
+        let tid = t.id.trim();
+        if t.is_group || tid.starts_with('g') || tid.starts_with("group_") {
+            let clean = tid
+                .trim_start_matches("group_")
+                .trim_start_matches('g')
+                .trim_start_matches('G')
+                .trim();
+            if !clean.is_empty()
+                && clean.bytes().all(|b| b.is_ascii_digit())
+                && !gids.iter().any(|(c, _)| c == clean)
+            {
+                gids.push((clean.to_string(), tid.to_string()));
+            }
+        } else if tid.bytes().all(|b| b.is_ascii_digit()) && !fids.iter().any(|u| u == tid) {
+            fids.push(tid.to_string());
         }
     }
-    let get_url = format!(
-        "{}/api/transfer-sync-v2/request-sync?{}&params={params}",
-        s.domains.file,
-        s.common_params()
-    );
-    let resp = match s.get(&get_url).await {
-        Ok(v) => v,
-        Err(_) => s.post_form(&get_url, format!("params={params}")).await?,
-    };
-    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+    (fids, gids)
 }
 
 /// Tra cứu danh sách partition (`oneone/<globalId>` và `group/<globalId>`) đúng chuẩn Zalo PC
@@ -11604,31 +11727,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         .map(|l| l.send2me_id.trim().to_string())
         .unwrap_or_default();
 
-    let mut fids: Vec<String> = Vec::new();
-    // (clean_numeric_gid, original_thread_id)
-    let mut gids: Vec<(String, String)> = Vec::new();
-
-    for t in threads {
-        let tid = t.id.trim();
-        if tid.is_empty() || (!send2me_id.is_empty() && tid == send2me_id) {
-            continue;
-        }
-        if t.is_group || tid.starts_with('g') || tid.starts_with("group_") {
-            let clean = tid
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G')
-                .trim();
-            if !clean.is_empty()
-                && clean.bytes().all(|b| b.is_ascii_digit())
-                && !gids.iter().any(|(c, _)| c == clean)
-            {
-                gids.push((clean.to_string(), tid.to_string()));
-            }
-        } else if tid.bytes().all(|b| b.is_ascii_digit()) && !fids.iter().any(|u| u == tid) {
-            fids.push(tid.to_string());
-        }
-    }
+    let (fids, gids) = select_sync_partition_candidates(threads, &send2me_id, MAX_SYNC_V2_PARTITIONS);
 
     let extract_gid = |v: &Value| -> Option<String> {
         v.get("globalId")
@@ -12762,6 +12861,80 @@ mod stranger_tests {
         assert!(is_stranger_thread(&unk, &empty_friends, true, my_uin, &statuses));
         assert!(!is_stranger_thread(&unk, &friends, false, my_uin, &statuses));
         assert!(!is_stranger_thread(&unk, &empty_friends, false, my_uin, &statuses));
+
+        let raw_server_friends = vec![
+            make_thread("200001", "Alice", false, Some(false)),
+            make_thread("200001", "Alice dup", false, Some(false)),
+            make_thread("oa99", "Zalo OA", false, Some(true)),
+            make_thread("g900", "Team", true, None),
+            make_thread("", "Blank", false, None),
+        ];
+        let ids = extract_server_friend_ids(&raw_server_friends);
+        assert_eq!(ids, vec!["200001".to_string()]);
+    }
+
+    #[test]
+    fn sync_response_normalization_and_partition_selection_handle_edge_cases() {
+        let outer_ok = json!({"error_code": 0, "data": "encrypted"});
+        let inner_no_code = json!({"status": "queued"});
+        let normalized = normalize_decrypted_sync_response(&outer_ok, inner_no_code);
+        assert_eq!(normalized.get("error_code").and_then(Value::as_i64), Some(0));
+
+        let inner_err = json!({"error_code": 500, "error_message": "fail"});
+        let preserved = normalize_decrypted_sync_response(&outer_ok, inner_err);
+        assert_eq!(preserved.get("error_code").and_then(Value::as_i64), Some(500));
+
+        let mut threads = vec![
+            Thread {
+                id: "100".into(),
+                name: "Idle".into(),
+                ..Default::default()
+            },
+            Thread {
+                id: "200".into(),
+                name: "Active Old".into(),
+                messages: vec![ChatMessage {
+                    id: "m1".into(),
+                    ts: 1_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Thread {
+                id: "g300".into(),
+                name: "Active Group".into(),
+                is_group: true,
+                messages: vec![ChatMessage {
+                    id: "m2".into(),
+                    ts: 5_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Thread {
+                id: "cloud_self".into(),
+                name: "Cloud".into(),
+                messages: vec![ChatMessage {
+                    id: "m3".into(),
+                    ts: 9_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        threads.push(Thread {
+            id: "400".into(),
+            name: "Active Newest".into(),
+            messages: vec![ChatMessage {
+                id: "m4".into(),
+                ts: 8_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (fids, gids) = select_sync_partition_candidates(&threads, "cloud_self", 2);
+        assert_eq!(fids, vec!["400".to_string()]);
+        assert_eq!(gids, vec![("300".to_string(), "g300".to_string())]);
     }
 }
 

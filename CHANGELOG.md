@@ -5,6 +5,19 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-10
+
+### Tính năng mới
+
+- **Tự động chạy ngầm khi khởi động máy (`src/autostart.rs`, `--start-hidden`):** Bổ sung tùy chọn **Tự động chạy ngầm khi khởi động máy** / **Run silently on system startup** trong *Cài đặt chung → Khởi động & Lưu trữ* để tự đăng ký khởi động cùng hệ điều hành (Windows `HKCU\...\Run`, Linux XDG autostart, macOS LaunchAgent) và chạy ẩn thẳng vào khay hệ thống mà không mở hay nháy cửa sổ.
+
+### Sửa lỗi
+
+- **Hết tụt 5 FPS khi bấm thông báo Windows (`src/gui.rs`, `src/gui/modals.rs`, `src/gui/windows_tray.rs`):** Loại bỏ gọi lại `wglSwapIntervalEXT(1)` trên ngữ cảnh WGL của popup sắp đóng, trì hoãn kích hoạt/làm mới swap interval của cửa sổ chính sang khung hình kế tiếp, và bỏ chặn `RedrawWindow`/cấu hình `showCmd` khi khôi phục từ khay hệ thống.
+- **Căn thẳng hàng bong bóng tin nhắn đến liên tiếp cùng người gửi (`src/gui/messages.rs`):** Cấp phát khoảng trống avatar bằng `allocate_space` thay cho `add_space(30.0)` để khớp chính xác `item_spacing.x` với tin nhắn đầu tiên.
+- **Ẩn tin nhắn người lạ khỏi danh sách chính (`src/chat.rs`, `src/gui/worker.rs`, `src/gui/workspace/sidebar_list.rs`, `src/gui.rs`):** Chỉ thu thập `friend_ids` từ phản hồi `/api/social/friend/getfriends` trước khi nạp lịch sử SQLite, lưu đệm danh sách bạn bè theo tài khoản, và ẩn hoàn toàn hội thoại/xem trước của người lạ khỏi các tab *Tất cả*, *Cá nhân* và *Nhóm* (chỉ hiển thị trong tab *Người lạ*).
+- **Cải thiện điều phối & trạng thái đồng bộ điện thoại (`src/history_sync.rs`, `src/socket.rs`, `src/chat.rs`, `src/gui/worker/sync_handlers.rs`):** Cho phép yêu cầu đồng bộ thủ công ngắt đồng bộ nền Cloud/Nhóm, chuyển sang máy trạng thái `MobileSyncPhase` độc lập ngôn ngữ (hỗ trợ cả tiếng Anh và tiếng Việt), gửi HTTP `cmd 12888` dạng POST form để tránh lỗi URL quá dài và bảo toàn `error_code: 0` sau khi giải mã.
+
 ## [0.1.5] - 2026-12-01
 
 ### Thay đổi

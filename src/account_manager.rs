@@ -185,6 +185,11 @@ pub fn threads_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}_threads.json"))
 }
 
+/// Saved confirmed friend-ID snapshot of `uin` (`accounts/<uin>_friends.json`).
+pub fn friend_ids_snapshot_path(uin: &str) -> PathBuf {
+    accounts_dir().join(format!("{uin}_friends.json"))
+}
+
 /// Private storage root of one account (`accounts/<uin>/`).
 pub fn account_dir(uin: &str) -> PathBuf {
     accounts_dir().join(uin)

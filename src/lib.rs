@@ -2,6 +2,8 @@ pub mod account_manager;
 /// Application passcode lock config, PBKDF2-HMAC-SHA256 verification, and sleep/idle policy.
 pub mod app_lock;
 pub mod audio;
+/// OS login autostart registration for silent background startup.
+pub mod autostart;
 pub mod background_accounts;
 pub mod call;
 pub mod chat;

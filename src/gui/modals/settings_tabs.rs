@@ -470,6 +470,64 @@ impl ZaloGuiApp {
                                                     self.settings.save();
                                                 }
                                                 ui.add_space(8.0);
+                                                let previous_auto_start = self.settings.auto_start_hidden;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(tr(en, "Tự động chạy ngầm khi khởi động máy", "Run silently on system startup")).color(pal.text_primary).size(13.2));
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        render_toggle_switch(ui, &mut self.settings.auto_start_hidden, pal);
+                                                    });
+                                                });
+                                                let auto_start_desc = if cfg!(target_os = "macos") {
+                                                    tr(
+                                                        en,
+                                                        "Tự động khởi chạy ctdozlite ở chế độ ẩn khi đăng nhập macOS mà không mở cửa sổ",
+                                                        "Automatically start ctdozlite hidden at macOS login without opening any window",
+                                                    )
+                                                } else if cfg!(target_os = "linux") {
+                                                    tr(
+                                                        en,
+                                                        "Tự động khởi chạy ctdozlite ẩn trong khay hệ thống khi đăng nhập mà không mở cửa sổ",
+                                                        "Automatically start ctdozlite hidden in the system tray at login without opening any window",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        en,
+                                                        "Tự động khởi chạy ctdozlite ẩn trong khay hệ thống khi đăng nhập Windows mà không mở cửa sổ",
+                                                        "Automatically start ctdozlite hidden in the system tray at Windows login without opening any window",
+                                                    )
+                                                };
+                                                ui.label(RichText::new(auto_start_desc).color(pal.text_secondary).size(11.5));
+                                                if self.settings.auto_start_hidden != previous_auto_start {
+                                                    let enabled = self.settings.auto_start_hidden;
+                                                    match crate::autostart::set_enabled(enabled) {
+                                                        Ok(()) => {
+                                                            self.settings.save();
+                                                            self.show_toast(if enabled {
+                                                                tr(
+                                                                    en,
+                                                                    "Đã bật tự động chạy ngầm khi khởi động máy.",
+                                                                    "Enabled silent background startup at login.",
+                                                                )
+                                                            } else {
+                                                                tr(
+                                                                    en,
+                                                                    "Đã tắt tự động chạy khi khởi động máy.",
+                                                                    "Disabled startup at login.",
+                                                                )
+                                                            });
+                                                        }
+                                                        Err(err) => {
+                                                            self.settings.auto_start_hidden = previous_auto_start;
+                                                            crate::logger::log_error("gui::autostart", &err.to_string());
+                                                            self.show_toast(if en {
+                                                                format!("Could not update startup setting: {err}")
+                                                            } else {
+                                                                format!("Không thể cập nhật cài đặt khởi động cùng máy: {err}")
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                ui.add_space(8.0);
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new(tr(en, "Ghi nhớ tài khoản đăng nhập lần trước", "Remember last signed-in account")).color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1007,6 +1065,8 @@ impl ZaloGuiApp {
                                                     ui.add_space(10.0);
                                                     if crate::history_sync::PHONE_SYNC_RUNNING
                                                         .load(std::sync::atomic::Ordering::Relaxed)
+                                                        && crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE
+                                                            .load(std::sync::atomic::Ordering::Relaxed)
                                                     {
                                                         let safe_prog = if self.phone_sync_progress.is_finite() {
                                                             self.phone_sync_progress.clamp(0.05, 1.0)

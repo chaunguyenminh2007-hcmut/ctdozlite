@@ -8,7 +8,8 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{
-            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
+            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_ALLCHILDREN, RDW_ERASE,
+            RDW_FRAME, RDW_INTERNALPAINT, RDW_INVALIDATE,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -54,7 +55,7 @@ struct ParkedWindow {
 }
 
 impl ParkedWindow {
-    fn capture(hwnd: HWND) -> io::Result<Self> {
+    fn capture_with_style(hwnd: HWND, style_override: Option<isize>) -> io::Result<Self> {
         let mut placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -64,9 +65,10 @@ impl ParkedWindow {
             if GetWindowPlacement(hwnd, &mut placement) == 0 {
                 return Err(io::Error::last_os_error());
             }
+            let style = style_override.unwrap_or_else(|| GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
             Ok(Self {
                 hwnd,
-                style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+                style,
                 placement,
             })
         }
@@ -112,22 +114,62 @@ impl ParkedWindow {
 
     fn restore(&self) {
         let mut placement = self.placement;
-        if placement.showCmd == SW_SHOWMINIMIZED as u32 {
-            placement.showCmd = if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
-                SW_SHOWMAXIMIZED as u32
-            } else {
-                SW_SHOWNORMAL as u32
-            };
-        }
+        placement.showCmd = normalized_restore_show_cmd(placement.showCmd, placement.flags);
+        super::win32_frameless::set_window_cloaked(self.hwnd as usize, false);
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
-            SetWindowRgn(self.hwnd, null_mut(), 0);
+            SetWindowRgn(self.hwnd, null_mut(), 1);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
+            let _ = SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
             }
+            if IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 {
+                ShowWindow(self.hwnd, placement.showCmd as i32);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = BringWindowToTop(self.hwnd);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = RedrawWindow(
+                self.hwnd,
+                std::ptr::null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
+    }
+}
+
+/// Normalizes any hidden, inactive, or minimized saved `WINDOWPLACEMENT.showCmd` to a visible active command.
+fn normalized_restore_show_cmd(show_cmd: u32, flags: u32) -> u32 {
+    if matches!(
+        show_cmd as i32,
+        SW_HIDE | SW_SHOWNOACTIVATE | SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE
+    ) {
+        if flags & WPF_RESTORETOMAXIMIZED != 0 {
+            SW_SHOWMAXIMIZED as u32
+        } else {
+            SW_SHOWNORMAL as u32
+        }
+    } else {
+        show_cmd
     }
 }
 
@@ -137,7 +179,19 @@ impl Tray {
     /// # Errors
     /// Returns an error if the callback window or shell icon cannot be created.
     pub(super) fn new(ctx: &egui::Context, hwnd: usize) -> io::Result<Self> {
-        let parked_window = ParkedWindow::capture(hwnd as HWND)?;
+        Self::new_with_ex_style(ctx, hwnd, None)
+    }
+
+    /// Install the tray icon while preserving an explicit pre-stealth `GWL_EXSTYLE` for restore.
+    ///
+    /// # Errors
+    /// Returns an error if the callback window or shell icon cannot be created.
+    pub(super) fn new_with_ex_style(
+        ctx: &egui::Context,
+        hwnd: usize,
+        orig_ex_style: Option<isize>,
+    ) -> io::Result<Self> {
+        let parked_window = ParkedWindow::capture_with_style(hwnd as HWND, orig_ex_style)?;
         // SAFETY: The GUI thread owns the class and keeps callbacks alive until DestroyWindow.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
@@ -430,5 +484,33 @@ mod tests {
             assert_eq!(pcwstr_to_string(en_open), "Open ctdozlite");
             assert_eq!(pcwstr_to_string(en_quit), "Quit ctdozlite");
         }
+    }
+
+    #[test]
+    fn normalized_restore_show_cmd_restores_all_hidden_and_minimized_states() {
+        for hidden_or_min in [
+            SW_HIDE as u32,
+            SW_SHOWNOACTIVATE as u32,
+            SW_SHOWMINIMIZED as u32,
+            SW_MINIMIZE as u32,
+            SW_SHOWMINNOACTIVE as u32,
+        ] {
+            assert_eq!(
+                normalized_restore_show_cmd(hidden_or_min, 0),
+                SW_SHOWNORMAL as u32
+            );
+            assert_eq!(
+                normalized_restore_show_cmd(hidden_or_min, WPF_RESTORETOMAXIMIZED),
+                SW_SHOWMAXIMIZED as u32
+            );
+        }
+        assert_eq!(
+            normalized_restore_show_cmd(SW_SHOWNORMAL as u32, 0),
+            SW_SHOWNORMAL as u32
+        );
+        assert_eq!(
+            normalized_restore_show_cmd(SW_SHOWMAXIMIZED as u32, 0),
+            SW_SHOWMAXIMIZED as u32
+        );
     }
 }

@@ -945,11 +945,23 @@ impl ZaloGuiApp {
                 let mut paused = false;
                 let anim_enabled = self.settings.animations_enabled;
                 let anim_speed = self.settings.normalized_animation_speed();
+                #[cfg(target_os = "windows")]
+                let mut frameless_synced = popup.frameless_synced;
 
                 ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                     #[cfg(target_os = "windows")]
-                    if super::win32_frameless::sync_frameless_window_by_title(popup_title, true) {
-                        vp_ctx.request_repaint();
+                    if !frameless_synced {
+                        if let Some(changed) =
+                            super::win32_frameless::sync_frameless_window_by_title(
+                                popup_title,
+                                true,
+                            )
+                        {
+                            frameless_synced = true;
+                            if changed {
+                                vp_ctx.request_repaint();
+                            }
+                        }
                     }
                     if vp_ctx.style().visuals.dark_mode != pal.is_dark {
                         pal.apply_to_ctx_with_anim(vp_ctx, anim_enabled, anim_speed);
@@ -1027,8 +1039,15 @@ impl ZaloGuiApp {
                                 close_popup = true;
                             }
                         });
+                    if close_popup {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
                 });
 
+                #[cfg(target_os = "windows")]
+                {
+                    popup.frameless_synced = frameless_synced;
+                }
                 if paused {
                     popup.created_at = std::time::Instant::now();
                 }
@@ -1049,6 +1068,7 @@ impl ZaloGuiApp {
                     .with_always_on_top()
                     .with_taskbar(false)
                     .with_resizable(false)
+                    .with_active(false)
                     .with_position(corner_pos)
                     .with_inner_size([popup_w, popup_h]);
 
@@ -1067,11 +1087,23 @@ impl ZaloGuiApp {
                 let mut paused = !draft_local.trim().is_empty();
                 let anim_enabled = self.settings.animations_enabled;
                 let anim_speed = self.settings.normalized_animation_speed();
+                #[cfg(target_os = "windows")]
+                let mut frameless_synced = popup.frameless_synced;
 
                 ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
                     #[cfg(target_os = "windows")]
-                    if super::win32_frameless::sync_frameless_window_by_title(popup_title, true) {
-                        vp_ctx.request_repaint();
+                    if !frameless_synced {
+                        if let Some(changed) =
+                            super::win32_frameless::sync_frameless_window_by_title(
+                                popup_title,
+                                true,
+                            )
+                        {
+                            frameless_synced = true;
+                            if changed {
+                                vp_ctx.request_repaint();
+                            }
+                        }
                     }
                     if vp_ctx.style().visuals.dark_mode != pal.is_dark {
                         pal.apply_to_ctx_with_anim(vp_ctx, anim_enabled, anim_speed);
@@ -1376,8 +1408,15 @@ impl ZaloGuiApp {
                                 pal.primary,
                             );
                         });
+                    if close_popup {
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
                 });
 
+                #[cfg(target_os = "windows")]
+                {
+                    popup.frameless_synced = frameless_synced;
+                }
                 popup.reply_draft = draft_local;
                 if paused {
                     popup.created_at = std::time::Instant::now();
@@ -1386,6 +1425,8 @@ impl ZaloGuiApp {
         }
         if close_popup {
             self.incoming_popup = None;
+            #[cfg(target_os = "windows")]
+            self.win_post_notify_action.schedule(false);
             ctx.request_repaint();
         }
         if allow_interact {
@@ -1421,11 +1462,34 @@ impl ZaloGuiApp {
             }
             if let Some(tid) = jump_to_tid {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.selected_thread_index = idx;
-                    self.unread_counts.remove(&tid);
+                    let is_hidden = self
+                        .threads
+                        .get(idx)
+                        .map(|t| t.presentation.hidden)
+                        .unwrap_or(false);
+                    if !self.is_thread_hidden_locked(&tid, is_hidden) {
+                        self.switch_thread_with_draft(idx);
+                        self.unread_counts.remove(&tid);
+                        self.reaction_unread_counts.remove(&tid);
+                        let total_unread: usize = self.unread_counts.values().sum();
+                        let title = if total_unread > 0 {
+                            format!("({total_unread}) ctdozlite")
+                        } else {
+                            "ctdozlite".to_string()
+                        };
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    }
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                #[cfg(target_os = "windows")]
+                {
+                    self.win_post_notify_action.schedule(true);
+                    ctx.request_repaint();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
         }
 

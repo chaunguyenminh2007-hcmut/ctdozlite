@@ -10,8 +10,8 @@
 use anyhow::Result;
 use session::Session;
 pub use zalo_rust::{
-    account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
-    feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
+    account_manager, agent, api_mcp, audio, auth, autostart, call, chat, clock, crypto, data_dir,
+    endpoints, feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
     param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
     store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
@@ -131,6 +131,7 @@ fn main() -> Result<()> {
     let force_logout = args.iter().any(|a| a == "--logout");
     let force_mcp = args.iter().any(|a| a == "--mcp");
     let migrate_zalo_pc = args.iter().any(|a| a == "--migrate-zalo-pc");
+    let start_hidden = autostart::wants_start_hidden(&args);
     // --auth status|set <key>|clear : manage the LLM API key (own auth, never opencode's).
     if let Some(i) = args.iter().position(|a| a == "--auth") {
         let sub = args.get(i + 1).cloned().unwrap_or_else(|| "status".into());
@@ -246,6 +247,9 @@ fn main() -> Result<()> {
             }
             Ok(single_instance::Acquired::AlreadyRunning) if !launches_gui => {
                 eprintln!("ctdozlite đang chạy: hãy thoát ứng dụng trước khi đăng xuất.");
+                return Ok(());
+            }
+            Ok(single_instance::Acquired::AlreadyRunning) if start_hidden => {
                 return Ok(());
             }
             Ok(single_instance::Acquired::AlreadyRunning) => {
@@ -439,6 +443,9 @@ fn main() -> Result<()> {
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([480.0, 360.0])
             .with_title("ctdozlite");
+        if start_hidden {
+            viewport = viewport.with_active(false).with_visible(false);
+        }
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
@@ -475,6 +482,7 @@ fn main() -> Result<()> {
                     app_session,
                     dev_mode,
                     initial_threads,
+                    start_hidden,
                 )))
             }),
         )

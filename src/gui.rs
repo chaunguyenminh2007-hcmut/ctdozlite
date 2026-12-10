@@ -145,10 +145,78 @@ fn compute_resized_rect(
     r
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+fn is_valid_wgl_proc_addr(addr: usize) -> bool {
+    !matches!(addr, 0 | 1 | 2 | 3 | usize::MAX)
+}
+
+/// Deferred post-notification Windows recovery state so focus restoration and WGL swap-interval
+/// refresh execute strictly after a secondary popup viewport has been destroyed or a parked tray
+/// window has finished its `WM_SIZE` restoration.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WinPostNotifyAction {
+    #[default]
+    None,
+    RefreshWglOnly(u8),
+    ActivateAndRefresh(u8),
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WinPostNotifyStep {
+    Idle,
+    WaitFrame { unminimize_now: bool },
+    RefreshWglOnly,
+    ActivateAndRefresh,
+}
+
+impl WinPostNotifyAction {
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(super) fn schedule(&mut self, activate: bool) {
+        if activate || matches!(self, Self::ActivateAndRefresh(_)) {
+            *self = Self::ActivateAndRefresh(2);
+        } else {
+            *self = Self::RefreshWglOnly(2);
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(super) fn step(&mut self) -> WinPostNotifyStep {
+        match *self {
+            Self::None => WinPostNotifyStep::Idle,
+            Self::RefreshWglOnly(n) if n > 1 => {
+                *self = Self::RefreshWglOnly(n - 1);
+                WinPostNotifyStep::WaitFrame {
+                    unminimize_now: false,
+                }
+            }
+            Self::RefreshWglOnly(_) => {
+                *self = Self::None;
+                WinPostNotifyStep::RefreshWglOnly
+            }
+            Self::ActivateAndRefresh(n) if n > 1 => {
+                *self = Self::ActivateAndRefresh(n - 1);
+                WinPostNotifyStep::WaitFrame {
+                    unminimize_now: true,
+                }
+            }
+            Self::ActivateAndRefresh(_) => {
+                *self = Self::None;
+                WinPostNotifyStep::ActivateAndRefresh
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_frameless {
-    use super::WinRect;
-    use std::sync::{Mutex, OnceLock};
+    use super::{is_valid_wgl_proc_addr, WinRect};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    };
 
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
@@ -167,22 +235,33 @@ mod win32_frameless {
     const STRIP_STYLE_MASK: u32 = WS_CAPTION | WS_THICKFRAME;
 
     const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_WINDOWEDGE: u32 = 0x0000_0100;
     const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
     const STRIP_EX_STYLE_MASK: u32 = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
+    const DWMWA_CLOAK: u32 = 13;
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_NOCOPYBITS: u32 = 0x0100;
+    const HWND_TOP: usize = 0;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_ALLCHILDREN: u32 = 0x0080;
+    const RDW_FRAME: u32 = 0x0400;
 
     const GW_OWNER: u32 = 4;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SPI_GETWORKAREA: u32 = 0x0030;
 
     static ORIG_WNDPROCS: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
+    static STARTUP_STEALTH_HWND: AtomicUsize = AtomicUsize::new(0);
 
     #[repr(C)]
     struct StyleStruct {
@@ -217,6 +296,8 @@ mod win32_frameless {
     #[link(name = "opengl32")]
     extern "system" {
         fn wglGetCurrentDC() -> usize;
+        fn wglGetCurrentContext() -> usize;
+        fn wglGetProcAddress(lpsz_proc: *const u8) -> usize;
     }
 
     #[link(name = "kernel32")]
@@ -234,8 +315,15 @@ mod win32_frameless {
         ) -> i32;
     }
 
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> usize;
+        fn DeleteObject(ho: usize) -> i32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
+        fn SetWindowRgn(hwnd: usize, hrgn: usize, b_redraw: i32) -> i32;
         fn WindowFromDC(hdc: usize) -> usize;
         fn GetActiveWindow() -> usize;
         fn EnumThreadWindows(
@@ -247,6 +335,21 @@ mod win32_frameless {
         fn GetWindowTextW(hwnd: usize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn IsWindow(hwnd: usize) -> i32;
         fn IsWindowVisible(hwnd: usize) -> i32;
+        fn IsIconic(hwnd: usize) -> i32;
+        fn ShowWindow(hwnd: usize, n_cmd_show: i32) -> i32;
+        fn GetForegroundWindow() -> usize;
+        fn SetForegroundWindow(hwnd: usize) -> i32;
+        fn BringWindowToTop(hwnd: usize) -> i32;
+        fn SetActiveWindow(hwnd: usize) -> usize;
+        fn SetFocus(hwnd: usize) -> usize;
+        fn GetWindowThreadProcessId(hwnd: usize, lpdw_process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+        fn RedrawWindow(
+            hwnd: usize,
+            lprc_update: *const WinRect,
+            hrgn_update: usize,
+            flags: u32,
+        ) -> i32;
         fn GetWindowLongW(hwnd: usize, n_index: i32) -> i32;
         fn SetWindowLongW(hwnd: usize, n_index: i32, dw_new_long: i32) -> i32;
         #[cfg(target_pointer_width = "64")]
@@ -349,11 +452,21 @@ mod win32_frameless {
             if style_kind == GWL_STYLE {
                 style_struct.style_new = strip_style_bits(style_struct.style_new);
             } else if style_kind == GWL_EXSTYLE {
-                style_struct.style_new = strip_ex_style_bits(style_struct.style_new);
+                let mut next = strip_ex_style_bits(style_struct.style_new);
+                if STARTUP_STEALTH_HWND.load(Ordering::Acquire) == hwnd {
+                    next = (next | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+                }
+                style_struct.style_new = next;
             }
         }
 
         let orig = if msg == WM_NCDESTROY {
+            let _ = STARTUP_STEALTH_HWND.compare_exchange(
+                hwnd,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             let removed = remove_orig_wndproc(hwnd);
             if removed != 0 {
                 // SAFETY: Restoring original `WndProc` on `WM_NCDESTROY` detaches subclass cleanly.
@@ -544,12 +657,89 @@ mod win32_frameless {
         (newly_subclassed, style_changed)
     }
 
+    /// Toggles DWM cloaking on `hwnd` so silent startup never composites a visible frame.
+    pub(super) fn set_window_cloaked(hwnd: usize, cloaked: bool) {
+        if !is_valid_window(hwnd) {
+            return;
+        }
+        let flag: u32 = u32::from(cloaked);
+        // SAFETY: `hwnd` was verified by `IsWindow` and `flag` is a valid stack DWORD.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &flag,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+    }
+
+    /// Cloaks `hwnd`, clips it to an empty region, and holds `WS_EX_TOOLWINDOW` across `eframe`'s
+    /// first-frame `set_visible(true)` so launching with `--start-hidden` shows zero window or taskbar flash.
+    pub(super) fn begin_startup_stealth(hwnd: usize) -> Option<isize> {
+        if !is_valid_window(hwnd) {
+            return None;
+        }
+        // SAFETY: `hwnd` was verified by `IsWindow` on the GUI thread.
+        unsafe {
+            let orig_ex = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & !WS_EX_TOOLWINDOW;
+            STARTUP_STEALTH_HWND.store(hwnd, Ordering::Release);
+            set_window_cloaked(hwnd, true);
+            let empty_rgn = CreateRectRgn(0, 0, 0, 0);
+            if empty_rgn != 0 && SetWindowRgn(hwnd, empty_rgn, 0) == 0 {
+                let _ = DeleteObject(empty_rgn);
+            }
+            let hidden_ex = (orig_ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, hidden_ex as i32);
+            Some(orig_ex as isize)
+        }
+    }
+
+    /// Releases the `WM_STYLECHANGING` tool-window override for `hwnd` once tray parking takes over.
+    pub(super) fn clear_startup_stealth_guard(hwnd: usize) {
+        let _ =
+            STARTUP_STEALTH_HWND.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Re-arms the `WM_STYLECHANGING` tool-window override while waiting to retry tray registration.
+    pub(super) fn rearm_startup_stealth_guard(hwnd: usize) {
+        if is_valid_window(hwnd) {
+            STARTUP_STEALTH_HWND.store(hwnd, Ordering::Release);
+        }
+    }
+
+    /// Tears down the silent-startup cloak, region clip, and tool-window style override on `hwnd`.
+    pub(super) fn abort_startup_stealth(hwnd: usize, orig_ex_style: Option<isize>) {
+        clear_startup_stealth_guard(hwnd);
+        if !is_valid_window(hwnd) {
+            return;
+        }
+        // SAFETY: `hwnd` was verified by `IsWindow` on the GUI thread.
+        unsafe {
+            let _ = SetWindowRgn(hwnd, 0, 1);
+            if let Some(ex) = orig_ex_style {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+            }
+            set_window_cloaked(hwnd, false);
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
     /// Protects secondary frameless viewports (such as the corner notification popup) identified by
-    /// their exact title on the GUI thread, returning `true` when style/subclass was just applied.
-    pub(super) fn sync_frameless_window_by_title(title: &str, rounded_corners: bool) -> bool {
+    /// their exact title on the GUI thread, returning `None` until the HWND exists or `Some(changed)`
+    /// once subclassed/synced.
+    pub(super) fn sync_frameless_window_by_title(title: &str, rounded_corners: bool) -> Option<bool> {
         let matched = find_thread_window_by_title(title);
         if matched == 0 {
-            return false;
+            return None;
         }
         let (newly_subclassed, style_changed) = install_frameless_subclass(matched);
         if rounded_corners && (newly_subclassed || style_changed) {
@@ -567,7 +757,85 @@ mod win32_frameless {
                 )
             };
         }
-        newly_subclassed || style_changed
+        Some(newly_subclassed || style_changed)
+    }
+
+    /// Restores and foregrounds `hwnd` cleanly without injecting synthetic Alt keystrokes,
+    /// flushing cached Win32/DWM frame state so GPU drivers resume full refresh cadence.
+    pub(super) fn restore_and_focus_window(hwnd: usize) -> bool {
+        if !is_valid_window(hwnd) {
+            return false;
+        }
+        // SAFETY: `hwnd` was verified via `IsWindow` on the owning GUI thread.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                let fg = GetForegroundWindow();
+                let cur_tid = GetCurrentThreadId();
+                let fg_tid = if fg != 0 {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                if fg_tid != 0 && fg_tid != cur_tid {
+                    let attached = AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetActiveWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+                    }
+                }
+            }
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                0,
+                RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+            GetForegroundWindow() == hwnd
+        }
+    }
+
+    /// Re-synchronizes `wglSwapIntervalEXT(1)` on `hwnd`'s active WGL context via a `0 -> 1` reset
+    /// after closing a secondary WGL viewport or restoring from iconic tray parking.
+    pub(super) fn refresh_wgl_swap_interval_for(hwnd: usize) -> bool {
+        if !is_valid_window(hwnd) {
+            return false;
+        }
+        // SAFETY: Runs on the GUI thread with a verified `HWND`; we check current DC/HGLRC
+        // ownership and validate the WGL extension pointer against all MSDN error sentinels.
+        unsafe {
+            let hdc = wglGetCurrentDC();
+            let hglrc = wglGetCurrentContext();
+            if hdc == 0 || hglrc == 0 || WindowFromDC(hdc) != hwnd {
+                return false;
+            }
+            let proc_addr = wglGetProcAddress(c"wglSwapIntervalEXT".as_ptr().cast());
+            if !is_valid_wgl_proc_addr(proc_addr) {
+                return false;
+            }
+            let set_swap_interval: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(proc_addr);
+            let _ = set_swap_interval(0);
+            set_swap_interval(1) != 0
+        }
     }
 
     pub(super) fn get_window_rect(hwnd: usize) -> Option<WinRect> {
@@ -1149,6 +1417,8 @@ pub enum GuiEvent {
         error: Option<String>,
         /// Why the phone (Sync V2) step could not start, captured by the worker for this run.
         phone_error: Option<String>,
+        phone_confirmed: bool,
+        phone_imported: usize,
         warnings: Vec<String>,
     },
     /// Result of pinning/unpinning a single chat message through the group-board API.
@@ -1334,12 +1604,15 @@ pub enum GuiEvent {
 
 /// Summary shown when phone sync ends. `phone_error` explains why the phone step
 /// could not start (e.g. Zalo PC missing) while the Cloud/group phases still ran.
+#[allow(clippy::too_many_arguments)]
 fn phone_sync_completion_message(
     added: usize,
     active_threads: usize,
     cancelled: bool,
     error: Option<&str>,
     phone_error: Option<&str>,
+    phone_confirmed: bool,
+    phone_imported: usize,
     warnings: &[String],
     en: bool,
 ) -> String {
@@ -1360,6 +1633,8 @@ fn phone_sync_completion_message(
         };
         let phone_note = match phone_error {
             Some(err) => format!("Could not sync from phone: {err}"),
+            None if phone_imported > 0 => format!("Imported {phone_imported} message(s) from phone."),
+            None if phone_confirmed => "Phone sync completed.".to_string(),
             None => "Phone history has not been imported into the app.".to_string(),
         };
         let warning_note = warnings
@@ -1379,6 +1654,8 @@ fn phone_sync_completion_message(
     };
     let phone_note = match phone_error {
         Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
+        None if phone_imported > 0 => format!("Đã nhập {phone_imported} tin nhắn từ điện thoại."),
+        None if phone_confirmed => "Đã hoàn tất đồng bộ từ điện thoại.".to_string(),
         None => "Lịch sử điện thoại chưa được tải vào ứng dụng.".to_string(),
     };
     let warning_note = warnings
@@ -1710,6 +1987,8 @@ pub(crate) struct AppSettings {
     show_all_contacts: bool,
     language: String,
     close_to_tray: bool,
+    #[serde(default)]
+    auto_start_hidden: bool,
     remember_login: bool,
     download_dir: String,
     #[serde(default)]
@@ -1805,6 +2084,7 @@ impl Default for AppSettings {
             show_all_contacts: false,
             language: "Tiếng Việt".into(),
             close_to_tray: true,
+            auto_start_hidden: false,
             remember_login: true,
             download_dir: default_dl,
             storage_root: String::new(),
@@ -1981,6 +2261,8 @@ pub(crate) struct IncomingPopupState {
     pub(crate) unread_total: usize,
     pub(crate) created_at: std::time::Instant,
     pub(crate) reply_draft: String,
+    #[cfg(target_os = "windows")]
+    pub(crate) frameless_synced: bool,
 }
 
 impl IncomingPopupState {
@@ -2001,6 +2283,8 @@ impl IncomingPopupState {
             unread_total: unread_total.max(1),
             created_at: std::time::Instant::now(),
             reply_draft: String::new(),
+            #[cfg(target_os = "windows")]
+            frameless_synced: false,
         }
     }
 }
@@ -2496,6 +2780,9 @@ pub struct ZaloGuiApp {
     windows_quit_deadline_secs: Option<f64>,
     #[cfg(windows)]
     windows_quit_ready: bool,
+    startup_hide_state: StartupHideState,
+    #[cfg(windows)]
+    startup_orig_ex_style: Option<isize>,
     settings_modal_open: bool,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
@@ -2601,6 +2888,8 @@ pub struct ZaloGuiApp {
     win_restore_rect: Option<WinRect>,
     #[cfg(target_os = "windows")]
     win_resize_drag: Option<WinResizeDrag>,
+    #[cfg(target_os = "windows")]
+    pub(super) win_post_notify_action: WinPostNotifyAction,
     /// Persisted application lock configuration loaded from `app_lock.json`.
     pub(super) app_lock_config: crate::app_lock::AppLockConfig,
     /// Whether the lock screen gate currently hides workspace and login content.
@@ -2811,14 +3100,59 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Coordinates hiding the root window immediately after `eframe`'s first-frame `set_visible(true)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupHideState {
+    Inactive,
+    AwaitFirstPresent,
+    ReadyToPark { retries: u8 },
+}
+
+impl StartupHideState {
+    const MAX_TRAY_RETRIES: u8 = 15;
+
+    fn is_active(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+
+    fn advance_first_frame(&mut self) -> bool {
+        if matches!(*self, Self::AwaitFirstPresent) {
+            *self = Self::ReadyToPark { retries: 0 };
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_retry_or_exhaust(&mut self) -> bool {
+        match *self {
+            Self::ReadyToPark { retries } if retries < Self::MAX_TRAY_RETRIES => {
+                *self = Self::ReadyToPark {
+                    retries: retries + 1,
+                };
+                true
+            }
+            _ => {
+                *self = Self::Inactive;
+                false
+            }
+        }
+    }
+}
+
 impl ZaloGuiApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut session: Session,
         dev_mode: bool,
         initial_threads: Vec<Thread>,
+        start_hidden: bool,
     ) -> Self {
         let mut loaded_settings = AppSettings::load();
+        loaded_settings.auto_start_hidden = crate::autostart::is_enabled();
+        if loaded_settings.auto_start_hidden {
+            let _ = crate::autostart::refresh_if_stale();
+        }
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
         cc.egui_ctx.set_zoom_factor(safe_scale);
@@ -2910,13 +3244,36 @@ impl ZaloGuiApp {
                     .map(|t| t.id.clone()),
             );
         }
+        let (initial_friend_ids, initial_friends_loaded) =
+            match crate::chat::load_friend_ids_cache_for(&user_uin) {
+                Some(ids) => (ids.into_iter().collect::<HashSet<String>>(), true),
+                None => (HashSet::new(), false),
+            };
+        let empty_status_map = HashMap::new();
         let selected_thread_index = threads
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                !loaded_settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
+                !loaded_settings.hidden_threads.contains(&t.id)
+                    && !t.presentation.hidden
+                    && !crate::chat::is_stranger_thread(
+                        t,
+                        &initial_friend_ids,
+                        initial_friends_loaded,
+                        &user_uin,
+                        &empty_status_map,
+                    )
             })
             .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
+            .or_else(|| {
+                threads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        !loaded_settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
+                    })
+                    .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
+            })
             .or_else(|| {
                 threads
                     .iter()
@@ -2939,6 +3296,17 @@ impl ZaloGuiApp {
 
         let initial_en = crate::gui::theme::is_english(&loaded_settings.language);
         crate::i18n::set_english(initial_en);
+        #[cfg(target_os = "windows")]
+        let (initial_win_hwnd, initial_startup_ex_style) = {
+            let hwnd = win32_frameless::find_window_hwnd();
+            let _ = win32_frameless::install_frameless_subclass(hwnd);
+            let orig_ex = if start_hidden {
+                win32_frameless::begin_startup_stealth(hwnd)
+            } else {
+                None
+            };
+            (hwnd, orig_ex)
+        };
         let app = Self {
             dark_mode,
             theme_dirty: false,
@@ -3060,8 +3428,8 @@ impl ZaloGuiApp {
             translate_generation: HashMap::new(),
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
-            friend_ids: HashSet::new(),
-            friends_loaded: false,
+            friend_ids: initial_friend_ids,
+            friends_loaded: initial_friends_loaded,
             strangers_drawer_open: false,
             probed_stranger_ids: HashSet::new(),
             checking_friend_status: HashSet::new(),
@@ -3108,6 +3476,13 @@ impl ZaloGuiApp {
             windows_quit_deadline_secs: None,
             #[cfg(windows)]
             windows_quit_ready: false,
+            startup_hide_state: if start_hidden {
+                StartupHideState::AwaitFirstPresent
+            } else {
+                StartupHideState::Inactive
+            },
+            #[cfg(windows)]
+            startup_orig_ex_style: initial_startup_ex_style,
             settings_modal_open: false,
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
@@ -3188,21 +3563,19 @@ impl ZaloGuiApp {
             vanish_user_disabled: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
-            win_hwnd: {
-                let hwnd = win32_frameless::find_window_hwnd();
-                let _ = win32_frameless::install_frameless_subclass(hwnd);
-                hwnd
-            },
+            win_hwnd: initial_win_hwnd,
             #[cfg(target_os = "windows")]
             win_maximized: false,
             #[cfg(target_os = "windows")]
             win_restore_rect: None,
             #[cfg(target_os = "windows")]
             win_resize_drag: None,
+            #[cfg(target_os = "windows")]
+            win_post_notify_action: WinPostNotifyAction::None,
             app_lock_config,
             app_locked: start_locked,
             app_lock_ui: AppLockUiState {
-                focus_requested: start_locked,
+                focus_requested: start_locked && !start_hidden,
                 corrupted_config: corrupted,
                 ..Default::default()
             },
@@ -3247,6 +3620,9 @@ impl ZaloGuiApp {
                 let _ = wtx.send(WorkerCmd::RequestQr);
             }
             let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
+        }
+        if start_hidden {
+            cc.egui_ctx.request_repaint();
         }
         app
     }
@@ -7165,6 +7541,8 @@ impl ZaloGuiApp {
                     cancelled,
                     error,
                     phone_error,
+                    phone_confirmed,
+                    phone_imported,
                     warnings,
                 } => {
                     self.phone_sync_progress = 0.0;
@@ -7217,6 +7595,8 @@ impl ZaloGuiApp {
                         cancelled,
                         error.as_deref(),
                         phone_error.as_deref(),
+                        phone_confirmed,
+                        phone_imported,
                         &warnings,
                         en,
                     );
@@ -7861,8 +8241,40 @@ impl ZaloGuiApp {
                     {
                         continue;
                     }
+                    let was_loaded = self.friends_loaded;
                     self.friend_ids = friend_ids.into_iter().collect();
                     self.friends_loaded = true;
+                    if !was_loaded && self.thread_filter != ThreadFilter::Strangers {
+                        let cur_is_stranger = self.threads.get(self.selected_thread_index).is_some_and(|t| {
+                            crate::chat::is_stranger_thread(
+                                t,
+                                &self.friend_ids,
+                                true,
+                                &self.user_uin,
+                                &self.friend_status_map,
+                            )
+                        });
+                        if cur_is_stranger {
+                            if let Some((idx, _)) = self
+                                .threads
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| {
+                                    !self.is_thread_hidden(&t.id, t.presentation.hidden)
+                                        && !crate::chat::is_stranger_thread(
+                                            t,
+                                            &self.friend_ids,
+                                            true,
+                                            &self.user_uin,
+                                            &self.friend_status_map,
+                                        )
+                                })
+                                .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
+                            {
+                                self.selected_thread_index = idx;
+                            }
+                        }
+                    }
                     self.thread_list_cache = None;
                     self.queue_stranger_status_probes(None);
                 }
@@ -8077,7 +8489,10 @@ impl eframe::App for ZaloGuiApp {
             }
         }
         #[cfg(windows)]
-        drop(self.windows_tray.take());
+        {
+            win32_frameless::clear_startup_stealth_guard(self.win_hwnd);
+            drop(self.windows_tray.take());
+        }
         #[cfg(not(windows))]
         self.settings.save();
         if !self.settings.remember_login {
@@ -8091,12 +8506,34 @@ impl ZaloGuiApp {
     fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.update_windows_close(ctx);
-        if !self.is_parked_in_windows_tray() {
+        if !self.is_parked_in_windows_tray() && !self.startup_hide_state.is_active() {
             self.ensure_windows_frameless_subclass(ctx);
+            self.process_win_post_notify_action(ctx);
         }
 
         #[cfg(not(windows))]
         {
+            if crate::single_instance::take_show_request() && self.startup_hide_state.is_active() {
+                self.startup_hide_state = StartupHideState::Inactive;
+            }
+            if self.startup_hide_state.advance_first_frame() {
+                ctx.request_repaint();
+                return;
+            }
+            if matches!(self.startup_hide_state, StartupHideState::ReadyToPark { .. }) {
+                self.startup_hide_state = StartupHideState::Inactive;
+                #[cfg(target_os = "macos")]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                #[cfg(target_os = "linux")]
+                {
+                    if self.tray.is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                }
+                return;
+            }
             let quit_now = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Q))
                 || self.take_tray_quit_request();
             if quit_now {
@@ -8213,7 +8650,7 @@ impl ZaloGuiApp {
         }
 
         #[cfg(windows)]
-        if parked || self.allow_quit {
+        if parked || self.startup_hide_state.is_active() || self.allow_quit {
             return;
         }
 
@@ -8483,6 +8920,45 @@ impl ZaloGuiApp {
                 let (newly_subclassed, style_changed) =
                     win32_frameless::install_frameless_subclass(hwnd);
                 if newly_subclassed || style_changed {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = ctx;
+    }
+
+    fn process_win_post_notify_action(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        {
+            if self.incoming_popup.is_some() {
+                return;
+            }
+            match self.win_post_notify_action.step() {
+                WinPostNotifyStep::Idle => {}
+                WinPostNotifyStep::WaitFrame { unminimize_now } => {
+                    if unminimize_now {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    }
+                    ctx.request_repaint();
+                }
+                WinPostNotifyStep::RefreshWglOnly => {
+                    let hwnd = self.resolve_windows_hwnd();
+                    if hwnd != 0 {
+                        let _ = win32_frameless::refresh_wgl_swap_interval_for(hwnd);
+                    }
+                }
+                WinPostNotifyStep::ActivateAndRefresh => {
+                    let hwnd = self.resolve_windows_hwnd();
+                    if hwnd != 0 {
+                        let is_fg = win32_frameless::restore_and_focus_window(hwnd);
+                        let _ = win32_frameless::refresh_wgl_swap_interval_for(hwnd);
+                        if !is_fg {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -10066,10 +10542,17 @@ impl ZaloGuiApp {
     fn restore_windows_tray(&mut self, ctx: &egui::Context) {
         if let Some(tray) = self.windows_tray.take() {
             tray.restore_window();
+            let hwnd = self.resolve_windows_hwnd();
+            let is_fg = hwnd != 0 && win32_frameless::restore_and_focus_window(hwnd);
             if self.app_locked {
                 self.app_lock_ui.focus_requested = true;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if !is_fg {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.win_post_notify_action.schedule(true);
+            ctx.request_repaint();
             ensure_cjk_font(ctx, thread_texts(&self.threads));
         }
     }
@@ -10102,7 +10585,23 @@ impl ZaloGuiApp {
             && !self.allow_quit
             && action != Some(Action::Quit)
         {
-            if self.windows_tray.is_some() {
+            if self.startup_hide_state.is_active() {
+                let hwnd = self.resolve_windows_hwnd();
+                let orig_ex = self.startup_orig_ex_style.take();
+                self.startup_hide_state = StartupHideState::Inactive;
+                win32_frameless::abort_startup_stealth(hwnd, orig_ex);
+                let is_fg = hwnd != 0 && win32_frameless::restore_and_focus_window(hwnd);
+                if self.app_locked {
+                    self.app_lock_ui.focus_requested = true;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if !is_fg {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                self.win_post_notify_action.schedule(true);
+                ctx.request_repaint();
+            } else if self.windows_tray.is_some() {
                 self.restore_windows_tray(ctx);
             } else {
                 if self.app_locked {
@@ -10111,6 +10610,43 @@ impl ZaloGuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        if self.startup_hide_state.advance_first_frame() {
+            ctx.request_repaint();
+            return;
+        }
+        if matches!(self.startup_hide_state, StartupHideState::ReadyToPark { .. }) {
+            let hwnd = self.resolve_windows_hwnd();
+            if self.windows_tray.is_some() || self.allow_quit {
+                let orig_ex = self.startup_orig_ex_style.take();
+                self.startup_hide_state = StartupHideState::Inactive;
+                win32_frameless::abort_startup_stealth(hwnd, orig_ex);
+            } else {
+                win32_frameless::clear_startup_stealth_guard(hwnd);
+                match windows_tray::Tray::new_with_ex_style(ctx, hwnd, self.startup_orig_ex_style) {
+                    Ok(tray) => {
+                        win32_frameless::set_window_cloaked(hwnd, false);
+                        self.windows_tray = Some(tray);
+                        self.startup_hide_state = StartupHideState::Inactive;
+                        self.startup_orig_ex_style = None;
+                        self.incoming_popup = None;
+                        self.win_post_notify_action = WinPostNotifyAction::None;
+                        self.try_trigger_lock(ctx);
+                    }
+                    Err(err) => {
+                        if self.startup_hide_state.record_retry_or_exhaust() {
+                            win32_frameless::rearm_startup_stealth_guard(hwnd);
+                            ctx.request_repaint_after(Duration::from_millis(500));
+                        } else {
+                            crate::logger::log_error("gui::windows_tray", &err.to_string());
+                            let orig_ex = self.startup_orig_ex_style.take();
+                            win32_frameless::abort_startup_stealth(hwnd, orig_ex);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    }
+                }
             }
         }
 
@@ -10139,6 +10675,7 @@ impl ZaloGuiApp {
                         Ok(tray) => {
                             self.windows_tray = Some(tray);
                             self.incoming_popup = None;
+                            self.win_post_notify_action = WinPostNotifyAction::None;
                             self.try_trigger_lock(ctx);
                         }
                         Err(err) => {
@@ -10595,5 +11132,71 @@ mod tray_bubble_tests {
             incoming_call_status_text(false, "Alice", true, true),
             "📲 Incoming video call from Alice…"
         );
+    }
+
+    #[test]
+    fn win_post_notify_action_defers_activation_and_never_downgrades() {
+        let mut action = WinPostNotifyAction::None;
+        assert_eq!(action.step(), WinPostNotifyStep::Idle);
+
+        action.schedule(false);
+        assert_eq!(
+            action.step(),
+            WinPostNotifyStep::WaitFrame {
+                unminimize_now: false
+            }
+        );
+        assert_eq!(action.step(), WinPostNotifyStep::RefreshWglOnly);
+        assert_eq!(action.step(), WinPostNotifyStep::Idle);
+
+        action.schedule(true);
+        action.schedule(false);
+        assert_eq!(
+            action.step(),
+            WinPostNotifyStep::WaitFrame {
+                unminimize_now: true
+            }
+        );
+        assert_eq!(action.step(), WinPostNotifyStep::ActivateAndRefresh);
+        assert_eq!(action.step(), WinPostNotifyStep::Idle);
+    }
+
+    #[test]
+    fn wgl_proc_addr_validation_rejects_msdn_error_sentinels() {
+        for sentinel in [0usize, 1, 2, 3, usize::MAX] {
+            assert!(!is_valid_wgl_proc_addr(sentinel));
+        }
+        assert!(is_valid_wgl_proc_addr(0x7ff8_1234_5678usize));
+    }
+
+    #[test]
+    fn app_settings_auto_start_hidden_defaults_false_and_roundtrips() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.auto_start_hidden);
+
+        let enabled = AppSettings {
+            auto_start_hidden: true,
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&enabled).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.auto_start_hidden);
+    }
+
+    #[test]
+    fn startup_hide_state_waits_one_frame_and_bounds_tray_retries() {
+        let mut state = StartupHideState::AwaitFirstPresent;
+        assert!(state.is_active());
+        assert!(state.advance_first_frame());
+        assert_eq!(state, StartupHideState::ReadyToPark { retries: 0 });
+        assert!(!state.advance_first_frame());
+
+        for expected in 1..=StartupHideState::MAX_TRAY_RETRIES {
+            assert!(state.record_retry_or_exhaust());
+            assert_eq!(state, StartupHideState::ReadyToPark { retries: expected });
+        }
+        assert!(!state.record_retry_or_exhaust());
+        assert_eq!(state, StartupHideState::Inactive);
+        assert!(!state.is_active());
     }
 }

@@ -5974,6 +5974,17 @@ fn check_bubble_double_click_reply(
         .is_none_or(|layer| layer == ui.layer_id())
 }
 
+/// Reserves the 30 px avatar gutter for incoming messages via `allocate_space` on both
+/// branches so `item_spacing.x` advances identically whether or not the avatar is painted.
+fn allocate_incoming_avatar_slot(ui: &mut egui::Ui, show_avatar: bool) -> Option<egui::Rect> {
+    if show_avatar {
+        Some(ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover()).0)
+    } else {
+        let _ = ui.allocate_space(Vec2::new(30.0, 0.0));
+        None
+    }
+}
+
 pub(super) fn render_chat_bubble(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -6549,8 +6560,7 @@ pub(super) fn render_chat_bubble(
             let sender_accent = avatar_color_for(display_sender, false);
 
             // Sender Avatar (only on first message of a consecutive group)
-            if !prev_same_sender {
-                let (av_rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
+            if let Some(av_rect) = allocate_incoming_avatar_slot(ui, !prev_same_sender) {
                 paint_user_avatar(
                     ui.painter(),
                     av_rect.center(),
@@ -6561,8 +6571,6 @@ pub(super) fn render_chat_bubble(
                     sticker_textures,
                     loading_stickers,
                 );
-            } else {
-                ui.add_space(30.0);
             }
 
             let fill = if has_sticker || is_frameless_photo {
@@ -9674,5 +9682,40 @@ mod preview_tests {
         assert_eq!(reaction_tooltip("heart", "Yêu thích", true), "Love");
         assert_eq!(reaction_tooltip("cry", "Buồn", true), "Sad");
         assert_eq!(reaction_tooltip("rage", "Phẫn nộ", true), "Angry");
+    }
+
+    #[test]
+    fn consecutive_incoming_bubbles_align_identically_with_first_message() {
+        let ctx = egui::Context::default();
+        let mut first_bubble_x = None;
+        let mut second_bubble_x = None;
+
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    let av = allocate_incoming_avatar_slot(ui, true);
+                    assert!(av.is_some());
+                    let resp = ui.vertical(|ui| {
+                        ui.label("First incoming message");
+                    });
+                    first_bubble_x = Some(resp.response.rect.min.x);
+                });
+                ui.horizontal_top(|ui| {
+                    let av = allocate_incoming_avatar_slot(ui, false);
+                    assert!(av.is_none());
+                    let resp = ui.vertical(|ui| {
+                        ui.label("Second consecutive message from same sender");
+                    });
+                    second_bubble_x = Some(resp.response.rect.min.x);
+                });
+            });
+        });
+
+        let x1 = first_bubble_x.expect("first message should render");
+        let x2 = second_bubble_x.expect("second message should render");
+        assert!(
+            (x1 - x2).abs() < 0.01,
+            "consecutive incoming bubble X ({x2}) must match first bubble X ({x1})"
+        );
     }
 }

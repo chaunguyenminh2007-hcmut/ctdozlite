@@ -748,21 +748,33 @@ impl ZaloGuiApp {
                         ))
                         .clicked()
                     {
-                        self.phone_sync_progress = 0.05;
-                        let sync_msg = tr(
-                            en,
-                            "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…",
-                            "📲 Requesting message sync from phone…",
-                        );
-                        self.phone_sync_status = sync_msg.into();
-                        let threads = self.threads.clone();
-                        if let Some(tx) = WORKER_TX.get() {
-                            let _ = tx.send(WorkerCmd::SyncPhoneMessages {
-                                threads,
-                                send_phone_prompt: true,
-                            });
+                        let already_prompting = crate::history_sync::PHONE_SYNC_RUNNING
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            && crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE
+                                .load(std::sync::atomic::Ordering::SeqCst);
+                        if already_prompting {
+                            self.show_toast(tr(
+                                en,
+                                "📲 Đang chờ điện thoại xác nhận đồng bộ — hãy mở Zalo trên điện thoại…",
+                                "📲 Waiting for phone confirmation — check Zalo on your phone…",
+                            ));
+                        } else {
+                            self.phone_sync_progress = 0.05;
+                            let sync_msg = tr(
+                                en,
+                                "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…",
+                                "📲 Requesting message sync from phone…",
+                            );
+                            self.phone_sync_status = sync_msg.into();
+                            let threads = self.threads.clone();
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::SyncPhoneMessages {
+                                    threads,
+                                    send_phone_prompt: true,
+                                });
+                            }
+                            self.show_toast(sync_msg);
                         }
-                        self.show_toast(sync_msg);
                     }
 
                     ui.add_space(6.0);
