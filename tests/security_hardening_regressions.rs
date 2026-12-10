@@ -395,6 +395,7 @@ fn session_storage_protects_secrets_and_applies_private_acl() {
         uin: "99887766".to_string(),
         zpw_enk: "secret_login_zpw_enk".to_string(),
         zpw_sek: "secret_zpw_sek_token".to_string(),
+        dkey: String::new(),
         display_name: "Hardened User".to_string(),
         send2me_id: "99887766".to_string(),
         avatar: String::new(),

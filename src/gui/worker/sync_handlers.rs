@@ -148,12 +148,16 @@ pub(super) async fn handle_mobile_sync_controls(
         match sync_ev {
             crate::chat::MobileSyncControlEvent::TransferAfterLogin { temp_key } => {
                 crate::history_sync::set_latest_mobile_temp_key(&temp_key);
-                if trigger_sync_on_login {
+                if trigger_sync_on_login
+                    && crate::history_sync::mark_auto_sync_temp_key_handled(&temp_key)
+                {
                     let known = crate::chat::load_threads_cache_for(&uin);
                     if let Some(wtx) = WORKER_TX.get() {
                         let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
                             threads: known,
-                            send_phone_prompt: false,
+                            mode: crate::history_sync::PhoneSyncMode::AutoPhoneWithTempKey(
+                                temp_key,
+                            ),
                         });
                     }
                 }
@@ -2089,6 +2093,7 @@ pub(super) fn spawn_poll_messages(
                 .collect();
 
             let mut poll_err: Option<anyhow::Error> = None;
+            let mut poll_updated = false;
             for _ in 0..3 {
                 if !session_matches_active(&s)
                     || crate::account_manager::account_epoch() != poll_epoch
@@ -2101,6 +2106,7 @@ pub(super) fn spawn_poll_messages(
                 };
                 match poll_res {
                     Ok(lp_resp) => {
+                        poll_updated = true;
                         crate::chat::merge_previews(
                             &mut temp_threads,
                             &lp_resp,
@@ -2146,6 +2152,15 @@ pub(super) fn spawn_poll_messages(
                 }
             }
 
+            if poll_updated && session_matches_active(&s) {
+                let uin_save = s
+                    .login
+                    .as_ref()
+                    .map(|l| l.uin.clone())
+                    .unwrap_or_default();
+                let ps_snap = poll_clone.lock().await.clone();
+                tokio::task::spawn_blocking(move || ps_snap.save_for(&uin_save));
+            }
             match poll_err {
                 Some(e) => {
                     if !session_matches_active(&s)
@@ -2403,6 +2418,7 @@ struct PhoneSyncRunGuard;
 impl Drop for PhoneSyncRunGuard {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
+        crate::history_sync::PHONE_SYNC_MANUAL_ACTIVE.store(false, Ordering::SeqCst);
         crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.store(false, Ordering::SeqCst);
         crate::history_sync::PHONE_SYNC_RUNNING.store(false, Ordering::SeqCst);
     }
@@ -2410,21 +2426,26 @@ impl Drop for PhoneSyncRunGuard {
 
 pub(super) fn spawn_sync_phone_messages(
     mut threads: Vec<Thread>,
-    send_phone_prompt: bool,
+    mode: crate::history_sync::PhoneSyncMode,
     session: &std::sync::Arc<tokio::sync::Mutex<Session>>,
     poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::chat::PollState>>,
     gui_tx: &GuiTx,
     egui_ctx: &egui::Context,
 ) {
     use std::sync::atomic::Ordering;
+    let is_phone_sync = mode.is_phone_sync();
+    let is_manual = mode.is_manual();
     let acquired_now = crate::history_sync::PHONE_SYNC_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok();
     if !acquired_now {
-        if !send_phone_prompt {
+        if !is_phone_sync {
             return;
         }
-        if crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.load(Ordering::SeqCst) {
+        if !is_manual && crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        if is_manual && crate::history_sync::PHONE_SYNC_MANUAL_ACTIVE.load(Ordering::SeqCst) {
             let msg = crate::i18n::tr(
                 "📲 Đang chờ điện thoại xác nhận yêu cầu đồng bộ — hãy mở Zalo trên điện thoại…",
                 "📲 Waiting for your phone to confirm the sync request — check Zalo on your phone…",
@@ -2443,7 +2464,7 @@ pub(super) fn spawn_sync_phone_messages(
         if !acquired_now {
             crate::history_sync::PHONE_SYNC_CANCEL.store(true, Ordering::SeqCst);
             let mut acquired = false;
-            for _ in 0..80 {
+            for _ in 0..120 {
                 if crate::history_sync::PHONE_SYNC_RUNNING
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
@@ -2454,28 +2475,31 @@ pub(super) fn spawn_sync_phone_messages(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             if !acquired {
-                let msg = crate::i18n::tr(
-                    "⚠️ Tiến trình đồng bộ nền đang bận, vui lòng bấm đồng bộ lại sau vài giây…",
-                    "⚠️ Background sync is still finishing, please click Sync again in a moment…",
-                )
-                .to_string();
-                let _ = gui_tx_clone.send(GuiEvent::StatusToast(msg));
-                ctx_clone.request_repaint();
+                if is_manual {
+                    let msg = crate::i18n::tr(
+                        "⚠️ Tiến trình đồng bộ nền đang bận, vui lòng bấm đồng bộ lại sau vài giây…",
+                        "⚠️ Background sync is still finishing, please click Sync again in a moment…",
+                    )
+                    .to_string();
+                    let _ = gui_tx_clone.send(GuiEvent::StatusToast(msg));
+                    ctx_clone.request_repaint();
+                }
                 return;
             }
         }
-        crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.store(send_phone_prompt, Ordering::SeqCst);
+        crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE.store(is_phone_sync, Ordering::SeqCst);
+        crate::history_sync::PHONE_SYNC_MANUAL_ACTIVE.store(is_manual, Ordering::SeqCst);
         let _run_guard = PhoneSyncRunGuard;
         crate::history_sync::PHONE_SYNC_CANCEL.store(false, Ordering::SeqCst);
 
         let s = session_clone.lock().await.clone();
         let gui_tx_prog = gui_tx_clone.clone();
         let ctx_prog = ctx_clone.clone();
-        let res = crate::history_sync::sync_phone_messages_with_report(
+        let res = crate::history_sync::sync_phone_messages_with_mode(
             &s,
             &poll_clone,
             &mut threads,
-            send_phone_prompt,
+            mode,
             move |progress, status| {
                 let _ = gui_tx_prog.send(GuiEvent::PhoneSyncProgress {
                     progress,
@@ -2487,8 +2511,6 @@ pub(super) fn spawn_sync_phone_messages(
         .await;
         let cancelled = crate::history_sync::PHONE_SYNC_CANCEL
             .load(Ordering::Relaxed);
-        // Read while PHONE_SYNC_RUNNING is still set: a new run clears
-        // this global as soon as it starts.
         let phone_error = crate::history_sync::last_phone_sync_error();
         if session_matches_active(&s) {
             match res {
@@ -2503,6 +2525,7 @@ pub(super) fn spawn_sync_phone_messages(
                         phone_confirmed: report.phone_confirmed,
                         phone_imported: report.phone_imported,
                         warnings: report.warnings,
+                        manual: is_manual,
                     });
                 }
                 Err(e) => {
@@ -2516,6 +2539,7 @@ pub(super) fn spawn_sync_phone_messages(
                         phone_confirmed: false,
                         phone_imported: 0,
                         warnings: Vec::new(),
+                        manual: is_manual,
                     });
                 }
             }

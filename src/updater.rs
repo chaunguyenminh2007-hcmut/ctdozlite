@@ -1065,6 +1065,51 @@ pub fn parse_github_release_value_for_install_mode(
     }
 }
 
+/// Build [`GitHubReleaseMetadata`] from a GitHub `/tags` JSON array when the repository is
+/// reachable but has no published GitHub Releases yet.
+pub fn parse_github_tags_fallback(
+    tags: &serde_json::Value,
+    current_ver: &str,
+    repo_slug: &str,
+) -> GitHubReleaseMetadata {
+    let mut best_ver = current_ver.trim().trim_start_matches(['v', 'V']).to_string();
+    let mut best_raw_tag: Option<String> = None;
+    if let Some(arr) = tags.as_array() {
+        for item in arr {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let clean = name.trim().trim_start_matches(['v', 'V']);
+            if clean.is_empty() || !clean.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if best_raw_tag.is_none() || is_newer_semver(clean, &best_ver) {
+                best_ver = clean.to_string();
+                best_raw_tag = Some(name.trim().to_string());
+            }
+        }
+    }
+    let has_update = is_newer_semver(&best_ver, current_ver);
+    let html_url = match best_raw_tag {
+        Some(tag) => format!("https://github.com/{repo_slug}/releases/tag/{tag}"),
+        None => format!("https://github.com/{repo_slug}/releases"),
+    };
+    GitHubReleaseMetadata {
+        current_version: current_ver.to_string(),
+        latest_version: best_ver.clone(),
+        has_update,
+        release_title: format!("ctdozlite v{best_ver}"),
+        release_notes: String::new(),
+        html_url,
+        download_url: None,
+        asset_name: None,
+        asset_size: 0,
+        expected_sha256: None,
+        published_at: String::new(),
+        sha256sums_url: None,
+    }
+}
+
 /// Verify that a release asset download URL uses HTTPS and points only to the
 /// pinned GitHub repository's release downloads or GitHub's release asset CDNs.
 pub fn is_trusted_release_download_url(url: &str, repo_slug: &str) -> bool {

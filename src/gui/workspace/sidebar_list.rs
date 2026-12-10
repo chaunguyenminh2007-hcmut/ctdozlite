@@ -75,12 +75,13 @@ fn is_visible_stranger_thread(
 }
 
 /// Determines whether a conversation belongs in the active sidebar tab or drawer.
-/// Strangers stay hidden from `All`, `Direct`, and `Groups` when browsing without a search query,
-/// appearing only inside the `Strangers` tab (or strangers drawer).
+/// Strangers and Official Accounts (OA) stay hidden from `All` and `Direct` when browsing without
+/// a search query, appearing in their dedicated `Strangers` and `OA` tabs (or strangers drawer).
 fn thread_matches_sidebar_filter(
     filter: ThreadFilter,
     is_group: bool,
     is_stranger: bool,
+    is_oa: bool,
     in_strangers_drawer: bool,
     query_empty: bool,
 ) -> bool {
@@ -88,10 +89,11 @@ fn thread_matches_sidebar_filter(
         return is_stranger;
     }
     match filter {
-        ThreadFilter::All => !query_empty || !is_stranger,
-        ThreadFilter::Direct => !is_group && (!query_empty || !is_stranger),
+        ThreadFilter::All => !query_empty || (!is_stranger && !is_oa),
+        ThreadFilter::Direct => !is_group && (!query_empty || (!is_stranger && !is_oa)),
         ThreadFilter::Groups => is_group,
         ThreadFilter::Strangers => is_stranger,
+        ThreadFilter::Oa => is_oa,
     }
 }
 
@@ -191,6 +193,15 @@ impl ZaloGuiApp {
                             .unwrap_or(0)
                     })
                     .sum();
+                let oa_cnt: usize = self
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        let is_hid = self.is_thread_hidden(&t.id, t.presentation.hidden);
+                        let has_msg = !t.messages.is_empty() || !t.preview.trim().is_empty();
+                        !is_hid && has_msg && crate::chat::is_oa_thread(t)
+                    })
+                    .count();
                 if stranger_cnt == 0 && self.strangers_drawer_open {
                     self.strangers_drawer_open = false;
                 }
@@ -574,59 +585,80 @@ impl ZaloGuiApp {
                             }
                             ui.add_space(10.0);
 
-                            ui.horizontal(|ui| {
-                                let tight_tabs = ui.available_width() < 310.0;
-                                ui.spacing_mut().item_spacing = Vec2::new(
-                                    if tight_tabs { 7.0 } else { 12.0 },
-                                    4.0,
-                                );
-                                let group_tab_cnt =
-                                    self.threads.iter().filter(|t| t.is_group).count();
-                                let group_tab_label = if group_tab_cnt > 0 {
-                                    format!(
-                                        "{} ({group_tab_cnt})",
-                                        crate::gui::theme::tr(en, "Nhóm", "Groups")
-                                    )
-                                } else {
-                                    crate::gui::theme::tr(en, "Nhóm", "Groups").to_string()
-                                };
-                                let stranger_base =
-                                    crate::gui::theme::tr(en, "Người lạ", "Strangers");
-                                let stranger_tab_label = if stranger_unread_total > 0 {
-                                    format!("{stranger_base} ({stranger_unread_total})")
-                                } else if stranger_cnt > 0 {
-                                    format!("{stranger_base} ({stranger_cnt})")
-                                } else {
-                                    stranger_base.to_string()
-                                };
-                                let tab_font_sz = if tight_tabs { 11.6 } else { 12.2 };
-                                for (filter, label) in [
-                                    (
-                                        ThreadFilter::All,
-                                        crate::gui::theme::tr(en, "Tất cả", "All").to_string(),
-                                    ),
-                                    (
-                                        ThreadFilter::Direct,
-                                        crate::gui::theme::tr(en, "Cá nhân", "Direct").to_string(),
-                                    ),
-                                    (ThreadFilter::Groups, group_tab_label),
-                                    (ThreadFilter::Strangers, stranger_tab_label),
-                                ] {
-                                    let active = self.thread_filter == filter;
-                                    let text_w = ui.fonts(|f| {
-                                        f.layout_no_wrap(
-                                            label.clone(),
-                                            FontId::proportional(tab_font_sz),
-                                            pal.text_primary,
-                                        )
-                                        .size()
-                                        .x
-                                    });
+                            let avail_tab_w = ui.available_width();
+                            let tight_tabs = avail_tab_w < 340.0;
+                            let tab_gap = if tight_tabs { 6.0 } else { 10.0 };
+                            let tab_font_sz = if tight_tabs { 11.4 } else { 12.0 };
+                            let group_tab_cnt =
+                                self.threads.iter().filter(|t| t.is_group).count();
+                            let group_tab_label = if group_tab_cnt > 0 {
+                                format!(
+                                    "{} ({group_tab_cnt})",
+                                    crate::gui::theme::tr(en, "Nhóm", "Groups")
+                                )
+                            } else {
+                                crate::gui::theme::tr(en, "Nhóm", "Groups").to_string()
+                            };
+                            let stranger_base =
+                                crate::gui::theme::tr(en, "Người lạ", "Strangers");
+                            let stranger_tab_label = if stranger_unread_total > 0 {
+                                format!("{stranger_base} ({stranger_unread_total})")
+                            } else if stranger_cnt > 0 {
+                                format!("{stranger_base} ({stranger_cnt})")
+                            } else {
+                                stranger_base.to_string()
+                            };
+                            let oa_tab_label = if oa_cnt > 0 {
+                                format!("OA ({oa_cnt})")
+                            } else {
+                                "OA".to_string()
+                            };
+                            let tab_defs: [(ThreadFilter, String); 5] = [
+                                (
+                                    ThreadFilter::All,
+                                    crate::gui::theme::tr(en, "Tất cả", "All").to_string(),
+                                ),
+                                (
+                                    ThreadFilter::Direct,
+                                    crate::gui::theme::tr(en, "Cá nhân", "Direct").to_string(),
+                                ),
+                                (ThreadFilter::Groups, group_tab_label),
+                                (ThreadFilter::Strangers, stranger_tab_label),
+                                (ThreadFilter::Oa, oa_tab_label),
+                            ];
+                            let tab_widths: Vec<f32> = ui.fonts(|f| {
+                                tab_defs
+                                    .iter()
+                                    .map(|(filter, label)| {
+                                        let tw = f
+                                            .layout_no_wrap(
+                                                label.clone(),
+                                                FontId::proportional(tab_font_sz),
+                                                pal.text_primary,
+                                            )
+                                            .size()
+                                            .x;
+                                        let has_dot = *filter == ThreadFilter::Strangers
+                                            && stranger_unread_total > 0;
+                                        tw + if has_dot { 9.0 } else { 3.0 }
+                                    })
+                                    .collect()
+                            });
+                            let total_tabs_w: f32 = tab_widths.iter().sum::<f32>()
+                                + tab_gap * (tab_defs.len().saturating_sub(1) as f32);
+                            let active_filter = self.thread_filter;
+                            let mut clicked_filter: Option<ThreadFilter> = None;
+                            let mut render_filter_tabs = |ui: &mut egui::Ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(tab_gap, 4.0);
+                                for ((filter, label), tab_w) in
+                                    tab_defs.iter().zip(tab_widths.iter())
+                                {
+                                    let filter = *filter;
+                                    let active = active_filter == filter;
                                     let has_stranger_dot =
                                         filter == ThreadFilter::Strangers && stranger_unread_total > 0;
-                                    let extra_w = if has_stranger_dot { 9.0 } else { 3.0 };
                                     let (tab_rect, tab_resp) = ui.allocate_exact_size(
-                                        Vec2::new(text_w + extra_w, 26.0),
+                                        Vec2::new(*tab_w, 26.0),
                                         Sense::click(),
                                     );
                                     let fg = if active {
@@ -650,7 +682,7 @@ impl ZaloGuiApp {
                                     ui.painter().text(
                                         Pos2::new(text_cx, tab_rect.top() + 8.0),
                                         egui::Align2::CENTER_CENTER,
-                                        &label,
+                                        label,
                                         FontId::proportional(tab_font_sz),
                                         fg,
                                     );
@@ -676,95 +708,122 @@ impl ZaloGuiApp {
                                             Stroke::new(2.2_f32, line_col),
                                         );
                                     }
-                                    if tab_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                                    let tab_resp = tab_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let tab_resp = if filter == ThreadFilter::Oa {
+                                        tab_resp.on_hover_text(crate::gui::theme::tr(
+                                            en,
+                                            "Tài khoản Official Account & Hệ thống Zalo",
+                                            "Official Accounts & Zalo system chats",
+                                        ))
+                                    } else {
+                                        tab_resp
+                                    };
+                                    if tab_resp.clicked() {
+                                        clicked_filter = Some(filter);
+                                    }
+                                }
+                            };
+                            if total_tabs_w > avail_tab_w {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("thread_filter_tabs_scroll")
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                    )
+                                    .max_height(28.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            render_filter_tabs(ui);
+                                        });
+                                    });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    render_filter_tabs(ui);
+
+                                    let pinned_cnt = self
+                                        .threads
+                                        .iter()
+                                        .filter(|t| {
+                                            t.name.contains("Cloud của tôi")
+                                                || t.presentation.pinned
+                                                || self.settings.pinned_threads.contains(&t.id)
+                                                || crate::chat::is_pinned_in_list(
+                                                    &t.id,
+                                                    t.is_group,
+                                                    &self.settings.pinned_threads,
+                                                )
+                                        })
+                                        .count();
+                                    if pinned_cnt > 0 {
+                                        let full_lbl = format!(
+                                            "{} ({pinned_cnt})",
+                                            crate::gui::theme::tr(en, "Đã ghim", "Pinned")
+                                        );
+                                        let short_lbl = format!(
+                                            "{} ({pinned_cnt})",
+                                            crate::gui::theme::tr(en, "Ghim", "Pin")
+                                        );
+                                        let (full_w, short_w) = ui.fonts(|f| {
+                                            (
+                                                f.layout_no_wrap(full_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
+                                                f.layout_no_wrap(short_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
+                                            )
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                            let avail = ui.available_width();
+                                            if avail >= full_w + 4.0 {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(full_lbl).size(11.0).color(pal.text_muted),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            } else if avail >= short_w + 4.0 {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(short_lbl).size(11.0).color(pal.text_muted),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(filter) = clicked_filter {
+                                self.thread_filter = filter;
+                                self.strangers_drawer_open = false;
+                                self.thread_list_cache = None;
+                                if filter == ThreadFilter::Groups {
+                                    if let Some((gidx, gthread)) = self
+                                        .threads
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, t)| t.is_group)
                                     {
-                                        self.thread_filter = filter;
-                                        self.strangers_drawer_open = false;
-                                        self.thread_list_cache = None;
-                                        if filter == ThreadFilter::Groups {
-                                            if let Some((gidx, gthread)) = self
-                                                .threads
-                                                .iter()
-                                                .enumerate()
-                                                .find(|(_, t)| t.is_group)
-                                            {
-                                                let gid = gthread.id.clone();
-                                                let cur_len = gthread.messages.len();
-                                                self.switch_thread_with_draft(gidx);
-                                                if let Some(tx) = WORKER_TX.get() {
-                                                    let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                                        group_id: gid,
-                                                        is_group: true,
-                                                        have: cur_len,
-                                                        user_initiated: false,
-                                                    });
-                                                }
-                                            }
-                                            if group_tab_cnt == 0
-                                                || self.threads.iter().any(|t| {
-                                                    t.is_group
-                                                        && crate::chat::is_generic_thread_name(
-                                                            &t.name,
-                                                        )
-                                                })
-                                            {
-                                                if let Some(tx) = WORKER_TX.get() {
-                                                    let _ = tx.send(WorkerCmd::RefreshThreads);
-                                                }
-                                            }
+                                        let gid = gthread.id.clone();
+                                        let cur_len = gthread.messages.len();
+                                        self.switch_thread_with_draft(gidx);
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                                group_id: gid,
+                                                is_group: true,
+                                                have: cur_len,
+                                                user_initiated: false,
+                                            });
+                                        }
+                                    }
+                                    if group_tab_cnt == 0
+                                        || self.threads.iter().any(|t| {
+                                            t.is_group
+                                                && crate::chat::is_generic_thread_name(&t.name)
+                                        })
+                                    {
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::RefreshThreads);
                                         }
                                     }
                                 }
-
-                                let pinned_cnt = self
-                                    .threads
-                                    .iter()
-                                    .filter(|t| {
-                                        t.name.contains("Cloud của tôi")
-                                            || t.presentation.pinned
-                                            || self.settings.pinned_threads.contains(&t.id)
-                                            || crate::chat::is_pinned_in_list(
-                                                &t.id,
-                                                t.is_group,
-                                                &self.settings.pinned_threads,
-                                            )
-                                    })
-                                    .count();
-                                if pinned_cnt > 0 {
-                                    let full_lbl = format!(
-                                        "{} ({pinned_cnt})",
-                                        crate::gui::theme::tr(en, "Đã ghim", "Pinned")
-                                    );
-                                    let short_lbl = format!(
-                                        "{} ({pinned_cnt})",
-                                        crate::gui::theme::tr(en, "Ghim", "Pin")
-                                    );
-                                    let (full_w, short_w) = ui.fonts(|f| {
-                                        (
-                                            f.layout_no_wrap(full_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                            f.layout_no_wrap(short_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                        )
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        let avail = ui.available_width();
-                                        if avail >= full_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(full_lbl).size(11.0).color(pal.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        } else if avail >= short_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(short_lbl).size(11.0).color(pal.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        }
-                                    });
-                                }
-                            });
+                            }
                             // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
                             // "" = Tất cả; mỗi folder hiện badge unread riêng.
                             if !self.settings.chat_folders.is_empty() {
@@ -940,6 +999,7 @@ impl ZaloGuiApp {
                     self.friend_ids.len().hash(&mut h);
                     self.friend_status_map.len().hash(&mut h);
                     stranger_cnt.hash(&mut h);
+                    oa_cnt.hash(&mut h);
                     en.hash(&mut h);
                     h.finish()
                 };
@@ -1007,6 +1067,7 @@ impl ZaloGuiApp {
                             if query.is_empty() && thread_hidden {
                                 return false;
                             }
+                            let is_oa = crate::chat::is_oa_thread(t);
                             let is_stranger = crate::chat::is_stranger_thread(
                                 t,
                                 &self.friend_ids,
@@ -1020,6 +1081,7 @@ impl ZaloGuiApp {
                                 self.thread_filter,
                                 t.is_group,
                                 is_stranger,
+                                is_oa,
                                 in_strangers_drawer,
                                 query.is_empty(),
                             );
@@ -2449,6 +2511,23 @@ impl ZaloGuiApp {
                                     .color(pal.text_muted),
                                 );
                             });
+                        } else if query.is_empty()
+                            && !pin_query_matched
+                            && filtered_indices.is_empty()
+                            && self.thread_filter == ThreadFilter::Oa
+                        {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(32.0);
+                                ui.label(
+                                    RichText::new(crate::gui::theme::tr(
+                                        en,
+                                        "Không có hội thoại Official Account.",
+                                        "No Official Account messages.",
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.text_muted),
+                                );
+                            });
                         }
                     });
 
@@ -2807,11 +2886,12 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_filter_hides_strangers_outside_strangers_tab() {
+    fn sidebar_filter_hides_strangers_and_oa_outside_dedicated_tabs() {
         assert!(!thread_matches_sidebar_filter(
             ThreadFilter::All,
             false,
             true,
+            false,
             false,
             true
         ));
@@ -2819,6 +2899,7 @@ mod tests {
             ThreadFilter::Direct,
             false,
             true,
+            false,
             false,
             true
         ));
@@ -2827,6 +2908,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             true
         ));
         assert!(thread_matches_sidebar_filter(
@@ -2834,17 +2916,28 @@ mod tests {
             false,
             true,
             false,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Oa,
+            false,
+            true,
+            false,
+            false,
             true
         ));
         assert!(thread_matches_sidebar_filter(
             ThreadFilter::All,
             false,
             true,
+            false,
             true,
             true
         ));
         assert!(thread_matches_sidebar_filter(
             ThreadFilter::All,
+            false,
             false,
             false,
             false,
@@ -2855,6 +2948,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             true
         ));
         assert!(!thread_matches_sidebar_filter(
@@ -2862,10 +2956,61 @@ mod tests {
             false,
             false,
             false,
+            false,
             true
         ));
         assert!(thread_matches_sidebar_filter(
             ThreadFilter::All,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Direct,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Groups,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!thread_matches_sidebar_filter(
+            ThreadFilter::Strangers,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::Oa,
+            false,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(thread_matches_sidebar_filter(
+            ThreadFilter::All,
+            false,
             false,
             true,
             false,

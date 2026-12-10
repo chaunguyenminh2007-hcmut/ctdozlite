@@ -6922,6 +6922,46 @@ fn max_action_id(a: &str, b: &str) -> String {
 }
 
 impl PollState {
+    /// Load persisted HTTP long-poll cursors from an explicit JSON file path.
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(mut parsed) = serde_json::from_str::<Self>(&text) else {
+            return Self::default();
+        };
+        for qid in ["1", "2", "3"] {
+            parsed.queues.entry(qid.to_string()).or_insert(QueueCursor {
+                last_id: "1".into(),
+                ids: Vec::new(),
+            });
+        }
+        parsed
+    }
+
+    /// Persist HTTP long-poll cursors atomically to an explicit JSON file path.
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<()> {
+        let text = serde_json::to_string(self)?;
+        crate::data_dir::write_private_atomic(path, text.as_bytes())
+    }
+
+    /// Load persisted HTTP long-poll cursors for `uin` (`accounts/<uin>/poll_state.json`).
+    pub fn load_for(uin: &str) -> Self {
+        if !crate::account_manager::is_safe_uin(uin) {
+            return Self::default();
+        }
+        Self::load_from_path(&crate::account_manager::poll_state_path_for(uin))
+    }
+
+    /// Persist HTTP long-poll cursors for `uin` (`accounts/<uin>/poll_state.json`).
+    pub fn save_for(&self, uin: &str) {
+        if !crate::account_manager::is_safe_uin(uin) {
+            return;
+        }
+        let path = crate::account_manager::poll_state_path_for(uin);
+        let _ = self.save_to_path(&path);
+    }
+
     pub fn encode_params(&self) -> String {
         use base64::Engine;
         let q_json = serde_json::to_string(&self.queues).unwrap_or_else(|_| "{}".into());
@@ -7209,20 +7249,27 @@ pub async fn poll_new_messages(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
-    for _ in 0..3 {
-        let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
-            break;
-        };
-        merge_previews(threads, &lp_resp);
-        let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
-        let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
-        let has_reset = pick_str(data_node, &["resetLastActionId"])
-            .map(|r| r != "0" && !r.is_empty())
-            .unwrap_or(false);
-        if more == 0 && !has_reset {
-            break;
+    if !crate::socket::is_connected() {
+        for _ in 0..3 {
+            let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
+                break;
+            };
+            merge_previews(threads, &lp_resp);
+            let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
+            let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
+            let has_reset = pick_str(data_node, &["resetLastActionId"])
+                .map(|r| r != "0" && !r.is_empty())
+                .unwrap_or(false);
+            if more == 0 && !has_reset {
+                break;
+            }
         }
+        let poll_uin = s
+            .login
+            .as_ref()
+            .map(|l| l.uin.as_str())
+            .unwrap_or_default();
+        state.save_for(poll_uin);
     }
     // 2. Poll conversation previews via `get-last-msgs` (both empty map and populated known thread IDs)
     if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
@@ -10098,7 +10145,10 @@ pub fn is_system_or_oa_thread(thread_id: &str, thread_name: &str) -> bool {
         "zalo ",
         "zalo-",
         "zalo –",
+        "zalovideo",
         "zstyle",
+        "zbusiness",
+        "zcloud",
         "zalopay",
         "trợ lý ",
         "cloudotp",
@@ -10109,10 +10159,30 @@ pub fn is_system_or_oa_thread(thread_id: &str, thread_name: &str) -> bool {
     PREFIXES.iter().any(|p| norm.starts_with(p))
 }
 
+/// Returns `true` when `thread` is a Zalo Official Account (OA) or system/service account
+/// (`presentation.is_oa == Some(true)` or [`is_system_or_oa_thread`]), excluding groups and
+/// My Cloud.
+pub fn is_oa_thread(thread: &Thread) -> bool {
+    if thread.is_group {
+        return false;
+    }
+    let tid = thread.id.trim();
+    if tid.is_empty() || tid == "0" {
+        return false;
+    }
+    let name_lower = thread.name.trim().to_lowercase();
+    if name_lower.contains("cloud của tôi")
+        || name_lower == "my cloud"
+        || name_lower.starts_with("my cloud (")
+    {
+        return false;
+    }
+    thread.presentation.is_oa == Some(true) || is_system_or_oa_thread(tid, &thread.name)
+}
+
 /// Returns `true` when `thread` is a 1-1 conversation with a non-friend (stranger or pending
 /// friend request). Excludes groups, empty/`"0"` IDs, My Cloud / self threads, and Official
-/// Accounts or Zalo system accounts (`presentation.is_oa == Some(true)` or
-/// [`is_system_or_oa_thread`]).
+/// Accounts or Zalo system accounts ([`is_oa_thread`]).
 pub fn is_stranger_thread(
     thread: &Thread,
     friend_ids: &std::collections::HashSet<String>,
@@ -10138,7 +10208,7 @@ pub fn is_stranger_thread(
     {
         return false;
     }
-    if thread.presentation.is_oa == Some(true) || is_system_or_oa_thread(tid, &thread.name) {
+    if is_oa_thread(thread) {
         return false;
     }
     if let Some(status) = status_map.get(tid) {
@@ -11459,9 +11529,9 @@ pub async fn send_seen_v2(
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
-/// Maximum conversations included in a single Sync V2 `cmd 590` / `cmd 12888` query batch
-/// so profile resolution stays fast and the request never trips server payload caps.
-const MAX_SYNC_V2_PARTITIONS: usize = 100;
+/// Maximum conversations included in a single Sync V2 `cmd 590` query batch.
+/// Matches Zalo PC 26.11.12 `shared-worker.js` `buildPrepareQuery` (`e.getQueryCount() < 30`).
+pub(crate) const MAX_SYNC_V2_PARTITIONS: usize = 30;
 
 /// Preserves outer `error_code: 0` when `maybe_decrypt` unwraps an encrypted payload object
 /// that omits its own `error_code` field.
@@ -11506,14 +11576,17 @@ pub async fn request_phone_sync_with_temp_key(
         "/api/message/pull_mobile_msg?{}&params={params}",
         s.common_params()
     );
-    if let Ok(resp) = s.get_endpoint("file", &get_path).await {
-        let dec = normalize_decrypted_sync_response(
-            &resp,
-            s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
-        );
-        if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
-            return Ok(dec);
+    match s.get_endpoint("file", &get_path).await {
+        Ok(resp) => {
+            return Ok(normalize_decrypted_sync_response(
+                &resp,
+                s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+            ));
         }
+        Err(err) if err.downcast_ref::<crate::session::SessionError>().is_some() => {
+            return Err(err);
+        }
+        Err(_) => {}
     }
     let post_path = format!("/api/message/pull_mobile_msg?{}", s.common_params());
     let resp = s
@@ -11546,28 +11619,34 @@ pub async fn wake_phone_sync_v2(s: &Session) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("Không sinh được khóa Sync V2: {e}"))?;
     crate::logger::log_sync(&format!(
         "V2 session mở: sync={}",
-        &sync_id.chars().take(8).collect::<String>()
+        sync_id.chars().take(8).collect::<String>()
     ));
     // KHÔNG gửi 592 ở đây: Zalo chỉ dùng 592 wake-up cho session ĐÃ tồn tại
     // (shared-worker.js `session.wakeup()`). Lệnh mở màn là 590.
     Ok(sync_id)
 }
 
-/// Tạo payload cho SyncFull v2 request theo đúng Zalo PC (`shared-worker.js:282247` & `314736`).
-/// Khi `partitions` rỗng: gửi `type: "conversation"` với partition `"conversations"`.
-/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng.
+/// Tạo payload cho SyncFull v2 request theo đúng Zalo PC 26.11.12 (`shared-worker.js`).
+/// Khi `partitions` rỗng: gửi `type: "conversation"` với `partition: ""`.
+/// Khi `partitions` có phần tử: gửi `type: "message"` tối đa `MAX_SYNC_V2_PARTITIONS` (30) queries.
 pub fn build_sync_v2_payload(
     s: &Session,
     sync_id: &str,
     partitions: &[String],
 ) -> Result<serde_json::Value> {
     let temp_key = crate::history_sync::latest_mobile_temp_key();
-    let keys = crate::history_sync::current_v2_keys()
-        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
-    let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
+    build_sync_v2_payload_with_temp_key(s, sync_id, partitions, &temp_key)
+}
 
-    // Zalo PC 26.11.12 `shared-worker.js` uses 1_000 for conversations and 100_000 for messages;
-    // keeping limits within i32 prevents mobile JSON/protobuf decoders from rejecting the request.
+/// Pure SyncFull v2 `cmd 590` payload builder (matching Zalo PC 26.11.12 `shared-worker.js`).
+pub(crate) fn build_sync_v2_payload_with_keys(
+    device_name: &str,
+    sync_id: &str,
+    ik_pub: &str,
+    ek_pub: &str,
+    partitions: &[String],
+    temp_key: &str,
+) -> serde_json::Value {
     let (req_type, queries) = if partitions.is_empty() {
         (
             "conversation",
@@ -11581,6 +11660,7 @@ pub fn build_sync_v2_payload(
     } else {
         let q: Vec<serde_json::Value> = partitions
             .iter()
+            .take(MAX_SYNC_V2_PARTITIONS)
             .map(|p| {
                 let partition_str = if p.starts_with("oneone/") || p.starts_with("group/") {
                     p.clone()
@@ -11598,27 +11678,47 @@ pub fn build_sync_v2_payload(
         ("message", q)
     };
 
-    Ok(json!({
+    json!({
         "syncId": sync_id,
-        "syncType": 0, // No.d.SyncFull = 0
+        "syncType": 0,
         "ek": ek_pub,
         "ik": ik_pub,
-        "toDevice": 0, // No.c.Mobile = 0
+        "toDevice": 0,
         "tempKey": temp_key,
-        "deviceName": s.computer_name,
+        "deviceName": device_name,
         "req": {
             "type": req_type,
-            "priority": 1,
+            "priority": 0,
             "queries": queries,
             "batchSize": 2000
         },
         "ver": 1,
         "ussidx": 0
-    }))
+    })
+}
+
+/// Build a SyncFull v2 `cmd 590` payload with an explicit `temp_key`
+/// (`""` for manual sync per Zalo PC `manualSync`, or a fresh login key for auto-sync).
+pub fn build_sync_v2_payload_with_temp_key(
+    s: &Session,
+    sync_id: &str,
+    partitions: &[String],
+    temp_key: &str,
+) -> Result<serde_json::Value> {
+    let keys = crate::history_sync::current_v2_keys()
+        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
+    Ok(build_sync_v2_payload_with_keys(
+        &s.computer_name,
+        sync_id,
+        &keys.ik_pub,
+        &keys.ek_pub,
+        partitions,
+        temp_key,
+    ))
 }
 
 /// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
-/// Sends POST form first so multi-partition payloads never hit HTTP 414 URI limits, with GET fallback for short params.
+/// Matches Zalo PC `requestSyncMessage` (`GET` first, `POST` fallback only on transport/URI-length errors).
 pub async fn request_phone_sync_v2_http(
     s: &Session,
     req_id: &str,
@@ -11632,28 +11732,28 @@ pub async fn request_phone_sync_v2_http(
         "data": sync_data.to_string()
     });
     let params = s.encoded_params(&body)?;
-    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
-    let post_res = s
-        .post_endpoint_form("file", &post_path, format!("params={params}"))
-        .await;
-    match post_res {
-        Ok(resp) => {
-            let dec = normalize_decrypted_sync_response(
-                &resp,
-                s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
-            );
-            if dec.get("error_code").and_then(Value::as_i64) == Some(0) || params.len() > 1500 {
-                return Ok(dec);
+    if params.len() <= 6000 {
+        let get_path = format!(
+            "/api/transfer-sync-v2/request-sync?{}&params={params}",
+            s.common_params()
+        );
+        match s.get_endpoint("file", &get_path).await {
+            Ok(resp) => {
+                return Ok(normalize_decrypted_sync_response(
+                    &resp,
+                    s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
+                ));
             }
+            Err(err) if err.downcast_ref::<crate::session::SessionError>().is_some() => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
-        Err(err) if params.len() > 1500 => return Err(err),
-        Err(_) => {}
     }
-    let get_path = format!(
-        "/api/transfer-sync-v2/request-sync?{}&params={params}",
-        s.common_params()
-    );
-    let resp = s.get_endpoint("file", &get_path).await?;
+    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("file", &post_path, format!("params={params}"))
+        .await?;
     Ok(normalize_decrypted_sync_response(
         &resp,
         s.maybe_decrypt(resp.clone(), s.session_key_bytes()).await,
@@ -11761,12 +11861,11 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         let Ok(enc) = s.encoded_params(&body) else {
             continue;
         };
-        let url = format!(
-            "{}/api/social/friend/getprofiles/v2?{}",
-            s.domains.profile,
-            s.common_params()
-        );
-        let Ok(resp) = s.post_form(&url, format!("params={enc}")).await else {
+        let path = format!("/api/social/friend/getprofiles/v2?{}", s.common_params());
+        let Ok(resp) = s
+            .post_endpoint_form("profile", &path, format!("params={enc}"))
+            .await
+        else {
             continue;
         };
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -11784,13 +11883,15 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         }
     }
 
-    // Fallback cho hội thoại 1-1 người lạ chưa nằm trong `changed_profiles` (tối đa 12 hội thoại).
-    let missing_uids: Vec<String> = fids
-        .iter()
-        .filter(|u| !resolved_users.contains_key(*u))
-        .take(12)
-        .cloned()
-        .collect();
+    let missing_uids: Vec<String> = if resolved_users.len() >= MAX_SYNC_V2_PARTITIONS {
+        Vec::new()
+    } else {
+        fids.iter()
+            .filter(|u| !resolved_users.contains_key(*u))
+            .take(4)
+            .cloned()
+            .collect()
+    };
     for uid in &missing_uids {
         let body = json!({
             "phonebook_version": 0,
@@ -11803,12 +11904,11 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         let Ok(enc) = s.encoded_params(&body) else {
             continue;
         };
-        let url = format!(
-            "{}/api/social/friend/getprofiles?{}&params={enc}&os=8",
-            s.domains.profile,
+        let path = format!(
+            "/api/social/friend/getprofiles?{}&params={enc}&os=8",
             s.common_params()
         );
-        if let Ok(resp) = s.get(&url).await {
+        if let Ok(resp) = s.get_endpoint("profile", &path).await {
             let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
             if let Some(prof_obj) = dec.get("data").and_then(|d| d.get(uid).or(Some(d))) {
                 if let Some(gid) = extract_gid(prof_obj) {
@@ -11873,15 +11973,27 @@ pub fn send_sync_v2_request_with_queries(
     sync_id: &str,
     noised_ids: &[String],
 ) -> Result<bool> {
-    let sync_data = build_sync_v2_payload(s, sync_id, noised_ids)?;
+    let temp_key = crate::history_sync::latest_mobile_temp_key();
+    send_sync_v2_request_with_temp_key(s, sync_id, noised_ids, &temp_key)
+}
+
+/// Emit `cmd 590` (`SYNC_MESSAGE.REQUEST`) over the live WebSocket with an explicit `temp_key`.
+pub fn send_sync_v2_request_with_temp_key(
+    s: &Session,
+    sync_id: &str,
+    noised_ids: &[String],
+    temp_key: &str,
+) -> Result<bool> {
+    let sync_data = build_sync_v2_payload_with_temp_key(s, sync_id, noised_ids, temp_key)?;
     crate::logger::log_sync(&format!(
         "590 payload: {}",
         sync_data.to_string().chars().take(600).collect::<String>()
     ));
     let sent_ws = crate::socket::send_sync_message_ws_request(&sync_data);
     crate::logger::log_sync(&format!(
-        "590 gửi: sync={} ws_590={}",
-        &sync_id.chars().take(8).collect::<String>(),
+        "590 gửi: sync={} queries={} ws_590={}",
+        sync_id.chars().take(8).collect::<String>(),
+        noised_ids.len().min(MAX_SYNC_V2_PARTITIONS),
         sent_ws
     ));
     Ok(sent_ws)
@@ -12805,16 +12917,25 @@ mod stranger_tests {
             make_thread("700001", "Zalo", false, None),
             make_thread("700002", "Zalo Video", false, None),
             make_thread("700003", "ZaloPay", false, None),
+            make_thread("700006", "zStyle – Phong cách Zalo", false, None),
+            make_thread("700007", "zBusiness", false, None),
             make_thread("oa_700004", "Random Brand", false, None),
-            make_thread("700005", "Vietcombank", false, Some(true)),
+            make_thread("700005", "Shopee Việt Nam", false, Some(true)),
         ] {
             statuses.insert(oa.id.clone(), FriendshipStatus::Stranger);
+            assert!(
+                is_oa_thread(&oa),
+                "expected OA/system classified by is_oa_thread: {:?}",
+                oa.name
+            );
             assert!(
                 !is_stranger_thread(&oa, &friends, true, my_uin, &statuses),
                 "expected OA/system excluded: {:?}",
                 oa.name
             );
         }
+        assert!(!is_oa_thread(&group));
+        assert!(!is_oa_thread(&make_thread("send2me_99", "Cloud của tôi (Lưu trữ)", false, Some(true))));
 
         let friend = make_thread("200001", "Alice", false, Some(false));
         assert!(!is_stranger_thread(&friend, &friends, true, my_uin, &statuses));
@@ -12935,6 +13056,47 @@ mod stranger_tests {
         let (fids, gids) = select_sync_partition_candidates(&threads, "cloud_self", 2);
         assert_eq!(fids, vec!["400".to_string()]);
         assert_eq!(gids, vec![("300".to_string(), "g300".to_string())]);
+    }
+
+    #[test]
+    fn sync_v2_payload_caps_queries_at_30_uses_high_priority_and_empty_manual_temp_key() {
+        let partitions: Vec<String> = (1..=55).map(|i| format!("oneone/gid_{i}")).collect();
+        let msg_payload = build_sync_v2_payload_with_keys(
+            "TEST-PC",
+            "0123456789abcdef0123456789abcdef",
+            "ik_b64",
+            "ek_b64",
+            &partitions,
+            "",
+        );
+        assert_eq!(msg_payload["syncType"], 0);
+        assert_eq!(msg_payload["toDevice"], 0);
+        assert_eq!(msg_payload["tempKey"], "");
+        assert_eq!(msg_payload["deviceName"], "TEST-PC");
+        assert_eq!(msg_payload["ver"], 1);
+        assert_eq!(msg_payload["ussidx"], 0);
+        assert_eq!(msg_payload["req"]["type"], "message");
+        assert_eq!(msg_payload["req"]["priority"], 0);
+        assert_eq!(msg_payload["req"]["batchSize"], 2000);
+        let queries = msg_payload["req"]["queries"].as_array().unwrap();
+        assert_eq!(queries.len(), MAX_SYNC_V2_PARTITIONS);
+        assert_eq!(MAX_SYNC_V2_PARTITIONS, 30);
+        assert_eq!(queries[0]["partition"], "oneone/gid_1");
+
+        let conv_payload = build_sync_v2_payload_with_keys(
+            "TEST-PC",
+            "0123456789abcdef0123456789abcdef",
+            "ik_b64",
+            "ek_b64",
+            &[],
+            "",
+        );
+        assert_eq!(conv_payload["req"]["type"], "conversation");
+        assert_eq!(conv_payload["req"]["priority"], 0);
+        let conv_queries = conv_payload["req"]["queries"].as_array().unwrap();
+        assert_eq!(conv_queries.len(), 1);
+        assert_eq!(conv_queries[0]["partition"], "");
+        assert_eq!(conv_queries[0]["limit"], 1000);
     }
 }
 

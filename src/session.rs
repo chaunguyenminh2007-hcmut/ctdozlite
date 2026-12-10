@@ -705,6 +705,9 @@ pub struct LoginInfo {
     pub zpw_enk: String,
     /// `zpw_sek` — session encryption/cookie token for authenticated endpoints.
     pub zpw_sek: String,
+    /// `dkey` — account database key from `getLoginInfo` (Zalo PC SQLCipher/message key).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dkey: String,
     pub display_name: String,
     pub send2me_id: String,
     #[serde(default)]
@@ -1422,6 +1425,7 @@ impl Session {
         if let Some(ref mut l) = login {
             l.zpw_enk = protect_session_secret(&l.zpw_enk)?;
             l.zpw_sek = protect_session_secret(&l.zpw_sek)?;
+            l.dkey = protect_session_secret(&l.dkey)?;
         }
         let saved = SavedSession {
             imei: self.imei.clone(),
@@ -1475,6 +1479,7 @@ impl Session {
         if let Some(ref mut l) = saved.login {
             l.zpw_enk = unprotect_session_secret(&l.zpw_enk)?;
             l.zpw_sek = unprotect_session_secret(&l.zpw_sek)?;
+            l.dkey = unprotect_session_secret(&l.dkey)?;
         }
 
         if self.proxy_url.is_none() {
@@ -1668,6 +1673,14 @@ impl Session {
         let msg = err.to_string();
         msg.starts_with("HTTP 404")
             || msg.contains("HTTP 404 ")
+            || msg.starts_with("HTTP 500")
+            || msg.contains("HTTP 500 ")
+            || msg.starts_with("HTTP 502")
+            || msg.contains("HTTP 502 ")
+            || msg.starts_with("HTTP 503")
+            || msg.contains("HTTP 503 ")
+            || msg.starts_with("HTTP 504")
+            || msg.contains("HTTP 504 ")
             || msg.contains("connection refused")
             || msg.contains("timed out")
             || msg.contains("dns error")
@@ -1999,7 +2012,7 @@ pub fn obj(pairs: &[(&str, Value)]) -> Value {
 /// Strip anything that could be a credential before a URL lands in a dump file.
 pub fn redact_url(url: &str) -> String {
     const SENSITIVE: &[&str] = &[
-        "password", "passw", "zpw_sek", "zpw_enk", "cookie", "token", "signkey", "params", "imei",
+        "password", "passw", "zpw_sek", "zpw_enk", "dkey", "cookie", "token", "signkey", "params", "imei",
     ];
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
@@ -2119,6 +2132,7 @@ mod tests {
             uin: "123456789".to_string(),
             zpw_enk: "plain-login-enk".to_string(),
             zpw_sek: "plain-zpw-sek".to_string(),
+            dkey: "plain-login-dkey".to_string(),
             display_name: "Alice".to_string(),
             send2me_id: "s2m-1".to_string(),
             avatar: "https://example.invalid/a.jpg".to_string(),
@@ -2156,6 +2170,10 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with(DPAPI_SECRET_PREFIX));
+            assert!(disk["login"]["dkey"]
+                .as_str()
+                .unwrap()
+                .starts_with(DPAPI_SECRET_PREFIX));
         }
 
         let mut loaded = Session::new(false, false, false).unwrap();
@@ -2167,6 +2185,7 @@ mod tests {
         assert_eq!(loaded_login.uin, "123456789");
         assert_eq!(loaded_login.zpw_enk, "plain-login-enk");
         assert_eq!(loaded_login.zpw_sek, "plain-zpw-sek");
+        assert_eq!(loaded_login.dkey, "plain-login-dkey");
 
         let legacy_path = dir.0.join("legacy_session.json");
         let legacy_json = serde_json::json!({

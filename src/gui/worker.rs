@@ -338,7 +338,7 @@ pub enum WorkerCmd {
     },
     SyncPhoneMessages {
         threads: Vec<Thread>,
-        send_phone_prompt: bool,
+        mode: crate::history_sync::PhoneSyncMode,
     },
     SetProxy {
         proxy_url: String,
@@ -897,6 +897,49 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
     );
 }
 
+/// Resolve the logged-in account's Zalo PC SQLCipher DB key (`dkey` from `getLoginInfo`),
+/// refreshing `getLoginInfo` once if an older saved `session.json` predates `dkey` storage.
+async fn resolve_zalo_db_keys(
+    session: &std::sync::Arc<tokio::sync::Mutex<Session>>,
+) -> Vec<String> {
+    let mut snap = session.lock().await.clone();
+    let Some(ref li) = snap.login else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    let mut dkey = li.dkey.trim().to_string();
+    let uin = li.uin.trim().to_string();
+    if dkey.is_empty() {
+        if let Ok(info) = crate::login::get_login_info(&snap).await {
+            if let Some(cfg) = info.get("data").filter(|v| v.is_object()) {
+                crate::login::apply_login_config(&mut snap, cfg);
+                if let Some(fresh_dkey) = snap
+                    .login
+                    .as_ref()
+                    .map(|l| l.dkey.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    dkey = fresh_dkey.clone();
+                    let mut sl = session.lock().await;
+                    if let Some(ref mut cur) = sl.login {
+                        if cur.uin == uin {
+                            cur.dkey = fresh_dkey;
+                            let _ = sl.save_to_file("session.json");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !dkey.is_empty() {
+        keys.push(dkey);
+    }
+    if !uin.is_empty() && !keys.iter().any(|k| k == &uin) {
+        keys.push(uin);
+    }
+    keys
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -934,6 +977,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     if let Some(li) = s.login.as_ref() {
                         if !li.uin.is_empty() {
                             crate::account_manager::set_active_uin(&li.uin);
+                            let loaded_ps = crate::chat::PollState::load_for(&li.uin);
+                            *poll_state.lock().await = loaded_ps;
                         }
                     }
                     let _ = crate::login::get_server_info(&s).await;
@@ -1357,10 +1402,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         > = None;
                         let mut ws_sek = String::new();
                         let mut ws_uin = String::new();
+                        let mut ws_authed_count = 0u64;
+                        let mut last_reconnect_refresh_ts = 0i64;
+                        let mut last_overflow_sync_ts = 0i64;
                         loop {
                             let s_snap = s_ws.lock().await.clone();
                             if s_snap.login.is_some() {
-                                let cur_sek = s_snap.zpw_sek.clone().unwrap_or_default();
+                                let cur_sek = s_snap.effective_zpw_sek().unwrap_or_default();
                                 let cur_uin = s_snap
                                     .login
                                     .as_ref()
@@ -1370,6 +1418,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if !cur_sek.is_empty()
                                     && (ws_rx.is_none() || ws_sek != cur_sek || ws_uin != cur_uin)
                                 {
+                                    if ws_uin != cur_uin {
+                                        ws_authed_count = 0;
+                                        last_reconnect_refresh_ts = 0;
+                                        last_overflow_sync_ts = 0;
+                                    }
                                     ws_sek = cur_sek;
                                     ws_uin = cur_uin;
                                     crate::chat::set_file_done_listener_active(true);
@@ -1383,6 +1436,63 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await
                                     {
                                         Ok(Some(ev)) => {
+                                            if ev.cmd == crate::socket::CMD_AUTHEN
+                                                && session_matches_active(&s_snap)
+                                            {
+                                                ws_authed_count = ws_authed_count.saturating_add(1);
+                                                let now_ts = crate::login::unix_now();
+                                                if ws_authed_count > 1
+                                                    && now_ts.saturating_sub(last_reconnect_refresh_ts) >= 60
+                                                {
+                                                    last_reconnect_refresh_ts = now_ts;
+                                                    if let Some(wtx) = WORKER_TX.get() {
+                                                        let _ = wtx.send(WorkerCmd::RefreshThreads);
+                                                    }
+                                                }
+                                            }
+                                            let overflow_msg_queues: Vec<String> =
+                                                crate::socket::extract_overflow_queues(&ev.payload)
+                                                    .into_iter()
+                                                    .filter(|q| {
+                                                        q.starts_with("510_")
+                                                            || q.starts_with("511_")
+                                                            || q.starts_with("513_")
+                                                            || q.starts_with("514_")
+                                                            || q.starts_with("515_")
+                                                            || q.starts_with("517_")
+                                                            || q.starts_with("518_")
+                                                    })
+                                                    .collect();
+                                            if !overflow_msg_queues.is_empty()
+                                                && session_matches_active(&s_snap)
+                                            {
+                                                let now_ts = crate::login::unix_now();
+                                                if now_ts.saturating_sub(last_overflow_sync_ts) >= 300 {
+                                                    last_overflow_sync_ts = now_ts;
+                                                    crate::logger::log_sync(&format!(
+                                                        "WS queue overflow detected ({}) -> triggering Cloud/Group catch-up",
+                                                        overflow_msg_queues.join(",")
+                                                    ));
+                                                    let cached =
+                                                        crate::chat::load_threads_cache_for(&ws_uin);
+                                                    if let Some(wtx) = WORKER_TX.get() {
+                                                        let _ = wtx.send(
+                                                            WorkerCmd::SyncPhoneMessages {
+                                                                threads: cached,
+                                                                mode: crate::history_sync::PhoneSyncMode::BackgroundServerOnly,
+                                                            },
+                                                        );
+                                                    }
+                                                    let note = crate::i18n::tr(
+                                                        "🔄 Hàng đợi ngoại tuyến đầy sau thời gian dài đóng app — Nhóm/Cloud đang tự cập nhật; bấm Đồng bộ nếu cần kéo thêm tin nhắn 1-1 cũ từ điện thoại.",
+                                                        "🔄 Offline queue overflowed while closed — Groups/Cloud are auto-updating; click Sync to pull older 1-1 messages from your phone.",
+                                                    )
+                                                    .to_string();
+                                                    let _ = gui_tx_ws
+                                                        .send(GuiEvent::StatusToast(note));
+                                                    ctx_ws.request_repaint();
+                                                }
+                                            }
                                             crate::reactions::trace_ws_payload(
                                                 ev.cmd,
                                                 ev.sub_cmd,
@@ -1491,11 +1601,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                                 ws_threads.retain(|t| !t.messages.is_empty());
                                                 if !ws_threads.is_empty() && session_matches_active(&s_snap) {
-                                                    // Deliver incoming messages to UI immediately (0ms network wait)
                                                     let _ = gui_tx_ws.send(
                                                         GuiEvent::LiveThreadsUpdated(ws_threads.clone()),
                                                     );
                                                     ctx_ws.request_repaint();
+                                                    if !ws_uin.is_empty() {
+                                                        let db_path =
+                                                            crate::store::db_path_for_account(&ws_uin);
+                                                        let to_persist = ws_threads.clone();
+                                                        tokio::task::spawn_blocking(move || {
+                                                            if let Ok(mut store) =
+                                                                crate::store::MessageStore::open(&db_path)
+                                                            {
+                                                                let _ = store
+                                                                    .conn
+                                                                    .busy_timeout(Duration::from_secs(5));
+                                                                let _ = crate::store::persist_received_messages(
+                                                                    &mut store,
+                                                                    &to_persist,
+                                                                );
+                                                            }
+                                                        });
+                                                    }
                                                     let needs_resolve = ws_threads.iter().any(|t| {
                                                         !t.presentation.contact_name
                                                             && (t.name.is_empty()
@@ -1537,6 +1664,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ws_rx = None;
                                 ws_sek.clear();
                                 ws_uin.clear();
+                                ws_authed_count = 0;
+                                last_reconnect_refresh_ts = 0;
+                                last_overflow_sync_ts = 0;
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                             }
                         }
@@ -1978,8 +2108,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     // release the session first so it cannot stall behind us.
                                     drop(s);
                                     bump_poll_reset_epoch();
-                                    // Long-poll cursors belong to the previous account.
-                                    *poll_state.lock().await = crate::chat::PollState::default();
+                                    *poll_state.lock().await =
+                                        crate::chat::PollState::load_for(&uin);
                                     *ctrl_poll_state.lock().await = crate::call::CtrlPollState::default();
                                     crate::background_accounts::request_reconcile();
                                     let _ = gui_tx.send(GuiEvent::AccountSwitched {
@@ -2013,6 +2143,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let _ = std::fs::remove_file(format!("{db}-shm"));
                                     let _ = std::fs::remove_file(
                                         crate::account_manager::threads_snapshot_path(&cur_uin),
+                                    );
+                                    let _ = std::fs::remove_file(
+                                        crate::account_manager::ws_cursors_path_for(&cur_uin),
+                                    );
+                                    let _ = std::fs::remove_file(
+                                        crate::account_manager::poll_state_path_for(&cur_uin),
                                     );
                                 }
                                 crate::account_manager::remove_legacy_shared_caches();
@@ -2593,12 +2729,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 .send(GuiEvent::ThreadsUpdated(list));
                                                             ctx_clone.request_repaint();
 
-                                                            // Automatically sync Cloud/Group messages upon login without spamming phone prompt (#73)
                                                             if let Some(wtx) = WORKER_TX.get() {
                                                                 let _ = wtx.send(
                                                                     WorkerCmd::SyncPhoneMessages {
                                                                         threads: sync_snapshot,
-                                                                        send_phone_prompt: false,
+                                                                        mode: crate::history_sync::PhoneSyncMode::BackgroundServerOnly,
                                                                     },
                                                                 );
                                                             }
@@ -2831,7 +2966,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         format!("⏳ Đang làm mới tin nhắn cho {} hội thoại (3/3)…", list.len()),
                                     ));
                                     ctx_clone.request_repaint();
-                                    let mut fresh_ps = crate::chat::PollState::default();
+                                    let mut fresh_ps = {
+                                        let cur = poll_clone.lock().await.clone();
+                                        if cur.last_action_id == "1" {
+                                            crate::chat::PollState::load_for(&refresh_uin)
+                                        } else {
+                                            cur
+                                        }
+                                    };
                                     if let Err(e) =
                                         crate::chat::poll_new_messages(&s, &mut fresh_ps, &mut list)
                                             .await
@@ -4685,12 +4827,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .send(GuiEvent::ThreadsUpdated(list));
                                                     ctx_clone.request_repaint();
 
-                                                    // Automatically sync Cloud/Group messages upon password login without spamming phone prompt (#73)
                                                     if let Some(wtx) = WORKER_TX.get() {
                                                         let _ = wtx.send(
                                                             WorkerCmd::SyncPhoneMessages {
                                                                 threads: sync_snapshot,
-                                                                send_phone_prompt: false,
+                                                                mode: crate::history_sync::PhoneSyncMode::BackgroundServerOnly,
                                                             },
                                                         );
                                                     }
@@ -4917,13 +5058,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SyncPhoneMessages {
-                            threads,
-                            send_phone_prompt,
-                        } => {
+                        WorkerCmd::SyncPhoneMessages { threads, mode } => {
                             spawn_sync_phone_messages(
                                 threads,
-                                send_phone_prompt,
+                                mode,
                                 &session,
                                 &poll_state,
                                 &gui_tx,
@@ -5254,9 +5392,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             db_path,
                             account_uin,
                         } => {
+                            let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let extra_keys = resolve_zalo_db_keys(&session_clone).await;
                                 let db_for_task = db_path.clone();
                                 let result = tokio::task::spawn_blocking(
                                     move || -> Result<Option<crate::store::ImportReport>, String> {
@@ -5279,10 +5419,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             return Ok(None);
                                         };
                                         let summary =
-                                            crate::store::import_history_from_path_for_account(
+                                            crate::store::import_history_from_path_for_account_with_keys(
                                                 &src_path,
                                                 &db_for_task,
                                                 &account_uin,
+                                                &extra_keys,
                                             )
                                             .map_err(|e| e.to_string())?;
                                         Ok(Some(summary))
@@ -5302,15 +5443,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             db_path,
                             copy_received_files,
                         } => {
+                            let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let extra_keys = resolve_zalo_db_keys(&session_clone).await;
                                 let db_for_task = db_path.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    crate::store::migrate_from_zalo_pc(
+                                    crate::store::migrate_from_zalo_pc_with_keys(
                                         &account_uin,
                                         &db_for_task,
                                         copy_received_files,
+                                        &extra_keys,
                                     )
                                     .map_err(|e| e.to_string())
                                 })

@@ -750,7 +750,7 @@ impl ZaloGuiApp {
                     {
                         let already_prompting = crate::history_sync::PHONE_SYNC_RUNNING
                             .load(std::sync::atomic::Ordering::SeqCst)
-                            && crate::history_sync::PHONE_SYNC_PROMPT_ACTIVE
+                            && crate::history_sync::PHONE_SYNC_MANUAL_ACTIVE
                                 .load(std::sync::atomic::Ordering::SeqCst);
                         if already_prompting {
                             self.show_toast(tr(
@@ -770,7 +770,7 @@ impl ZaloGuiApp {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::SyncPhoneMessages {
                                     threads,
-                                    send_phone_prompt: true,
+                                    mode: crate::history_sync::PhoneSyncMode::ManualPhonePrompt,
                                 });
                             }
                             self.show_toast(sync_msg);

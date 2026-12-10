@@ -548,6 +548,7 @@ async fn get_cloud_messages_propagates_second_layer_error_and_rgetv2_jumps_to_ta
         avatar: "".into(),
         zpw_enk: "".into(),
         zpw_sek: "sek_test_token".into(),
+        dkey: "".into(),
         send2me_id: "".into(),
         phone: "".into(),
     });

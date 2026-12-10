@@ -65,14 +65,35 @@ static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> 
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WS_ACTIVE_CONN_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WS_REQ_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1000);
 static WS_SYNC_REQ_ACK_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static WS_SYNC_REQ_LAST_ERR: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
+static WS_SYNC_REQ_LAST_MSG: std::sync::Mutex<String> =
+    std::sync::Mutex::new(String::new());
 
 /// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
 pub fn is_connected() -> bool {
-    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
+    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Wait up to `timeout` for the active `zpw_ws` WebSocket to become authenticated.
+pub async fn wait_until_connected(timeout: Duration) -> bool {
+    if is_connected() {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if is_connected() {
+            return true;
+        }
+    }
+    is_connected()
 }
 
 /// Generation counter incremented whenever the server replies to `CMD_SYNC_REQUEST` (`cmd 590`).
@@ -80,23 +101,72 @@ pub fn sync_request_ack_gen() -> u64 {
     WS_SYNC_REQ_ACK_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Returns the server's `error_code` for a `CMD_SYNC_REQUEST` (`cmd 590`) reply received after `since_gen`.
-pub fn sync_request_ack_since(since_gen: u64) -> Option<i64> {
+/// Returns the server's `(error_code, error_message)` for a `CMD_SYNC_REQUEST` (`cmd 590`) reply received after `since_gen`.
+pub fn sync_request_ack_detail_since(since_gen: u64) -> Option<(i64, String)> {
     let cur = WS_SYNC_REQ_ACK_GEN.load(std::sync::atomic::Ordering::Acquire);
     if cur > since_gen {
-        Some(WS_SYNC_REQ_LAST_ERR.load(std::sync::atomic::Ordering::Acquire))
+        let code = WS_SYNC_REQ_LAST_ERR.load(std::sync::atomic::Ordering::Acquire);
+        let msg = WS_SYNC_REQ_LAST_MSG
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Some((code, msg))
     } else {
         None
     }
 }
 
-struct ActiveConnGuard(bool);
-impl Drop for ActiveConnGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+/// Returns the server's `error_code` for a `CMD_SYNC_REQUEST` (`cmd 590`) reply received after `since_gen`.
+pub fn sync_request_ack_since(since_gen: u64) -> Option<i64> {
+    sync_request_ack_detail_since(since_gen).map(|(code, _)| code)
+}
+
+struct ActiveConnGuard {
+    conn_id: Option<u64>,
+}
+
+impl ActiveConnGuard {
+    fn activate(role: SocketRole, out_tx: mpsc::UnboundedSender<Vec<u8>>) -> (Self, Option<mpsc::UnboundedSender<Vec<u8>>>) {
+        match role {
+            SocketRole::Active => {
+                let id = WS_ACTIVE_CONN_ID
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
+                if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
+                    *g = Some(out_tx);
+                }
+                (Self { conn_id: Some(id) }, None)
+            }
+            SocketRole::Passive => (Self { conn_id: None }, Some(out_tx)),
         }
     }
+
+    fn mark_authed(&self) {
+        if let Some(id) = self.conn_id {
+            if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::SeqCst) == id {
+                WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.conn_id {
+            if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::SeqCst) == id {
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Release);
+                if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
+                    *g = None;
+                }
+            }
+        }
+    }
+}
+
+fn next_ws_req_id() -> String {
+    let seq = WS_REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("req_{seq}")
 }
 
 /// Send a raw encoded frame over the active `zpw_ws` WebSocket if connected.
@@ -113,7 +183,10 @@ pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -
 /// Emit `SYNC_MESSAGE.REQUEST_MOBILE_WAKE_UP` (`cmd 592`, `subCmd 0`) over the live WebSocket
 /// to wake up the user's phone Zalo client for cross-device message sync.
 pub fn send_mobile_wakeup(sync_id: &str) -> bool {
-    let req_id = format!("req_592_{}", now_ms());
+    if !is_connected() {
+        return false;
+    }
+    let req_id = next_ws_req_id();
     let body = json!({
         "reqId": req_id,
         "syncId": sync_id,
@@ -123,12 +196,12 @@ pub fn send_mobile_wakeup(sync_id: &str) -> bool {
 }
 
 /// Emit `SYNC_MESSAGE.REQUEST` (`cmd 590`, `subCmd 0`) over the live authenticated WebSocket.
-/// Returns `false` when the socket is not yet authenticated so callers fall back to HTTP `cmd 12888`.
+/// Returns `false` when the socket is not yet authenticated so callers can wait or fall back.
 pub fn send_sync_message_ws_request(payload: &Value) -> bool {
     if !is_connected() {
         return false;
     }
-    let req_id = format!("req_590_{}", now_ms());
+    let req_id = next_ws_req_id();
     let body = json!({
         "reqId": req_id,
         "data": payload
@@ -147,7 +220,10 @@ pub const SYNC_DISPOSE_OUTDATED: u8 = 3;
 /// Lưu ý: `reason` trên wire BẮT BUỘC là số nguyên `0..=3` (`UserCancel=0`, `SyncSuccess=1`,
 /// `Error=2`, `OutDated=3`), gửi chuỗi sẽ bị server từ chối khiến Zalo Mobile treo "Đang đồng bộ tin nhắn...".
 pub fn send_sync_ack_delete(sync_id: &str, reason: u8) -> bool {
-    let req_id = format!("req_591_{}", now_ms());
+    if !is_connected() {
+        return false;
+    }
+    let req_id = next_ws_req_id();
     let body = json!({
         "reqId": req_id,
         "data": {
@@ -438,42 +514,323 @@ fn queues_from_auth(auth: &Value) -> Vec<(u16, u8)> {
     out
 }
 
-/// Extract the latest queue cursor (`lastActionId`, `queueStatus.<q>.lastId`, or max `controls[].actionId`)
+/// Persisted cursor state for one WebSocket offline queue (e.g. `510_0`, `511_0`, `603_1`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WsQueueCursor {
+    pub last_id: String,
+    #[serde(default)]
+    pub pre_ids: Vec<String>,
+}
+
+fn valid_action_id_str(v: &Value) -> Option<String> {
+    let text = match v {
+        Value::Number(n) => {
+            let u = n.as_u64()?;
+            if u <= 1 {
+                return None;
+            }
+            u.to_string()
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed == "1" {
+                return None;
+            }
+            if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            trimmed.to_string()
+        }
+        _ => return None,
+    };
+    Some(text)
+}
+
+fn parse_queue_key(qkey: &str) -> Option<(u16, u8)> {
+    let (cmd_str, sub_str) = qkey.split_once('_')?;
+    Some((cmd_str.parse::<u16>().ok()?, sub_str.parse::<u8>().ok()?))
+}
+
+fn canonical_pull_queue(cmd: u16, sub_cmd: u8) -> (u16, u8) {
+    match cmd {
+        CMD_PUSH_MSG_1_1 => (CMD_PULL_MSG_1_1, 0),
+        CMD_PUSH_MSG_GROUP => (CMD_PULL_MSG_GROUP, 0),
+        602 => (CMD_CTRL_PULL_CTRL, 1),
+        _ => (cmd, sub_cmd),
+    }
+}
+
+fn is_newer_action_id(candidate: &str, current: &str) -> bool {
+    match (candidate.parse::<u128>(), current.parse::<u128>()) {
+        (Ok(a), Ok(b)) => a > b,
+        (Ok(a), Err(_)) => a > 1,
+        _ => false,
+    }
+}
+
+fn merge_pre_ids(existing: &mut Vec<String>, incoming: &[Value], last_id: &str) -> bool {
+    let max_lid = last_id.parse::<u128>().unwrap_or(u128::MAX);
+    let mut nums: Vec<(u128, String)> = existing
+        .iter()
+        .filter_map(|s| s.parse::<u128>().ok().map(|n| (n, s.clone())))
+        .filter(|(n, _)| *n > 1 && *n <= max_lid)
+        .collect();
+    for val in incoming {
+        if let Some(s) = valid_action_id_str(val) {
+            if let Ok(n) = s.parse::<u128>() {
+                if n <= max_lid {
+                    nums.push((n, s));
+                }
+            }
+        }
+    }
+    nums.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    nums.dedup_by_key(|(n, _)| *n);
+    nums.truncate(10);
+    nums.reverse();
+    let merged: Vec<String> = nums.into_iter().map(|(_, s)| s).collect();
+    if *existing != merged {
+        *existing = merged;
+        true
+    } else {
+        false
+    }
+}
+
+/// Load persisted WebSocket queue cursors from a specific JSON path.
+pub fn load_ws_cursors_from_path(
+    path: &std::path::Path,
+) -> std::collections::HashMap<(u16, u8), WsQueueCursor> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, WsQueueCursor>>(&text)
+    else {
+        return out;
+    };
+    for (k, mut cur) in map {
+        let Some(pair) = parse_queue_key(&k) else {
+            continue;
+        };
+        if cur.last_id.parse::<u128>().unwrap_or(0) <= 1 {
+            continue;
+        }
+        cur.pre_ids
+            .retain(|s| s.parse::<u128>().is_ok_and(|n| n > 1));
+        cur.pre_ids.truncate(10);
+        out.insert(pair, cur);
+    }
+    out
+}
+
+/// Persist WebSocket queue cursors atomically to a specific JSON path.
+pub fn save_ws_cursors_to_path(
+    path: &std::path::Path,
+    cursors: &std::collections::HashMap<(u16, u8), WsQueueCursor>,
+) -> Result<()> {
+    let mut map = std::collections::BTreeMap::new();
+    for ((cmd, sub), cur) in cursors {
+        if cur.last_id.parse::<u128>().unwrap_or(0) > 1 {
+            map.insert(format!("{cmd}_{sub}"), cur.clone());
+        }
+    }
+    let text = serde_json::to_string(&map)?;
+    crate::data_dir::write_private_atomic(path, text.as_bytes())
+}
+
+/// Load persisted WebSocket queue cursors for `uin` (`accounts/<uin>/ws_cursors.json`).
+pub fn load_ws_cursors_for(uin: &str) -> std::collections::HashMap<(u16, u8), WsQueueCursor> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return std::collections::HashMap::new();
+    }
+    load_ws_cursors_from_path(&crate::account_manager::ws_cursors_path_for(uin))
+}
+
+/// Save persisted WebSocket queue cursors for `uin` (`accounts/<uin>/ws_cursors.json`).
+pub fn save_ws_cursors_for(
+    uin: &str,
+    cursors: &std::collections::HashMap<(u16, u8), WsQueueCursor>,
+) {
+    if !crate::account_manager::is_safe_uin(uin) || cursors.is_empty() {
+        return;
+    }
+    let path = crate::account_manager::ws_cursors_path_for(uin);
+    let _ = save_ws_cursors_to_path(&path, cursors);
+}
+
+/// Return any queue keys in `payload.data.queueStatus` whose `evict` flag equals `1`.
+pub fn extract_overflow_queues(payload: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) else {
+        return out;
+    };
+    for (qkey, qval) in qs {
+        let evicted = qval
+            .get("evict")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str()?.parse::<i64>().ok())
+                    .or_else(|| v.as_bool().map(i64::from))
+            })
+            .unwrap_or(0)
+            == 1;
+        if evicted {
+            out.push(qkey.clone());
+        }
+    }
+    out
+}
+
+/// Update `cursors` from a decrypted WebSocket pull/push payload and return `(changed, overflow_queues)`.
+pub fn update_cursors_from_payload(
+    cmd: u16,
+    sub_cmd: u8,
+    payload: &Value,
+    cursors: &mut std::collections::HashMap<(u16, u8), WsQueueCursor>,
+) -> (bool, Vec<String>) {
+    let mut changed = false;
+    let overflow_queues = extract_overflow_queues(payload);
+    let target = canonical_pull_queue(cmd, sub_cmd);
+
+    if let Some(reset_id) = payload
+        .pointer("/data/resetLastActionId")
+        .and_then(valid_action_id_str)
+    {
+        let next = WsQueueCursor {
+            last_id: reset_id,
+            pre_ids: Vec::new(),
+        };
+        if cursors.get(&target) != Some(&next) {
+            cursors.insert(target, next);
+            changed = true;
+        }
+        return (changed, overflow_queues);
+    }
+
+    let mut updated_from_status = false;
+    if let Some(qs) = payload.pointer("/data/queueStatus").and_then(Value::as_object) {
+        for (qkey, qval) in qs {
+            let Some(pair) = parse_queue_key(qkey) else {
+                continue;
+            };
+            if let Some(lid) = qval.get("lastId").and_then(valid_action_id_str) {
+                updated_from_status = true;
+                let entry = match cursors.entry(pair) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        changed = true;
+                        v.insert(WsQueueCursor {
+                            last_id: lid,
+                            pre_ids: Vec::new(),
+                        })
+                    }
+                    std::collections::hash_map::Entry::Occupied(o) => {
+                        let e = o.into_mut();
+                        if is_newer_action_id(&lid, &e.last_id) {
+                            e.last_id = lid;
+                            changed = true;
+                        }
+                        e
+                    }
+                };
+                if let Some(ids) = qval.get("ids").and_then(Value::as_array) {
+                    let lid_copy = entry.last_id.clone();
+                    if merge_pre_ids(&mut entry.pre_ids, ids, &lid_copy) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !updated_from_status {
+        if let Some(cursor_val) = extract_queue_cursor(cmd, sub_cmd, payload) {
+            if let Some(lid) = valid_action_id_str(&cursor_val) {
+                match cursors.get_mut(&target) {
+                    Some(entry) => {
+                        if is_newer_action_id(&lid, &entry.last_id) {
+                            entry.last_id = lid;
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        cursors.insert(
+                            target,
+                            WsQueueCursor {
+                                last_id: lid,
+                                pre_ids: Vec::new(),
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    (changed, overflow_queues)
+}
+
+/// Extract the latest queue cursor (`lastActionId`, `queueStatus.<q>.lastId`, or max item `actionId`)
 /// from a decrypted WebSocket pull/push payload so reconnects do not replay old events from `lastId: 1`.
 pub fn extract_queue_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<Value> {
     let qkey = format!("{cmd}_{sub_cmd}");
+    let (pull_cmd, pull_sub) = canonical_pull_queue(cmd, sub_cmd);
+    let pull_qkey = format!("{pull_cmd}_{pull_sub}");
     if let Some(v) = payload
         .pointer("/data/lastActionId")
         .or_else(|| payload.pointer(&format!("/data/queueStatus/{qkey}/lastId")))
+        .or_else(|| payload.pointer(&format!("/data/queueStatus/{pull_qkey}/lastId")))
     {
-        let valid = match v {
-            Value::Number(n) => n.as_i64().unwrap_or(0) > 1,
-            Value::String(s) => !s.is_empty() && s != "0" && s != "1",
-            _ => false,
-        };
-        if valid {
+        if valid_action_id_str(v).is_some() {
             return Some(v.clone());
         }
     }
-    let controls = payload.pointer("/data/controls").and_then(Value::as_array)?;
-    let mut best: Option<(u64, String)> = None;
-    for item in controls {
-        let Some(raw) = item.get("actionId") else {
+    let mut best: Option<(u128, String)> = None;
+    for ptr in ["/data/controls", "/data/msgs", "/data/groupMsgs"] {
+        let Some(items) = payload.pointer(ptr).and_then(Value::as_array) else {
             continue;
         };
-        let (num, text) = match raw {
-            Value::String(s) => (s.parse::<u64>().ok()?, s.clone()),
-            Value::Number(n) => {
-                let u = n.as_u64()?;
-                (u, u.to_string())
+        for item in items {
+            let Some(raw) = item.get("actionId") else {
+                continue;
+            };
+            let Some(text) = valid_action_id_str(raw) else {
+                continue;
+            };
+            let Ok(num) = text.parse::<u128>() else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(b, _)| num > *b) {
+                best = Some((num, text));
             }
-            _ => continue,
-        };
-        if best.as_ref().is_none_or(|(b, _)| num > *b) {
-            best = Some((num, text));
         }
     }
     best.map(|(_, s)| Value::String(s))
+}
+
+/// Build an initial or resumed WebSocket queue pull frame with optional persisted `preIds`.
+pub fn pull_frame_with_entry(
+    cmd: u16,
+    sub_cmd: u8,
+    req_id: &str,
+    entry: Option<&WsQueueCursor>,
+) -> Vec<u8> {
+    let data = match entry.filter(|c| c.last_id.parse::<u128>().unwrap_or(0) > 1) {
+        Some(cur) => json!({
+            "first": false,
+            "reqId": req_id,
+            "lastId": cur.last_id,
+            "preIds": cur.pre_ids,
+        }),
+        None => json!({
+            "first": true,
+            "reqId": req_id,
+            "lastId": 1,
+            "preIds": [],
+        }),
+    };
+    encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
 
 /// Build an initial or resumed WebSocket queue pull frame.
@@ -546,18 +903,32 @@ fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<W
     tokio::spawn(async move {
         let mut backoff = 2u64;
         let mut endpoint_idx = 0usize;
-        // Task-owned cursor table (single-writer, no lock) preserved across reconnects.
-        let mut queue_cursors: std::collections::HashMap<(u16, u8), Value> =
-            std::collections::HashMap::new();
+        let uin = sess
+            .login
+            .as_ref()
+            .map(|l| l.uin.clone())
+            .unwrap_or_default();
+        let mut queue_cursors = if uin.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let u = uin.clone();
+            tokio::task::spawn_blocking(move || load_ws_cursors_for(&u))
+                .await
+                .unwrap_or_default()
+        };
         loop {
-            match run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors).await {
+            match run_once(&sess, &uin, &tx, endpoint_idx, role, &mut queue_cursors).await {
                 Ok(reason) => trace(format!("closed: {reason}")),
                 Err(e) => trace(format!("error: {e:#}")),
+            }
+            if !uin.is_empty() && !queue_cursors.is_empty() {
+                let u = uin.clone();
+                let snap = queue_cursors.clone();
+                let _ = tokio::task::spawn_blocking(move || save_ws_cursors_for(&u, &snap)).await;
             }
             if tx.is_closed() {
                 break;
             }
-            // `3002 NOT_FOUND_WORKER` means this shard does not host the session; rotate.
             endpoint_idx = endpoint_idx.wrapping_add(1);
             tokio::select! {
                 _ = tx.closed() => break,
@@ -591,16 +962,18 @@ fn attach_ws_handshake_headers(
 
 async fn run_once(
     sess: &Session,
+    uin: &str,
     tx: &mpsc::UnboundedSender<WsEvent>,
     endpoint_idx: usize,
     role: SocketRole,
-    queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
+    queue_cursors: &mut std::collections::HashMap<(u16, u8), WsQueueCursor>,
 ) -> Result<String> {
     let url = build_url(sess, endpoint_idx);
     trace(format!("connect {url}"));
 
     let mut req = url.clone().into_client_request()?;
-    attach_ws_handshake_headers(req.headers_mut(), &url, sess.zpw_sek.as_deref())?;
+    let effective_sek = sess.effective_zpw_sek();
+    attach_ws_handshake_headers(req.headers_mut(), &url, effective_sek.as_deref())?;
 
     let (mut ws, resp) =
         match connect_async_with_config(req, Some(bounded_ws_config()), false).await {
@@ -621,23 +994,14 @@ async fn run_once(
     let mut authed = false;
     let mut pending_outbound: Vec<Vec<u8>> = Vec::new();
     let mut req_id = 0u64;
+    let mut cursors_dirty = false;
+    let mut last_cursor_save = std::time::Instant::now();
     let mut ping = tokio::time::interval(Duration::from_secs(PING_SECS));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // consume the immediate first tick
 
-    // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
-    // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
-    let _out_tx = match role {
-        SocketRole::Active => {
-            if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                *g = Some(out_tx);
-            }
-            None
-        }
-        SocketRole::Passive => Some(out_tx),
-    };
+    let (conn_guard, _out_tx) = ActiveConnGuard::activate(role, out_tx);
     loop {
         tokio::select! {
             // The owner dropped the receiver (account switched or removed): close the
@@ -714,9 +1078,7 @@ async fn run_once(
                         return Err(anyhow!("auth rejected: {text}"));
                     }
                     authed = true;
-                    if role == SocketRole::Active {
-                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    conn_guard.mark_authed();
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 
                     for (qcmd, qsub) in queues_from_auth(&auth) {
@@ -724,7 +1086,7 @@ async fn run_once(
                         req_id += 1;
                         let cursor = queue_cursors.get(&(qcmd, qsub));
                         ws.send(Message::Binary(
-                            pull_frame_with_cursor(qcmd, qsub, &id, cursor).into(),
+                            pull_frame_with_entry(qcmd, qsub, &id, cursor),
                         ))
                         .await?;
                         trace(format!("-> pull {qcmd}_{qsub} {id}"));
@@ -747,8 +1109,35 @@ async fn run_once(
                         None => envelope.clone(),
                     }
                 };
-                if let Some(cursor) = extract_queue_cursor(cmd, sub_cmd, &payload) {
-                    queue_cursors.insert((cmd, sub_cmd), cursor);
+                let (cursor_changed, overflow_queues) =
+                    update_cursors_from_payload(cmd, sub_cmd, &payload, queue_cursors);
+                if !overflow_queues.is_empty() {
+                    trace(format!("<- queue overflow: {}", overflow_queues.join(",")));
+                }
+                if cursor_changed {
+                    cursors_dirty = true;
+                }
+                let is_pull_end = matches!(
+                    cmd,
+                    CMD_PULL_MSG_1_1
+                        | CMD_PULL_MSG_GROUP
+                        | CMD_PULL_MSG_513
+                        | CMD_PULL_MSG_514
+                        | CMD_PULL_MSG_515
+                        | CMD_PULL_MSG_517
+                        | CMD_PULL_MSG_518
+                        | CMD_CTRL_PULL_CTRL
+                        | CMD_CTRL_PULL_VOIP
+                ) && payload.pointer("/data/more").and_then(|v| v.as_i64()).unwrap_or(0) == 0;
+                if cursors_dirty
+                    && !uin.is_empty()
+                    && (is_pull_end || last_cursor_save.elapsed() >= Duration::from_secs(2))
+                {
+                    cursors_dirty = false;
+                    last_cursor_save = std::time::Instant::now();
+                    let u = uin.to_string();
+                    let snap = queue_cursors.clone();
+                    tokio::task::spawn_blocking(move || save_ws_cursors_for(&u, &snap));
                 }
                 if cmd == CMD_HAS_MSG {
                     if let (Some(qid), Some(ids)) = (
@@ -791,7 +1180,6 @@ async fn run_once(
                         .await;
                     trace(format!("-> pull next {qkey} {id}"));
                 }
-                // Log response của Sync V2 (590/591/592) để biết server ack hay từ chối.
                 if cmd == CMD_SYNC_REQUEST
                     || cmd == CMD_SYNC_ACK_DELETE
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
@@ -801,11 +1189,22 @@ async fn run_once(
                         .or_else(|| payload.pointer("/data/error_code"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
+                    let err_msg = payload
+                        .get("error_message")
+                        .or_else(|| payload.pointer("/data/error_message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     if cmd == CMD_SYNC_REQUEST {
+                        if let Ok(mut g) = WS_SYNC_REQ_LAST_MSG.lock() {
+                            *g = err_msg.clone();
+                        }
                         WS_SYNC_REQ_LAST_ERR.store(err_code, std::sync::atomic::Ordering::Release);
                         WS_SYNC_REQ_ACK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
-                    crate::logger::log_sync(&format!("WS về cmd={cmd} error_code={err_code}"));
+                    crate::logger::log_sync(&format!(
+                        "WS về cmd={cmd} error_code={err_code} msg={err_msg}"
+                    ));
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
                     return Ok("receiver dropped".into());
@@ -912,5 +1311,34 @@ mod tests {
         assert_eq!(cfg.max_message_size, Some(MAX_WS_INFLATE_BYTES));
         assert_eq!(cfg.max_frame_size, Some(MAX_WS_INFLATE_BYTES));
         assert_eq!(MAX_WS_INFLATE_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn stale_active_conn_guard_drop_does_not_clobber_newer_connection() {
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (guard1, _) = ActiveConnGuard::activate(SocketRole::Active, tx1);
+        guard1.mark_authed();
+        assert!(is_connected());
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (guard2, _) = ActiveConnGuard::activate(SocketRole::Active, tx2);
+        guard2.mark_authed();
+        assert!(is_connected());
+
+        drop(guard1);
+        assert!(
+            is_connected(),
+            "dropping older socket guard must not clear newer active socket state"
+        );
+        assert!(send_sync_message_ws_request(&json!({"syncId": "s1"})));
+        let frame = rx2.try_recv().expect("frame should route to newer active socket");
+        let (_, cmd, sub, body) = decode_frame(&frame).expect("valid ws frame");
+        assert_eq!(cmd, CMD_SYNC_REQUEST);
+        assert_eq!(sub, 0);
+        assert!(body["reqId"].as_str().unwrap_or("").starts_with("req_"));
+        assert_eq!(body["data"]["syncId"], "s1");
+
+        drop(guard2);
+        assert!(!is_connected());
     }
 }

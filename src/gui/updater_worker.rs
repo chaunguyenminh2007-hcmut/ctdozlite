@@ -53,47 +53,63 @@ pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, S
 
     let latest_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let mut rel_json: Option<serde_json::Value> = None;
+    let mut github_api_reachable_empty = false;
+    let mut last_http_status: Option<u16> = None;
+    let mut last_net_err: Option<String> = None;
 
-    if let Ok(resp) = client
+    match client
         .get(&latest_url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
     {
-        if resp.status().is_success() {
-            if let Some(v) = read_bounded_json(resp, MAX_RELEASE_JSON_BYTES).await {
-                rel_json = Some(v);
+        Ok(resp) => {
+            let st = resp.status();
+            if st.is_success() {
+                if let Some(v) = read_bounded_json(resp, MAX_RELEASE_JSON_BYTES).await {
+                    rel_json = Some(v);
+                }
+            } else {
+                last_http_status = Some(st.as_u16());
             }
         }
+        Err(e) => last_net_err = Some(e.to_string()),
     }
 
     if rel_json.is_none() {
         let list_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5");
-        if let Ok(resp) = client
+        match client
             .get(&list_url)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await
         {
-            if resp.status().is_success() {
-                if let Some(arr) = read_bounded_json(resp, MAX_RELEASE_JSON_BYTES).await {
-                    if let Some(first) = arr
-                        .as_array()
-                        .and_then(|a| {
-                            a.iter()
+            Ok(resp) => {
+                let st = resp.status();
+                if st.is_success() {
+                    if let Some(arr) = read_bounded_json(resp, MAX_RELEASE_JSON_BYTES).await {
+                        if let Some(items) = arr.as_array() {
+                            if items.is_empty() {
+                                github_api_reachable_empty = true;
+                            } else if let Some(first) = items
+                                .iter()
                                 .find(|r| {
                                     !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
                                 })
-                                .or_else(|| a.first())
-                        })
-                        .cloned()
-                    {
-                        rel_json = Some(first);
+                                .or_else(|| items.first())
+                                .cloned()
+                            {
+                                rel_json = Some(first);
+                            }
+                        }
                     }
+                } else {
+                    last_http_status = Some(st.as_u16());
                 }
             }
+            Err(e) => last_net_err = Some(e.to_string()),
         }
     }
 
@@ -109,7 +125,61 @@ pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, S
         }
     }
 
+    if rel_json.is_none() && github_api_reachable_empty {
+        let tags_url = format!("https://api.github.com/repos/{GITHUB_REPO}/tags?per_page=10");
+        let tags_json = match client
+            .get(&tags_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                read_bounded_json(resp, MAX_RELEASE_JSON_BYTES)
+                    .await
+                    .unwrap_or_else(|| serde_json::json!([]))
+            }
+            _ => serde_json::json!([]),
+        };
+        let meta =
+            crate::updater::parse_github_tags_fallback(&tags_json, &current_ver, GITHUB_REPO);
+        return Ok(UpdateCheckResult {
+            current_version: meta.current_version,
+            latest_version: meta.latest_version,
+            has_update: meta.has_update,
+            release_title: meta.release_title,
+            release_notes: meta.release_notes,
+            html_url: meta.html_url,
+            download_url: meta.download_url,
+            asset_name: meta.asset_name,
+            asset_size: meta.asset_size,
+            expected_sha256: meta.expected_sha256,
+            published_at: meta.published_at,
+        });
+    }
+
     let Some(rel) = rel_json else {
+        if last_http_status == Some(403) {
+            return Err(crate::i18n::tr(
+                "GitHub API tạm giới hạn tần suất (HTTP 403) — hãy thử lại sau ít phút",
+                "GitHub API rate limit exceeded (HTTP 403) — please retry in a few minutes",
+            )
+            .into());
+        }
+        if let Some(code) = last_http_status {
+            return Err(if crate::i18n::is_english() {
+                format!("GitHub Releases API returned HTTP {code}")
+            } else {
+                format!("GitHub Releases API trả về mã HTTP {code}")
+            });
+        }
+        if let Some(err) = last_net_err {
+            return Err(if crate::i18n::is_english() {
+                format!("Could not reach GitHub Releases API server ({err})")
+            } else {
+                format!("Không truy cập được máy chủ GitHub Releases API ({err})")
+            });
+        }
         return Err(crate::i18n::tr(
             "Không truy cập được máy chủ GitHub Releases API",
             "Could not reach GitHub Releases API server",

@@ -3479,6 +3479,17 @@ pub fn import_history_from_path_for_account(
     dst_db_path: &str,
     target_uin: &str,
 ) -> Result<ImportReport> {
+    import_history_from_path_for_account_with_keys(src, dst_db_path, target_uin, &[])
+}
+
+/// Like [`import_history_from_path_for_account`], additionally prioritizing caller-supplied
+/// account decryption keys (such as `dkey` from `getLoginInfo`) for Zalo PC SQLCipher DBs.
+pub fn import_history_from_path_for_account_with_keys(
+    src: &std::path::Path,
+    dst_db_path: &str,
+    target_uin: &str,
+    extra_keys: &[String],
+) -> Result<ImportReport> {
     if !src.exists() {
         anyhow::bail!("Đường dẫn nguồn không tồn tại: {}", src.display());
     }
@@ -3619,7 +3630,12 @@ pub fn import_history_from_path_for_account(
             let Ok(bytes) = std::fs::read(&file_path) else {
                 continue;
             };
-            if let Some(decrypted_bytes) = try_decrypt_zalo_pc_database(&bytes) {
+            let decrypted = extra_keys
+                .iter()
+                .filter(|k| !k.trim().is_empty())
+                .find_map(|k| decrypt_sqlcipher_bytes(&bytes, k.trim().as_bytes()))
+                .or_else(|| try_decrypt_zalo_pc_database(&bytes));
+            if let Some(decrypted_bytes) = decrypted {
                 if let Ok(guard) = TempFileGuard::write_private("import", &decrypted_bytes) {
                     if let Ok(src_conn) = open_sqlite_readonly(guard.path()) {
                         let _ = import_official_zalo_pc_db(
@@ -3637,7 +3653,13 @@ pub fn import_history_from_path_for_account(
     }
 
     let found_zalo_structure = if src.is_dir() {
-        scan_and_import_zalo_data_dir_for_account(src, &mut dst, &mut report, target_uin)?
+        scan_and_import_zalo_data_dir_for_account(
+            src,
+            &mut dst,
+            &mut report,
+            target_uin,
+            extra_keys,
+        )?
     } else {
         false
     };
@@ -3805,6 +3827,7 @@ fn scan_and_import_zalo_data_dir_for_account(
     dst: &mut MessageStore,
     report: &mut ImportReport,
     target_uin: &str,
+    extra_keys: &[String],
 ) -> Result<bool> {
     let layouts = collect_zalo_account_layouts(root);
     if layouts.is_empty() {
@@ -3812,7 +3835,18 @@ fn scan_and_import_zalo_data_dir_for_account(
     }
 
     let ls_root = find_localstorage_search_root(root);
-    let mut key_candidates = recover_zalo_localstorage_key_candidates(&ls_root);
+    let mut key_candidates: Vec<String> = Vec::new();
+    for k in extra_keys {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !key_candidates.iter().any(|existing| existing == trimmed) {
+            key_candidates.push(trimmed.to_string());
+        }
+    }
+    for k in recover_zalo_localstorage_key_candidates(&ls_root) {
+        if !key_candidates.iter().any(|existing| existing == &k) {
+            key_candidates.push(k);
+        }
+    }
     let fallback_key = "de039414865b856ea650d3305b1f387f".to_string();
     if !key_candidates.iter().any(|k| k == &fallback_key) {
         key_candidates.push(fallback_key.clone());
@@ -4422,9 +4456,10 @@ fn read_configured_zrf_path(data_dir: &std::path::Path) -> Option<std::path::Pat
 }
 
 fn default_zalo_received_files_dir(data_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Some(d) = data_dir {
         if let Some(cfg) = read_configured_zrf_path(d) {
-            return Some(cfg);
+            candidates.push(cfg);
         }
     }
     #[cfg(target_os = "windows")]
@@ -4433,18 +4468,29 @@ fn default_zalo_received_files_dir(data_dir: Option<&std::path::Path>) -> Option
             let base = std::path::PathBuf::from(profile);
             for rel in [
                 std::path::PathBuf::from("Documents").join("Zalo Received Files"),
+                std::path::PathBuf::from("Downloads").join("Zalo Received Files"),
                 std::path::PathBuf::from("OneDrive")
                     .join("Documents")
                     .join("Zalo Received Files"),
+                std::path::PathBuf::from("OneDrive")
+                    .join("Downloads")
+                    .join("Zalo Received Files"),
             ] {
                 let candidate = base.join(rel);
-                if candidate.is_dir() {
-                    return Some(candidate);
+                if candidate.is_dir() && !candidates.contains(&candidate) {
+                    candidates.push(candidate);
                 }
             }
         }
     }
-    None
+    for dir in &candidates {
+        let mut probe = Vec::new();
+        collect_regular_files_bounded(dir, 0, 1, &mut probe);
+        if !probe.is_empty() {
+            return Some(dir.clone());
+        }
+    }
+    candidates.into_iter().next()
 }
 
 fn is_symlink_entry(path: &std::path::Path) -> bool {
@@ -4656,6 +4702,7 @@ fn migrate_received_files_into_dir(
     Ok((copied, skipped))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn migrate_from_zalo_pc_with_dirs(
     active_uin: &str,
     dst_db_path: &str,
@@ -4664,6 +4711,7 @@ fn migrate_from_zalo_pc_with_dirs(
     received_files_dir: Option<&std::path::Path>,
     cache_wasm: bool,
     explicit_media_account_dir: Option<&std::path::Path>,
+    extra_keys: &[String],
 ) -> Result<ZaloPcMigrationReport> {
     let mut report = ZaloPcMigrationReport {
         data_dir: data_dir.map(std::path::Path::to_path_buf),
@@ -4678,7 +4726,12 @@ fn migrate_from_zalo_pc_with_dirs(
 
     let mut pending_history_err: Option<anyhow::Error> = None;
     if let Some(d_dir) = data_dir {
-        match import_history_from_path_for_account(d_dir, dst_db_path, active_uin) {
+        match import_history_from_path_for_account_with_keys(
+            d_dir,
+            dst_db_path,
+            active_uin,
+            extra_keys,
+        ) {
             Ok(imp) => report.import = imp,
             Err(e) => pending_history_err = Some(e),
         }
@@ -4713,6 +4766,17 @@ pub fn migrate_from_zalo_pc(
     dst_db_path: &str,
     copy_received_files: bool,
 ) -> Result<ZaloPcMigrationReport> {
+    migrate_from_zalo_pc_with_keys(active_uin, dst_db_path, copy_received_files, &[])
+}
+
+/// Like [`migrate_from_zalo_pc`], additionally prioritizing caller-supplied decryption keys
+/// (such as `dkey` from Zalo's `getLoginInfo`) for Zalo PC's SQLCipher databases.
+pub fn migrate_from_zalo_pc_with_keys(
+    active_uin: &str,
+    dst_db_path: &str,
+    copy_received_files: bool,
+    extra_keys: &[String],
+) -> Result<ZaloPcMigrationReport> {
     let data_dir = default_zalo_pc_data_dir();
     let zrf_dir = default_zalo_received_files_dir(data_dir.as_deref());
     if data_dir.is_none()
@@ -4729,6 +4793,7 @@ pub fn migrate_from_zalo_pc(
         zrf_dir.as_deref(),
         true,
         None,
+        extra_keys,
     )
 }
 
@@ -4777,9 +4842,19 @@ pub fn decrypt_sqlcipher_bytes(bytes: &[u8], passphrase: &[u8]) -> Option<Vec<u8
             {
                 return None;
             }
-            // Check SQLite magic page size (offset 0..2 in decrypted buffer)
-            if dec_buf.len() < 16 || dec_buf[0] != 0x10 || dec_buf[1] != 0x00 {
+            if dec_buf.len() < 16
+                || dec_buf[0] != 0x10
+                || dec_buf[1] != 0x00
+                || !(1..=2).contains(&dec_buf[2])
+                || !(1..=2).contains(&dec_buf[3])
+            {
                 return None;
+            }
+            if dec_buf[2] == 2 {
+                dec_buf[2] = 1;
+            }
+            if dec_buf[3] == 2 {
+                dec_buf[3] = 1;
             }
             out.extend_from_slice(b"SQLite format 3\x00");
             out.extend_from_slice(&dec_buf);
@@ -4877,6 +4952,14 @@ fn decode_zalo_cipher_payload_with_meta(
             char::from_u32(code).unwrap_or(c)
         })
         .collect();
+    if serde_json::from_str::<serde_json::Value>(&xored).is_ok() {
+        return extract_zalo_message_text_and_meta(&xored, mtype);
+    }
+    if let Ok(plain_val) = serde_json::from_str::<serde_json::Value>(raw) {
+        if plain_val.is_object() || plain_val.is_array() {
+            return extract_zalo_message_text_and_meta(raw, mtype);
+        }
+    }
     extract_zalo_message_text_and_meta(&xored, mtype)
 }
 
@@ -5524,6 +5607,7 @@ mod tests {
             Some(&zrf_dir),
             false,
             Some(&dest_media),
+            &[],
         )
         .unwrap();
         assert_eq!(first.import.messages_imported, 1);
@@ -5541,6 +5625,7 @@ mod tests {
             Some(&zrf_dir),
             false,
             Some(&dest_media),
+            &[],
         )
         .unwrap();
         assert_eq!(second.media_files_copied, 0);
@@ -5577,6 +5662,7 @@ mod tests {
             Some(&zrf_dir),
             false,
             Some(&dest_media),
+            &[],
         )
         .expect("partial migration with copied media must succeed while recording history_error");
         assert_eq!(partial.media_files_copied, 1);
@@ -5595,11 +5681,115 @@ mod tests {
             Some(&empty_zrf),
             false,
             Some(&dest_media),
+            &[],
         );
         assert!(
             full_fail.is_err(),
             "migration must still return Err when neither WASM nor files succeeded"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sqlcipher_v4_wal_db_decrypts_with_account_dkey_and_imports_messages() {
+        use aes::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
+        type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+
+        let _serial = crate::storage_manager::lock_storage_test_serial();
+        let root = std::env::temp_dir().join(format!(
+            "ctdozlite_sqlcipher_dkey_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dkey = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let plain_db = root.join("plain_777.db");
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Connection::open(&plain_db).unwrap();
+            conn.execute_batch("PRAGMA page_size = 4096; PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let mut init_raw = std::fs::read(&plain_db).unwrap();
+        assert_eq!(init_raw.len(), 4096);
+        init_raw[20] = 80;
+        let usable = (4096u16 - 80).to_be_bytes();
+        init_raw[105] = usable[0];
+        init_raw[106] = usable[1];
+        std::fs::write(&plain_db, &init_raw).unwrap();
+        create_official_zalo_pc_sqlite(&plain_db, "msg-dkey-1", "\"Xin chào qua dkey\"", dkey);
+        let mut raw = std::fs::read(&plain_db).unwrap();
+        let page_size = 4096usize;
+        let reserve = 80usize;
+        assert!(raw.len() >= page_size && raw.len() % page_size == 0);
+        assert_eq!(raw[20], 80);
+        raw[18] = 2;
+        raw[19] = 2;
+
+        let salt = [0x42u8; 16];
+        let mut derived_key = [0u8; 32];
+        pbkdf2_hmac_sha512(dkey.as_bytes(), &salt, 256000, &mut derived_key);
+        let iv = [0x11u8; 16];
+        let mut enc_bytes = Vec::with_capacity(raw.len());
+        for (p_idx, chunk) in raw.chunks(page_size).enumerate() {
+            let mut page_out = vec![0u8; page_size];
+            if p_idx == 0 {
+                page_out[0..16].copy_from_slice(&salt);
+                let mut body = chunk[16..page_size - reserve].to_vec();
+                let body_len = body.len();
+                let enc = Aes256CbcEnc::new((&derived_key).into(), (&iv).into());
+                enc.encrypt_padded_mut::<NoPadding>(&mut body, body_len)
+                    .unwrap();
+                page_out[16..page_size - reserve].copy_from_slice(&body);
+            } else {
+                let mut body = chunk[0..page_size - reserve].to_vec();
+                let body_len = body.len();
+                let enc = Aes256CbcEnc::new((&derived_key).into(), (&iv).into());
+                enc.encrypt_padded_mut::<NoPadding>(&mut body, body_len)
+                    .unwrap();
+                page_out[0..page_size - reserve].copy_from_slice(&body);
+            }
+            page_out[page_size - reserve..page_size - reserve + 16].copy_from_slice(&iv);
+            enc_bytes.extend_from_slice(&page_out);
+        }
+
+        let decrypted = decrypt_sqlcipher_bytes(&enc_bytes, dkey.as_bytes())
+            .expect("dkey must decrypt SQLCipher v4 WAL-mode DB");
+        assert!(decrypted.starts_with(b"SQLite format 3\x00"));
+        assert_eq!(decrypted[18], 1, "WAL write version normalized to 1");
+        assert_eq!(decrypted[19], 1, "WAL read version normalized to 1");
+        assert!(decrypt_sqlcipher_bytes(&enc_bytes, b"wrong_key_0000000000000000000000").is_none());
+
+        let data_dir = root.join("ZaloData");
+        let enc_db_path = data_dir
+            .join("Database")
+            .join("_production")
+            .join("333333")
+            .join("Core")
+            .join("Message")
+            .join("888.db");
+        std::fs::create_dir_all(enc_db_path.parent().unwrap()).unwrap();
+        std::fs::write(&enc_db_path, &enc_bytes).unwrap();
+        let dst_db = root.join("history_333333.db");
+
+        let report = migrate_from_zalo_pc_with_dirs(
+            "333333",
+            dst_db.to_string_lossy().as_ref(),
+            false,
+            Some(&data_dir),
+            None,
+            false,
+            None,
+            &[dkey.to_string()],
+        )
+        .unwrap();
+        assert_eq!(report.import.encrypted_dbs_skipped, 0);
+        assert_eq!(report.import.messages_imported, 1);
+
+        let store = MessageStore::open(dst_db.to_string_lossy().as_ref()).unwrap();
+        let msgs = store.recent_messages_for("888", 10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "Xin chào qua dkey");
 
         let _ = std::fs::remove_dir_all(&root);
     }

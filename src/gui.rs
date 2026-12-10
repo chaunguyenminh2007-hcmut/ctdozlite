@@ -1420,6 +1420,7 @@ pub enum GuiEvent {
         phone_confirmed: bool,
         phone_imported: usize,
         warnings: Vec<String>,
+        manual: bool,
     },
     /// Result of pinning/unpinning a single chat message through the group-board API.
     MessagePinResult {
@@ -3256,6 +3257,7 @@ impl ZaloGuiApp {
             .filter(|(_, t)| {
                 !loaded_settings.hidden_threads.contains(&t.id)
                     && !t.presentation.hidden
+                    && !crate::chat::is_oa_thread(t)
                     && !crate::chat::is_stranger_thread(
                         t,
                         &initial_friend_ids,
@@ -6844,13 +6846,20 @@ impl ZaloGuiApp {
                 } => {
                     self.checking_friend_status.remove(&user_id);
                     if is_oa {
+                        let mut marked_any = false;
                         for t in &mut self.threads {
                             if t.id == user_id {
-                                t.presentation.is_oa = Some(true);
+                                if t.presentation.is_oa != Some(true) {
+                                    t.presentation.is_oa = Some(true);
+                                    marked_any = true;
+                                }
                             }
                         }
                         self.friend_ids.remove(&user_id);
                         self.friend_status_map.remove(&user_id);
+                        if marked_any {
+                            self.persist_threads_async();
+                        }
                     } else {
                         match status {
                             crate::chat::FriendshipStatus::Friend => {
@@ -7530,9 +7539,23 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::PhoneSyncProgress { progress, status } => {
+                    let changed = self.phone_sync_status != status;
                     self.phone_sync_progress = progress;
                     self.phone_sync_status = status.clone();
-                    self.status_msg = status;
+                    self.status_msg = status.clone();
+                    if changed
+                        && !self.settings_modal_open
+                        && (status.starts_with("⚠️")
+                            || status.starts_with("🎉")
+                            || status.starts_with("📲 Đã gửi yêu cầu")
+                            || status.starts_with("📲 Sent sync request")
+                            || status.starts_with("📲 Đang chờ bạn bấm")
+                            || status.starts_with("📲 Waiting for you to tap")
+                            || status.starts_with("📲 Điện thoại đã xác nhận")
+                            || status.starts_with("📲 Phone confirmed"))
+                    {
+                        self.show_toast(status);
+                    }
                 }
                 GuiEvent::PhoneSyncFinished {
                     threads,
@@ -7544,6 +7567,7 @@ impl ZaloGuiApp {
                     phone_confirmed,
                     phone_imported,
                     warnings,
+                    manual,
                 } => {
                     self.phone_sync_progress = 0.0;
                     if added > 0 || !threads.is_empty() {
@@ -7589,20 +7613,50 @@ impl ZaloGuiApp {
                         self.settings.save();
                         self.persist_threads_async();
                     }
-                    let msg = phone_sync_completion_message(
-                        added,
-                        active_threads,
-                        cancelled,
-                        error.as_deref(),
-                        phone_error.as_deref(),
-                        phone_confirmed,
-                        phone_imported,
-                        &warnings,
-                        en,
-                    );
-                    self.phone_sync_status = msg.clone();
-                    self.status_msg = msg.clone();
-                    self.show_toast(msg);
+                    if manual {
+                        let msg = phone_sync_completion_message(
+                            added,
+                            active_threads,
+                            cancelled,
+                            error.as_deref(),
+                            phone_error.as_deref(),
+                            phone_confirmed,
+                            phone_imported,
+                            &warnings,
+                            en,
+                        );
+                        self.phone_sync_status = msg.clone();
+                        self.status_msg = msg.clone();
+                        self.show_toast(msg);
+                    } else if phone_imported > 0 {
+                        let msg = if en {
+                            format!("🔄 Auto-synced {phone_imported} message(s) from your phone.")
+                        } else {
+                            format!("🔄 Đã tự động đồng bộ {phone_imported} tin nhắn từ điện thoại.")
+                        };
+                        self.phone_sync_status = msg.clone();
+                        self.status_msg = msg.clone();
+                        self.show_toast(msg);
+                    } else if added > 0 {
+                        let msg = if en {
+                            format!("🔄 Auto-updated {added} new message(s) ({active_threads} chats).")
+                        } else {
+                            format!("🔄 Đã tự cập nhật {added} tin nhắn mới ({active_threads} hội thoại).")
+                        };
+                        self.status_msg = msg;
+                    } else if let Some(err) = error.as_deref() {
+                        self.status_msg = if en {
+                            format!("⚠️ Auto-sync error: {err}")
+                        } else {
+                            format!("⚠️ Lỗi tự đồng bộ: {err}")
+                        };
+                    } else {
+                        self.status_msg = if en {
+                            format!("Online · Updated {}", crate::ui::clock())
+                        } else {
+                            format!("Trực tuyến · Cập nhật {}", crate::ui::clock())
+                        };
+                    }
                 }
                 GuiEvent::MessagePinResult {
                     thread_id,
@@ -8146,13 +8200,13 @@ impl ZaloGuiApp {
                                 };
                                 if en {
                                     format!(
-                                        "⚠ Zalo PC chat DB is OS-key encrypted ({} DB skipped). Copied {} media file(s){wasm_note}. Click \"Sync Groups & Cloud\" above to load history from phone.",
+                                        "⚠ Zalo PC chat DB is encrypted ({} DB skipped). Copied {} media file(s){wasm_note}. Click \"Start sync\" above to load history from phone.",
                                         rep.import.encrypted_dbs_skipped,
                                         rep.media_files_copied,
                                     )
                                 } else {
                                     format!(
-                                        "⚠ DB chat Zalo PC mã hóa khóa OS ({} DB bỏ qua). Đã chuyển {} tệp phương tiện{wasm_note}. Hãy bấm \"Đồng bộ Nhóm & Cloud\" ở trên để tải toàn bộ lịch sử từ điện thoại.",
+                                        "⚠ DB chat Zalo PC đang mã hóa ({} DB bỏ qua). Đã chuyển {} tệp phương tiện{wasm_note}. Hãy bấm \"Bắt đầu đồng bộ\" ở trên để tải toàn bộ lịch sử từ điện thoại.",
                                         rep.import.encrypted_dbs_skipped,
                                         rep.media_files_copied,
                                     )
@@ -8244,23 +8298,29 @@ impl ZaloGuiApp {
                     let was_loaded = self.friends_loaded;
                     self.friend_ids = friend_ids.into_iter().collect();
                     self.friends_loaded = true;
-                    if !was_loaded && self.thread_filter != ThreadFilter::Strangers {
-                        let cur_is_stranger = self.threads.get(self.selected_thread_index).is_some_and(|t| {
-                            crate::chat::is_stranger_thread(
-                                t,
-                                &self.friend_ids,
-                                true,
-                                &self.user_uin,
-                                &self.friend_status_map,
-                            )
-                        });
-                        if cur_is_stranger {
+                    if !was_loaded
+                        && self.thread_filter != ThreadFilter::Strangers
+                        && self.thread_filter != ThreadFilter::Oa
+                    {
+                        let cur_hidden_category =
+                            self.threads.get(self.selected_thread_index).is_some_and(|t| {
+                                crate::chat::is_oa_thread(t)
+                                    || crate::chat::is_stranger_thread(
+                                        t,
+                                        &self.friend_ids,
+                                        true,
+                                        &self.user_uin,
+                                        &self.friend_status_map,
+                                    )
+                            });
+                        if cur_hidden_category {
                             if let Some((idx, _)) = self
                                 .threads
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, t)| {
                                     !self.is_thread_hidden(&t.id, t.presentation.hidden)
+                                        && !crate::chat::is_oa_thread(t)
                                         && !crate::chat::is_stranger_thread(
                                             t,
                                             &self.friend_ids,
@@ -8335,7 +8395,7 @@ fn select_stranger_probe_ids(
                 && !t.id.is_empty()
                 && t.id != "0"
                 && t.id != state.my_uin
-                && t.presentation.is_oa != Some(true)
+                && !crate::chat::is_oa_thread(t)
                 && !t.name.contains("Cloud của tôi")
                 && !t.name.eq_ignore_ascii_case("my cloud")
                 && !state.friend_ids.contains(&t.id)

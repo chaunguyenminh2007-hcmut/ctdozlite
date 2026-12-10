@@ -30,9 +30,43 @@ pub static RUNNING: AtomicBool = AtomicBool::new(false);
 pub static PHONE_SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a phone message sync (`sync_phone_messages`) is active (#68).
 pub static PHONE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
-/// True while an explicit user-triggered phone sync (`send_phone_prompt == true`) owns `PHONE_SYNC_RUNNING`.
+/// True while a phone-contacting sync (`ManualPhonePrompt` or `AutoPhoneWithTempKey`) owns `PHONE_SYNC_RUNNING`.
 pub static PHONE_SYNC_PROMPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True while an explicit user-initiated manual sync owns `PHONE_SYNC_RUNNING`.
+pub static PHONE_SYNC_MANUAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) static PHONE_SYNC_V1_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Execution mode for `WorkerCmd::SyncPhoneMessages` / [`sync_phone_messages_with_mode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneSyncMode {
+    /// Drain server pinned list, previews, and Cloud/Group history without contacting the phone.
+    BackgroundServerOnly,
+    /// Post-login automatic phone sync using the phone's fresh `transfer_after_login` `temp_key`
+    /// (`BypassConfirmed = 5` — no manual tap required on the phone).
+    AutoPhoneWithTempKey(String),
+    /// User-initiated manual sync (`tempKey: ""` -> phone shows confirmation prompt).
+    ManualPhonePrompt,
+}
+
+impl PhoneSyncMode {
+    /// True when this run should request history from the user's phone (Sync V2 / V1).
+    pub fn is_phone_sync(&self) -> bool {
+        !matches!(self, Self::BackgroundServerOnly)
+    }
+
+    /// True only when explicitly triggered by the user clicking Sync.
+    pub fn is_manual(&self) -> bool {
+        matches!(self, Self::ManualPhonePrompt)
+    }
+
+    /// `tempKey` to send in Sync V2 (`cmd 590`) / Sync V1 (`pull_mobile_msg`).
+    pub fn temp_key(&self) -> &str {
+        match self {
+            Self::AutoPhoneWithTempKey(tk) => tk.as_str(),
+            Self::BackgroundServerOnly | Self::ManualPhonePrompt => "",
+        }
+    }
+}
 
 struct PhoneSyncV1Request;
 
@@ -317,21 +351,77 @@ fn require_next_cursor(candidate: Option<String>, current: &str) -> Result<Strin
         })
 }
 
-static LATEST_MOBILE_TEMP_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Lifetime of a login-issued `temp_key` from `transfer_after_login` (`main-startup.js`: `6e5` ms).
+pub const MOBILE_TEMP_KEY_TTL_SECS: u64 = 600;
 
-/// Record a fresh `temp_key` received from a `transfer_after_login` control event.
-pub fn set_latest_mobile_temp_key(temp_key: &str) {
-    if let Ok(mut g) = LATEST_MOBILE_TEMP_KEY.lock() {
-        *g = temp_key.trim().to_string();
+static LATEST_MOBILE_TEMP_KEY: std::sync::Mutex<(String, u64)> =
+    std::sync::Mutex::new((String::new(), 0));
+static HANDLED_AUTO_SYNC_TEMP_KEYS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Clear deduplicated auto-sync `temp_key` history (called on account switch/logout).
+pub fn clear_handled_auto_sync_temp_keys() {
+    if let Ok(mut set) = HANDLED_AUTO_SYNC_TEMP_KEYS.lock() {
+        set.clear();
     }
 }
 
-/// Return the most recent `temp_key` issued by the user's phone on login (if any).
-pub fn latest_mobile_temp_key() -> String {
+/// Record `temp_key` as handled for post-login auto-sync; returns `true` only once per key.
+pub fn mark_auto_sync_temp_key_handled(temp_key: &str) -> bool {
+    let trimmed = temp_key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(mut set) = HANDLED_AUTO_SYNC_TEMP_KEYS.lock() {
+        if set.len() > 64 {
+            set.clear();
+        }
+        return set.insert(trimmed.to_string());
+    }
+    false
+}
+
+/// Record a fresh `temp_key` received from a `transfer_after_login` control event with a 10-minute TTL.
+pub fn set_latest_mobile_temp_key(temp_key: &str) {
+    let trimmed = temp_key.trim().to_string();
+    let issued_at = if trimmed.is_empty() {
+        0
+    } else {
+        u64::try_from(crate::login::unix_now()).unwrap_or(0)
+    };
+    set_latest_mobile_temp_key_at(&trimmed, issued_at);
+}
+
+/// Record a `temp_key` with an explicit unix-seconds timestamp (for deterministic TTL testing).
+pub fn set_latest_mobile_temp_key_at(temp_key: &str, issued_at_secs: u64) {
+    if let Ok(mut g) = LATEST_MOBILE_TEMP_KEY.lock() {
+        *g = (temp_key.trim().to_string(), issued_at_secs);
+    }
+}
+
+/// Return the recorded `temp_key` only if it is still within [`MOBILE_TEMP_KEY_TTL_SECS`] at `now_secs`.
+pub fn latest_mobile_temp_key_at(now_secs: u64) -> String {
     LATEST_MOBILE_TEMP_KEY
         .lock()
-        .map(|g| g.clone())
+        .ok()
+        .and_then(|g| {
+            let (ref key, issued_at) = *g;
+            if key.is_empty() || issued_at == 0 {
+                None
+            } else if now_secs.saturating_sub(issued_at) <= MOBILE_TEMP_KEY_TTL_SECS {
+                Some(key.clone())
+            } else {
+                None
+            }
+        })
         .unwrap_or_default()
+}
+
+/// Return the most recent non-expired `temp_key` issued by the user's phone on login (if any).
+pub fn latest_mobile_temp_key() -> String {
+    let now = u64::try_from(crate::login::unix_now()).unwrap_or(0);
+    latest_mobile_temp_key_at(now)
 }
 /// Language-independent phone sync lifecycle phase emitted by WebSocket/`lp_ctl` handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,61 +653,65 @@ where
     Ok((report.added, report.active_threads))
 }
 
-/// Dispatch an already-opened Sync V2 session over HTTP (`cmd 12888`).
-async fn dispatch_sync_v2_http(s: &Session, sync_id: &str, partitions: &[String]) -> bool {
-    let req_id = format!("req_12888_{}", crate::login::unix_now());
-    match chat::build_sync_v2_payload(s, sync_id, partitions) {
-        Ok(payload) => match chat::request_phone_sync_v2_http(s, &req_id, &payload).await {
-            Ok(resp) if resp.get("error_code").and_then(serde_json::Value::as_i64) == Some(0) => {
-                crate::logger::log_sync("V2 gửi HTTP cmd 12888 thành công");
-                true
-            }
-            Ok(resp) => {
-                crate::logger::log_sync(&format!("V2 HTTP cmd 12888 bị từ chối: {resp}"));
-                false
-            }
-            Err(e) => {
-                crate::logger::log_sync(&format!("V2 HTTP cmd 12888 FAIL: {e}"));
-                false
-            }
-        },
-        Err(e) => {
-            crate::logger::log_sync(&format!("V2 build payload HTTP 12888 FAIL: {e}"));
-            false
-        }
-    }
-}
-
-/// Dispatch an already-opened Sync V2 session over authenticated WebSocket (`cmd 590`) or HTTP (`cmd 12888`).
-/// Returns `(active_sync_id, sent_via_ws, ws_ack_gen)`.
+/// Dispatch an already-opened Sync V2 session over the live authenticated WebSocket (`cmd 590`).
+/// Waits briefly if the WebSocket is still establishing or reconnecting, because Zalo's HTTP
+/// `/api/transfer-sync-v2/request-sync` route returns 404 in production.
+/// Returns `(active_sync_id, sent_via_ws, ws_ack_gen, failure_reason)`.
 async fn dispatch_sync_v2_session(
     s: &Session,
     sync_id: String,
     partitions: &[String],
-) -> (Option<String>, bool, u64) {
+    temp_key: &str,
+) -> (Option<String>, bool, u64, Option<String>) {
+    if !crate::socket::wait_until_connected(Duration::from_secs(5)).await {
+        set_active_v2_sync_id(None);
+        crate::logger::log_sync("V2 WS chưa kết nối sau 5s — chuyển sang V1 HTTP");
+        return (
+            None,
+            false,
+            0,
+            Some(
+                crate::i18n::tr(
+                    "WebSocket chưa kết nối để gửi Sync V2",
+                    "WebSocket not connected for Sync V2",
+                )
+                .to_string(),
+            ),
+        );
+    }
     let ack_gen = crate::socket::sync_request_ack_gen();
-    match chat::send_sync_v2_request_with_queries(s, &sync_id, partitions) {
-        Ok(true) => (Some(sync_id), true, ack_gen),
+    match chat::send_sync_v2_request_with_temp_key(s, &sync_id, partitions, temp_key) {
+        Ok(true) => (Some(sync_id), true, ack_gen, None),
         Ok(false) => {
-            if dispatch_sync_v2_http(s, &sync_id, partitions).await {
-                (Some(sync_id), false, ack_gen)
-            } else {
-                set_active_v2_sync_id(None);
-                (None, false, ack_gen)
-            }
+            set_active_v2_sync_id(None);
+            crate::logger::log_sync("V2 gửi WS cmd 590 thất bại (socket ngắt kết nối)");
+            (
+                None,
+                false,
+                ack_gen,
+                Some(
+                    crate::i18n::tr(
+                        "WebSocket ngắt kết nối khi gửi Sync V2",
+                        "WebSocket disconnected while sending Sync V2",
+                    )
+                    .to_string(),
+                ),
+            )
         }
         Err(e) => {
             set_active_v2_sync_id(None);
             crate::logger::log_sync(&format!("V2 tạo gói cmd 590 FAIL: {e}"));
-            (None, false, ack_gen)
+            (None, false, ack_gen, Some(e.to_string()))
         }
     }
 }
 
-/// Open a Sync V2 session and dispatch the request over WebSocket (`cmd 590`) or HTTP (`cmd 12888`).
-async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> Option<String> {
+/// Open a Sync V2 session and dispatch the request over the live WebSocket (`cmd 590`).
+async fn start_sync_v2_session(s: &Session, partitions: &[String], temp_key: &str) -> Option<String> {
     match chat::wake_phone_sync_v2(s).await {
-        Ok(sync_id) => dispatch_sync_v2_session(s, sync_id, partitions).await.0,
+        Ok(sync_id) => dispatch_sync_v2_session(s, sync_id, partitions, temp_key)
+            .await
+            .0,
         Err(e) => {
             set_active_v2_sync_id(None);
             crate::logger::log_sync(&format!("V2 mở session FAIL: {e}"));
@@ -635,6 +729,29 @@ pub(crate) async fn sync_phone_messages_with_report<F>(
     poll_state: &tokio::sync::Mutex<chat::PollState>,
     threads: &mut Vec<Thread>,
     send_phone_prompt: bool,
+    on_progress: F,
+) -> Result<PhoneSyncReport>
+where
+    F: FnMut(f32, String),
+{
+    let mode = if send_phone_prompt {
+        PhoneSyncMode::ManualPhonePrompt
+    } else {
+        PhoneSyncMode::BackgroundServerOnly
+    };
+    sync_phone_messages_with_mode(s, poll_state, threads, mode, on_progress).await
+}
+
+/// Synchronize messages under an explicit [`PhoneSyncMode`] (background server-only,
+/// post-login auto-sync with `temp_key`, or user-initiated manual sync).
+///
+/// # Errors
+/// Returns an error when there is no active login or required local persistence fails.
+pub(crate) async fn sync_phone_messages_with_mode<F>(
+    s: &Session,
+    poll_state: &tokio::sync::Mutex<chat::PollState>,
+    threads: &mut Vec<Thread>,
+    mode: PhoneSyncMode,
     mut on_progress: F,
 ) -> Result<PhoneSyncReport>
 where
@@ -643,6 +760,9 @@ where
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
+    let send_phone_prompt = mode.is_phone_sync();
+    let is_auto_phone = matches!(mode, PhoneSyncMode::AutoPhoneWithTempKey(_));
+    let req_temp_key = mode.temp_key();
     let uin = s
         .login
         .as_ref()
@@ -659,39 +779,48 @@ where
         set_last_phone_sync_error(None);
         reset_sync_v2_imported_count();
 
-        // Phase 1 — Dual Sync (iOS V2 -> Android V1 fallback):
-        // iOS dùng Sync V2 (`cmd 590` `transfer_sync2`) và phản hồi rất nhanh (~0.5–1.5s).
-        // Android APK không hỗ trợ `transfer_sync2`, chỉ hỗ trợ Sync V1 (`cmd 12000`
-        // `pull_mobile_msg` -> `transfer_msg`/`syncmsgmb` -> `.db.crypt`).
-        // Vì vậy: gửi `cmd 590` trước KHÔNG kèm V1 (tránh 2 phiên đè nhau trên iOS), thăm dò
-        // 10s; nếu im lặng hoàn toàn thì dọn phiên V2 (`cmd 591` OutDated) rồi bắn V1!
         on_progress(
             0.10,
-            crate::i18n::tr(
-                "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…",
-                "📲 Sending sync request to Zalo on your phone (open Zalo on your phone and tap 'Sync now')…",
-            )
-            .to_string(),
+            if is_auto_phone {
+                crate::i18n::tr(
+                    "🔄 Đang tự động đồng bộ tin nhắn từ điện thoại sau khi đăng nhập…",
+                    "🔄 Auto-syncing messages from your phone after login…",
+                )
+                .to_string()
+            } else {
+                crate::i18n::tr(
+                    "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…",
+                    "📲 Sending sync request to Zalo on your phone (open Zalo on your phone and tap 'Sync now')…",
+                )
+                .to_string()
+            },
         );
         let mut partitions = Vec::new();
-        let (mut v2_sync_id, mut v2_via_ws, ws_ack_gen) = match chat::wake_phone_sync_v2(s).await {
-            Ok(sync_id) => {
-                partitions = chat::resolve_thread_partitions(s, threads).await;
-                crate::logger::log_sync(&format!("Tìm được {} partitions cho sync", partitions.len()));
-                dispatch_sync_v2_session(s, sync_id, &partitions).await
-            }
-            Err(e) => {
-                set_active_v2_sync_id(None);
-                crate::logger::log_sync(&format!("V2 mở session FAIL (chuyển sang V1 ngay): {e}"));
-                (None, false, 0)
-            }
-        };
+        let (mut v2_sync_id, mut v2_via_ws, mut ws_ack_gen, mut v2_fail_reason) =
+            match chat::wake_phone_sync_v2(s).await {
+                Ok(sync_id) => {
+                    partitions = chat::resolve_thread_partitions(s, threads).await;
+                    crate::logger::log_sync(&format!(
+                        "Tìm được {} partitions cho sync (auto={is_auto_phone}, has_temp_key={})",
+                        partitions.len(),
+                        !req_temp_key.is_empty()
+                    ));
+                    dispatch_sync_v2_session(s, sync_id, &partitions, req_temp_key).await
+                }
+                Err(e) => {
+                    set_active_v2_sync_id(None);
+                    crate::logger::log_sync(&format!(
+                        "V2 mở session FAIL (chuyển sang V1 ngay): {e}"
+                    ));
+                    (None, false, 0, Some(e.to_string()))
+                }
+            };
 
         let mut v2_got_response = false;
+        let mut v2_conv_fallback_tried = partitions.is_empty();
         let probe_start = std::time::Instant::now();
         if v2_sync_id.is_some() {
-            // Match Zalo PC 26.11.12 `shared-worker.js` `connectTimeout: 10_000` (10s).
-            for step in 0..20 {
+            for step in 0..36 {
                 if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                     if let Some(sid) = v2_sync_id.as_deref() {
                         crate::socket::send_sync_ack_delete(
@@ -710,28 +839,70 @@ where
                     break;
                 }
                 if v2_via_ws {
-                    if let Some(err_code) = crate::socket::sync_request_ack_since(ws_ack_gen) {
+                    if let Some((err_code, err_msg)) =
+                        crate::socket::sync_request_ack_detail_since(ws_ack_gen)
+                    {
                         v2_via_ws = false;
-                        if err_code != 0 {
-                            crate::logger::log_sync(&format!(
-                                "V2 WS cmd 590 bị từ chối (error_code={err_code}); thử HTTP cmd 12888"
-                            ));
-                            let http_ok = if let Some(sid) = v2_sync_id.as_deref() {
-                                dispatch_sync_v2_http(s, sid, &partitions).await
+                        if err_code == 0 {
+                            on_progress(
+                                0.14,
+                                if is_auto_phone {
+                                    crate::i18n::tr(
+                                        "🔄 Đã gửi yêu cầu tự động đồng bộ tới điện thoại…",
+                                        "🔄 Sent automatic sync request to your phone…",
+                                    )
+                                    .to_string()
+                                } else {
+                                    crate::i18n::tr(
+                                        "📲 Đã gửi yêu cầu đồng bộ tới điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…",
+                                        "📲 Sent sync request to your phone — open Zalo on your phone and tap 'Sync'…",
+                                    )
+                                    .to_string()
+                                },
+                            );
+                        } else {
+                            let detail = if err_msg.is_empty() {
+                                format!("WS cmd 590 error_code={err_code}")
                             } else {
-                                false
+                                format!("WS cmd 590 error_code={err_code} ({err_msg})")
                             };
-                            if !http_ok {
-                                break;
+                            crate::logger::log_sync(&format!("V2 {detail}"));
+                            if !v2_conv_fallback_tried {
+                                v2_conv_fallback_tried = true;
+                                if let Some(old_sid) = v2_sync_id.take() {
+                                    crate::socket::send_sync_ack_delete(
+                                        &old_sid,
+                                        crate::socket::SYNC_DISPOSE_ERROR,
+                                    );
+                                    remove_sync_v2_session(&old_sid);
+                                }
+                                set_active_v2_sync_id(None);
+                                if let Ok(new_sid) = chat::wake_phone_sync_v2(s).await {
+                                    let (next_sid, next_ws, next_gen, next_err) =
+                                        dispatch_sync_v2_session(s, new_sid, &[], req_temp_key)
+                                            .await;
+                                    v2_sync_id = next_sid;
+                                    v2_via_ws = next_ws;
+                                    ws_ack_gen = next_gen;
+                                    if v2_sync_id.is_some() {
+                                        continue;
+                                    }
+                                    v2_fail_reason = next_err.or(Some(detail));
+                                } else {
+                                    v2_fail_reason = Some(detail);
+                                }
+                            } else {
+                                v2_fail_reason = Some(detail);
                             }
+                            break;
                         }
                     }
                 }
-                if step == 6 {
+                if step == 6 || step == 18 {
                     if let Some(sid) = v2_sync_id.as_deref() {
                         let woke = crate::socket::send_mobile_wakeup(sid);
                         crate::logger::log_sync(&format!(
-                            "V2 chưa phản hồi sau 3s -> gửi wake-up cmd 592: woke={woke}"
+                            "V2 chưa phản hồi ở bước {step} -> gửi wake-up cmd 592: woke={woke}"
                         ));
                     }
                 }
@@ -757,7 +928,7 @@ where
             if !pub_key.is_empty() {
                 PHONE_SYNC_V1_REQUESTED.store(true, Ordering::Release);
                 let request = PhoneSyncV1Request;
-                match chat::request_phone_sync(s, &pub_key).await {
+                match chat::request_phone_sync_with_temp_key(s, &pub_key, req_temp_key).await {
                     Ok(resp) => {
                         let ec = resp
                             .get("error_code")
@@ -770,11 +941,19 @@ where
                             v1_request = Some(request);
                             on_progress(
                                 0.15,
-                                crate::i18n::tr(
-                                    "📲 Đã gửi yêu cầu đồng bộ tới Zalo trên điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…",
-                                    "📲 Sent sync request to Zalo on your phone — open Zalo on your phone and tap 'Sync'…",
-                                )
-                                .to_string(),
+                                if is_auto_phone {
+                                    crate::i18n::tr(
+                                        "🔄 Đã gửi yêu cầu tự động đồng bộ tới điện thoại…",
+                                        "🔄 Sent automatic sync request to your phone…",
+                                    )
+                                    .to_string()
+                                } else {
+                                    crate::i18n::tr(
+                                        "📲 Đã gửi yêu cầu đồng bộ tới Zalo trên điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…",
+                                        "📲 Sent sync request to Zalo on your phone — open Zalo on your phone and tap 'Sync'…",
+                                    )
+                                    .to_string()
+                                },
                             );
                         } else {
                             let em = resp
@@ -784,27 +963,43 @@ where
                                     "máy chủ từ chối yêu cầu đồng bộ V1",
                                     "server rejected V1 sync request",
                                 ));
+                            let v2_note = v2_fail_reason
+                                .as_deref()
+                                .map(|r| format!("; V2: {r}"))
+                                .unwrap_or_default();
                             let err = if crate::i18n::is_english() {
-                                format!("⚠️ Phone sync V1 request failed (code {code}): {em}")
+                                format!("⚠️ Phone sync V1 request failed (code {code}): {em}{v2_note}")
                             } else {
-                                format!("⚠️ Yêu cầu đồng bộ V1 thất bại (code {code}): {em}")
+                                format!("⚠️ Yêu cầu đồng bộ V1 thất bại (code {code}): {em}{v2_note}")
                             };
-                            set_last_phone_sync_error(Some(err.clone()));
-                            on_progress(0.15, err);
+                            if !is_auto_phone {
+                                set_last_phone_sync_error(Some(err.clone()));
+                                on_progress(0.15, err);
+                            } else {
+                                crate::logger::log_sync(&format!("Auto-sync V1 skipped error toast: {err}"));
+                            }
                         }
                     }
                     Err(e) => {
                         crate::logger::log_sync(&format!("V1 pull_mobile_msg FAIL: {e}"));
+                        let v2_note = v2_fail_reason
+                            .as_deref()
+                            .map(|r| format!("; V2: {r}"))
+                            .unwrap_or_default();
                         let err = if crate::i18n::is_english() {
-                            format!("⚠️ Could not send sync request to phone: {e}")
+                            format!("⚠️ Could not send sync request to phone: {e}{v2_note}")
                         } else {
-                            format!("⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại: {e}")
+                            format!("⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại: {e}{v2_note}")
                         };
-                        set_last_phone_sync_error(Some(err.clone()));
-                        on_progress(0.15, err);
+                        if !is_auto_phone {
+                            set_last_phone_sync_error(Some(err.clone()));
+                            on_progress(0.15, err);
+                        } else {
+                            crate::logger::log_sync(&format!("Auto-sync V1 skipped error toast: {err}"));
+                        }
                     }
                 }
-            } else {
+            } else if !is_auto_phone {
                 let err = crate::i18n::tr(
                     "⚠️ Không tạo được khoá RSA đồng bộ cho điện thoại",
                     "⚠️ Could not generate RSA sync key for phone",
@@ -816,11 +1011,11 @@ where
         }
 
         let v1_active = v1_request.is_some();
-        // Chờ user xác nhận trên phone (tối đa 90s kể cả lúc probe). Không gửi lại gì cả.
+        let max_confirm_secs = if is_auto_phone { 35 } else { 90 };
         let confirm_window = if v2_sync_id.is_some() {
-            Duration::from_secs(90).saturating_sub(probe_start.elapsed())
+            Duration::from_secs(max_confirm_secs).saturating_sub(probe_start.elapsed())
         } else if v1_active {
-            Duration::from_secs(90)
+            Duration::from_secs(max_confirm_secs)
         } else {
             Duration::ZERO
         };
@@ -975,7 +1170,7 @@ where
                             )
                             .to_string(),
                         );
-                        if let Some(new_sid) = start_sync_v2_session(s, &partitions).await {
+                        if let Some(new_sid) = start_sync_v2_session(s, &partitions, req_temp_key).await {
                             v2_sync_id = Some(new_sid);
                             finish_deadline = std::time::Instant::now() + Duration::from_secs(120);
                             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1072,7 +1267,7 @@ where
             }
             clear_sync_keys();
         } else if v2_sync_id.is_some() || v1_active {
-            if !had_error && last_phone_sync_error().is_none() {
+            if !is_auto_phone && !had_error && last_phone_sync_error().is_none() {
                 set_last_phone_sync_error(Some(
                     crate::i18n::tr(
                         "⚠️ Hết thời gian chờ xác nhận đồng bộ trên điện thoại",
@@ -1080,6 +1275,8 @@ where
                     )
                     .to_string(),
                 ));
+            } else if is_auto_phone {
+                crate::logger::log_sync("Auto-sync phone confirmation window elapsed without response; continuing server catch-up");
             }
             if let Some(sid) = v2_sync_id.as_deref() {
                 crate::socket::send_sync_ack_delete(sid, crate::socket::SYNC_DISPOSE_ERROR);
@@ -1189,7 +1386,10 @@ where
             if send_phone_prompt {
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
             }
-            break;
+            return Ok(PhoneSyncReport {
+                warnings,
+                ..PhoneSyncReport::default()
+            });
         }
         match chat::get_last_msgs(s, chunk).await {
             Ok(response) => chat::merge_previews(threads, &response),
@@ -1233,7 +1433,10 @@ where
             if send_phone_prompt {
                 let _ = chat::cancel_phone_sync(s, &pub_key).await;
             }
-            break;
+            return Ok(PhoneSyncReport {
+                warnings,
+                ..PhoneSyncReport::default()
+            });
         }
         let (tid, tname) = {
             let t = &threads[tidx];
@@ -1277,7 +1480,15 @@ where
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    // Phase 5: Resolve contact/group display names, deduplicate, and persist to per-account SQLite & cache
+    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+        if send_phone_prompt {
+            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+        }
+        return Ok(PhoneSyncReport {
+            warnings,
+            ..PhoneSyncReport::default()
+        });
+    }
     let uin_str = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let db_path = store::db_path_for_account(&uin_str);
     on_progress(
@@ -2487,6 +2698,7 @@ pub fn reset_for_account_switch() {
     if let Ok(mut s) = PROCESSED_BACKUP_URLS.lock() {
         s.clear();
     }
+    clear_handled_auto_sync_temp_keys();
 }
 
 /// Kiểm tra + đánh dấu URL gói backup V1 đã tải/giải mã chưa (chống trùng giữa WS và `lp_control`).

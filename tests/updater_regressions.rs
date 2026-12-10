@@ -498,3 +498,39 @@ fn portable_target_rejects_root_appdir() {
     );
     assert_eq!(target, exe);
 }
+
+#[test]
+fn github_tags_fallback_reports_up_to_date_or_newer_tag_without_false_offline_error() {
+    let tags = serde_json::json!([
+        { "name": "v0.1.5" },
+        { "name": "v0.1.6" }
+    ]);
+    let same = zalo_rust::updater::parse_github_tags_fallback(
+        &tags,
+        "0.1.6",
+        "chaunguyenminh2007-hcmut/ctdozlite",
+    );
+    assert!(!same.has_update);
+    assert_eq!(same.latest_version, "0.1.6");
+    assert_eq!(
+        same.html_url,
+        "https://github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/tag/v0.1.6"
+    );
+    assert!(same.download_url.is_none());
+
+    let newer = zalo_rust::updater::parse_github_tags_fallback(
+        &serde_json::json!([{ "name": "v0.1.7" }, { "name": "v0.1.6" }]),
+        "0.1.6",
+        "chaunguyenminh2007-hcmut/ctdozlite",
+    );
+    assert!(newer.has_update);
+    assert_eq!(newer.latest_version, "0.1.7");
+
+    let empty = zalo_rust::updater::parse_github_tags_fallback(
+        &serde_json::json!([]),
+        "0.1.6",
+        "chaunguyenminh2007-hcmut/ctdozlite",
+    );
+    assert!(!empty.has_update);
+    assert_eq!(empty.latest_version, "0.1.6");
+}

@@ -19,6 +19,7 @@ pub(super) enum ThreadFilter {
     Direct,
     Groups,
     Strangers,
+    Oa,
 }
 
 #[derive(Debug, Clone, Copy)]

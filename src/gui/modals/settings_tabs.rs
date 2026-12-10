@@ -3290,87 +3290,148 @@ impl ZaloGuiApp {
                                                             );
                                                         }
 
-                                                        ui.add_space(6.0);
-                                                        ui.vertical(|ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    RichText::new("ctdozlite")
-                                                                        .size(15.0)
-                                                                        .color(pal.text_primary)
-                                                                        .strong(),
-                                                                );
-                                                                egui::Frame::none()
-                                                                    .fill(pal.soft_tint(pal.primary))
-                                                                    .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
-                                                                    .rounding(Rounding::same(6.0))
-                                                                    .inner_margin(
-                                                                        Margin::symmetric(7.0, 2.0),
-                                                                    )
-                                                                    .show(ui, |ui| {
-                                                                        ui.label(
-                                                                            RichText::new(format!(
-                                                                                "v{cur_ver}"
-                                                                            ))
-                                                                            .size(11.2)
-                                                                            .color(
-                                                                                pal.primary_hover,
-                                                                            )
-                                                                            .strong(),
-                                                                        );
-                                                                    });
-                                                            });
-                                                            ui.add_space(2.0);
-                                                            let sub_txt = if self.update_checking {
-                                                                tr(en, "Đang kiểm tra bản cập nhật mới…", "Checking for updates…")
+                                                        let has_dl_update = info_opt.as_ref().is_some_and(|info| {
+                                                            info.has_update
+                                                                && info.download_url.is_some()
+                                                                && info.asset_name.is_some()
+                                                        });
+                                                        let right_btn_label = if has_dl_update {
+                                                            if self.update_downloading {
+                                                                tr(en, "Đang cập nhật…", "Updating…")
                                                                     .to_string()
-                                                            } else if let Some(ref info) = info_opt
-                                                            {
-                                                                if info.has_update {
-                                                                    let mb = (info.asset_size
-                                                                        as f64)
-                                                                        / (1024.0 * 1024.0);
-                                                                    if mb > 0.1 {
-                                                                        if en {
+                                                            } else if let Some(ref info) = info_opt {
+                                                                if en {
+                                                                    format!(
+                                                                        "Update v{}",
+                                                                        info.latest_version
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Cập nhật v{}",
+                                                                        info.latest_version
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                tr(en, "Cập nhật", "Update")
+                                                                    .to_string()
+                                                            }
+                                                        } else if self.update_checking {
+                                                            tr(en, "Đang kiểm tra…", "Checking…")
+                                                                .to_string()
+                                                        } else {
+                                                            format!(
+                                                                "{} {}",
+                                                                lucide::REFRESH,
+                                                                tr(en, "Kiểm tra cập nhật", "Check for updates")
+                                                            )
+                                                        };
+                                                        let right_btn_w = ui
+                                                            .fonts(|f| {
+                                                                f.layout_no_wrap(
+                                                                    right_btn_label.clone(),
+                                                                    FontId::proportional(12.5),
+                                                                    pal.text_primary,
+                                                                )
+                                                                .size()
+                                                                .x
+                                                            })
+                                                            .ceil()
+                                                            + 28.0;
+                                                        let right_btn_w = right_btn_w.max(146.0);
+                                                        let left_col_w = (ui.available_width()
+                                                            - right_btn_w
+                                                            - 18.0)
+                                                            .max(120.0);
+
+                                                        ui.add_space(6.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(left_col_w, 0.0),
+                                                            Layout::top_down(Align::LEFT),
+                                                            |ui| {
+                                                                ui.set_max_width(left_col_w);
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new("ctdozlite")
+                                                                            .size(15.0)
+                                                                            .color(pal.text_primary)
+                                                                            .strong(),
+                                                                    );
+                                                                    egui::Frame::none()
+                                                                        .fill(pal.soft_tint(pal.primary))
+                                                                        .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)))
+                                                                        .rounding(Rounding::same(6.0))
+                                                                        .inner_margin(
+                                                                            Margin::symmetric(7.0, 2.0),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(format!(
+                                                                                    "v{cur_ver}"
+                                                                                ))
+                                                                                .size(11.2)
+                                                                                .color(
+                                                                                    pal.primary_hover,
+                                                                                )
+                                                                                .strong(),
+                                                                            );
+                                                                        });
+                                                                });
+                                                                ui.add_space(2.0);
+                                                                let sub_txt = if self.update_checking {
+                                                                    tr(en, "Đang kiểm tra bản cập nhật mới…", "Checking for updates…")
+                                                                        .to_string()
+                                                                } else if let Some(ref info) = info_opt
+                                                                {
+                                                                    if info.has_update {
+                                                                        let mb = (info.asset_size
+                                                                            as f64)
+                                                                            / (1024.0 * 1024.0);
+                                                                        if mb > 0.1 {
+                                                                            if en {
+                                                                                format!(
+                                                                                    "Update available: v{} ({mb:.1} MB)",
+                                                                                    info.latest_version
+                                                                                )
+                                                                            } else {
+                                                                                format!(
+                                                                                    "Đã có bản cập nhật mới v{} ({mb:.1} MB)",
+                                                                                    info.latest_version
+                                                                                )
+                                                                            }
+                                                                        } else if en {
                                                                             format!(
-                                                                                "Update available: v{} ({mb:.1} MB)",
+                                                                                "Update available: v{}",
                                                                                 info.latest_version
                                                                             )
                                                                         } else {
                                                                             format!(
-                                                                                "Đã có bản cập nhật mới v{} ({mb:.1} MB)",
+                                                                                "Đã có bản cập nhật mới v{}",
                                                                                 info.latest_version
                                                                             )
                                                                         }
-                                                                    } else if en {
-                                                                        format!(
-                                                                            "Update available: v{}",
-                                                                            info.latest_version
-                                                                        )
                                                                     } else {
-                                                                        format!(
-                                                                            "Đã có bản cập nhật mới v{}",
-                                                                            info.latest_version
-                                                                        )
+                                                                        tr(en, "Bạn đang sử dụng phiên bản mới nhất", "You are using the latest version")
+                                                                            .to_string()
                                                                     }
                                                                 } else {
-                                                                    tr(en, "Bạn đang sử dụng phiên bản mới nhất", "You are using the latest version")
+                                                                    tr(en, "Tự động kiểm tra và nhận bản cập nhật mới", "Automatically check for and download updates")
                                                                         .to_string()
-                                                                }
-                                                            } else {
-                                                                tr(en, "Tự động kiểm tra và nhận bản cập nhật mới", "Automatically check for and download updates")
-                                                                    .to_string()
-                                                            };
-                                                            let sub_col = if has_update {
-                                                                pal.accent_online
-                                                            } else {
-                                                                pal.text_secondary
-                                                            };
-                                                            ui.label(
-                                                                RichText::new(sub_txt)
-                                                                    .size(12.2)
-                                                                    .color(sub_col),
-                                                            );
-                                                        });
+                                                                };
+                                                                let sub_col = if has_update {
+                                                                    pal.accent_online
+                                                                } else {
+                                                                    pal.text_secondary
+                                                                };
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(sub_txt)
+                                                                            .size(12.2)
+                                                                            .color(sub_col),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            },
+                                                        );
 
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
@@ -3385,26 +3446,10 @@ impl ZaloGuiApp {
                                                                                 .clone(),
                                                                             info.asset_name.clone(),
                                                                         ) {
-                                                                            let upd_lbl = if self
-                                                                                .update_downloading
-                                                                            {
-                                                                                tr(en, "Đang cập nhật…", "Updating…")
-                                                                                    .to_string()
-                                                                            } else if en {
-                                                                                format!(
-                                                                                    "Update v{}",
-                                                                                    info.latest_version
-                                                                                )
-                                                                            } else {
-                                                                                format!(
-                                                                                    "Cập nhật v{}",
-                                                                                    info.latest_version
-                                                                                )
-                                                                            };
                                                                             let upd_btn =
                                                                                 egui::Button::new(
                                                                                     RichText::new(
-                                                                                        upd_lbl,
+                                                                                        right_btn_label.clone(),
                                                                                     )
                                                                                     .size(12.5)
                                                                                     .color(
@@ -3412,6 +3457,7 @@ impl ZaloGuiApp {
                                                                                     )
                                                                                     .strong(),
                                                                                 )
+                                                                                .wrap_mode(egui::TextWrapMode::Extend)
                                                                                 .fill(
                                                                                     pal.accent_online,
                                                                                 )
@@ -3423,7 +3469,7 @@ impl ZaloGuiApp {
                                                                                 )
                                                                                 .min_size(
                                                                                     Vec2::new(
-                                                                                        132.0, 30.0,
+                                                                                        right_btn_w, 30.0,
                                                                                     ),
                                                                                 );
                                                                             if ui
@@ -3461,27 +3507,18 @@ impl ZaloGuiApp {
                                                                     }
                                                                 }
 
-                                                                let chk_lbl = if self.update_checking
-                                                                {
-                                                                    tr(en, "Đang kiểm tra…", "Checking…").to_string()
-                                                                } else {
-                                                                    format!(
-                                                                        "{} {}",
-                                                                        lucide::REFRESH,
-                                                                        tr(en, "Kiểm tra cập nhật", "Check for updates")
-                                                                    )
-                                                                };
                                                                 let chk_btn = egui::Button::new(
-                                                                    RichText::new(chk_lbl)
+                                                                    RichText::new(right_btn_label)
                                                                         .size(12.5)
                                                                         .color(pal.text_primary),
                                                                 )
+                                                                .wrap_mode(egui::TextWrapMode::Extend)
                                                                 .fill(settings_btn_fill_secondary(pal))
                                                                 .stroke(Stroke::new(
                                                                     1.0_f32, pal.border,
                                                                 ))
                                                                 .rounding(Rounding::same(7.0))
-                                                                .min_size(Vec2::new(142.0, 30.0));
+                                                                .min_size(Vec2::new(right_btn_w, 30.0));
                                                                 if ui
                                                                     .add_enabled(
                                                                         !self.update_checking
@@ -3769,7 +3806,7 @@ impl ZaloGuiApp {
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SyncPhoneMessages {
                     threads,
-                    send_phone_prompt: true,
+                    mode: crate::history_sync::PhoneSyncMode::ManualPhonePrompt,
                 });
             }
             self.show_toast(tr(

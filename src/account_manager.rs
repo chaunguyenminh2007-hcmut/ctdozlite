@@ -175,6 +175,28 @@ pub fn sync_rsa_path_for(uin: &str) -> PathBuf {
     }
 }
 
+/// Per-account WebSocket offline queue cursor file (`accounts/<uin>/ws_cursors.json`).
+pub fn ws_cursors_path_for(uin: &str) -> PathBuf {
+    if is_safe_uin(uin) {
+        let dir = account_dir(uin);
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("ws_cursors.json")
+    } else {
+        PathBuf::from("ws_cursors.json")
+    }
+}
+
+/// Per-account HTTP long-poll cursor file (`accounts/<uin>/poll_state.json`).
+pub fn poll_state_path_for(uin: &str) -> PathBuf {
+    if is_safe_uin(uin) {
+        let dir = account_dir(uin);
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("poll_state.json")
+    } else {
+        PathBuf::from("poll_state.json")
+    }
+}
+
 /// Saved session snapshot of `uin` (`accounts/<uin>.json`).
 pub fn session_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}.json"))
