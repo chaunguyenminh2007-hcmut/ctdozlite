@@ -3335,7 +3335,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         .map(|(pos, &i)| {
             let t = &app.threads[i];
             let is_sel = Some(pos) == selected_pos;
-            let badge = if t.name.starts_with("Cloud của tôi") {
+            let badge = if crate::chat::is_cloud_thread(t, "") {
                 " [C]"
             } else if t.is_group {
                 " [G]"

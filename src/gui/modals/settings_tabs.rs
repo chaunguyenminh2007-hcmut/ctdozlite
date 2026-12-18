@@ -81,14 +81,10 @@ impl ZaloGuiApp {
         let en = self.is_en();
         let mut open = true;
         let screen = ctx.screen_rect();
-        let win_w = (screen.width() * 0.90)
-            .min(screen.width() - 16.0)
-            .clamp(280.0, 780.0);
-        let win_h = (screen.height() * 0.88)
-            .min(screen.height() - 16.0)
-            .clamp(260.0, 600.0);
-        let sidebar_w = if win_w < 560.0 { 148.0 } else { 200.0 };
-        let content_pad_x = if win_w < 560.0 { 12.0 } else { 24.0 };
+        let metrics = crate::gui::layout::compute_settings_modal_metrics(screen.size());
+        let win_w = metrics.win_w;
+        let win_h = metrics.win_h;
+        let content_pad_x = metrics.pad_x;
         let modal_rect = Rect::from_center_size(screen.center(), Vec2::new(win_w, win_h));
 
         // Full-screen translucent scrim behind the Settings modal (blocks background clicks)
@@ -169,12 +165,25 @@ impl ZaloGuiApp {
                     v.widgets.active.rounding = r;
                     v.widgets.open.rounding = r;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    settings_modal_sidebar_frame(pal)
-                        .show(ui, |ui| {
-                            ui.set_width(sidebar_w);
-                            ui.set_height(win_h - 32.0);
+                let settings_tabs = [
+                    (SettingsTab::General, lucide::SETTINGS, tr(en, "Cài đặt chung", "General")),
+                    (SettingsTab::Account, lucide::USER, tr(en, "Tài khoản", "Account")),
+                    (SettingsTab::Privacy, lucide::LOCK, tr(en, "Quyền riêng tư", "Privacy")),
+                    (SettingsTab::Sync, lucide::REFRESH, tr(en, "Đồng bộ tin nhắn", "Message Sync")),
+                    (SettingsTab::DataStorage, lucide::FOLDER_OPEN, tr(en, "Quản lý dữ liệu", "Data Management")),
+                    (SettingsTab::Appearance, lucide::PAINTBRUSH, tr(en, "Giao diện", "Appearance")),
+                    (SettingsTab::Notifications, lucide::BELL, tr(en, "Thông báo", "Notifications")),
+                    (SettingsTab::Messages, lucide::MESSAGE_SQUARE, tr(en, "Tin nhắn", "Messages")),
+                    (SettingsTab::Utilities, lucide::SLIDERS, tr(en, "Tiện ích", "Utilities")),
+                    (SettingsTab::Update, lucide::SPARKLES, tr(en, "Cập nhật", "Updates")),
+                ];
+
+                if let Some(sidebar_w) = metrics.sidebar_w {
+                    egui::SidePanel::left("settings_nav_side_panel")
+                        .resizable(false)
+                        .exact_width(sidebar_w)
+                        .frame(settings_modal_sidebar_frame(pal))
+                        .show_inside(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.add_space(4.0);
                                 ui.label(
@@ -190,19 +199,7 @@ impl ZaloGuiApp {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let tab_w = (sidebar_w - 4.0).max(120.0);
-                                        let tabs = [
-                                            (SettingsTab::General, lucide::SETTINGS, tr(en, "Cài đặt chung", "General")),
-                                            (SettingsTab::Account, lucide::USER, tr(en, "Tài khoản", "Account")),
-                                            (SettingsTab::Privacy, lucide::LOCK, tr(en, "Quyền riêng tư", "Privacy")),
-                                            (SettingsTab::Sync, lucide::REFRESH, tr(en, "Đồng bộ tin nhắn", "Message Sync")),
-                                            (SettingsTab::DataStorage, lucide::FOLDER_OPEN, tr(en, "Quản lý dữ liệu", "Data Management")),
-                                            (SettingsTab::Appearance, lucide::PAINTBRUSH, tr(en, "Giao diện", "Appearance")),
-                                            (SettingsTab::Notifications, lucide::BELL, tr(en, "Thông báo", "Notifications")),
-                                            (SettingsTab::Messages, lucide::MESSAGE_SQUARE, tr(en, "Tin nhắn", "Messages")),
-                                            (SettingsTab::Utilities, lucide::SLIDERS, tr(en, "Tiện ích", "Utilities")),
-                                            (SettingsTab::Update, lucide::SPARKLES, tr(en, "Cập nhật", "Updates")),
-                                        ];
-                                        for (tab, icon, title) in tabs {
+                                        for (tab, icon, title) in settings_tabs {
                                             let is_active = self.settings_tab == tab;
                                             let text_col = if is_active {
                                                 pal.primary_hover
@@ -245,11 +242,17 @@ impl ZaloGuiApp {
                                                     text_col
                                                 },
                                             );
-
-                                            if resp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
+                                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                            let (_, tab_act) = crate::gui::theme::a11y_tab(
+                                                ui,
+                                                resp,
+                                                title,
+                                                is_active,
+                                                true,
+                                                pal,
+                                                Rounding::same(8.0),
+                                            );
+                                            if tab_act {
                                                 self.settings_tab = tab;
                                                 if tab == SettingsTab::DataStorage {
                                                     crate::storage_manager::trigger_scan();
@@ -283,47 +286,110 @@ impl ZaloGuiApp {
                                             lo_icon_pt,
                                             lucide::LOG_OUT,
                                             14.5,
-                                            pal.danger,
+                                            pal.danger_text,
                                         );
                                         let lo_text_pt = Pos2::new(lo_rect.left() + 34.0, lo_rect.center().y);
+                                        let lo_lbl = tr(en, "Đăng xuất", "Log out");
                                         ui.painter().text(
                                             lo_text_pt,
                                             egui::Align2::LEFT_CENTER,
-                                            tr(en, "Đăng xuất", "Log out"),
+                                            lo_lbl,
                                             FontId::proportional(13.0),
-                                            pal.danger,
+                                            pal.danger_text,
                                         );
-                                        if lo_resp
+                                        let lo_resp = lo_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .on_hover_text(tr(
                                                 en,
                                                 "Đăng xuất khỏi tài khoản Zalo hiện tại",
                                                 "Log out of the current Zalo account",
-                                            ))
-                                            .clicked()
-                                        {
+                                            ));
+                                        let (_, lo_act) = crate::gui::theme::a11y_button(
+                                            ui,
+                                            lo_resp,
+                                            lo_lbl,
+                                            true,
+                                            pal,
+                                            Rounding::same(8.0),
+                                            false,
+                                        );
+                                        if lo_act {
                                             do_logout = true;
                                         }
                                     });
                             });
                         });
+                } else {
+                    egui::TopBottomPanel::top("settings_nav_top_panel")
+                        .resizable(false)
+                        .frame(settings_modal_sidebar_frame(pal))
+                        .show_inside(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (tab, _, title) in settings_tabs {
+                                    let is_active = self.settings_tab == tab;
+                                    let btn = egui::Button::new(
+                                        RichText::new(title).size(11.5).color(if is_active {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.text_primary
+                                        }),
+                                    )
+                                    .fill(if is_active { pal.primary } else { pal.bg_elevated })
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(56.0, 28.0));
+                                    let resp = ui.add(btn).on_hover_cursor(CursorIcon::PointingHand);
+                                    let (_, tab_act) = crate::gui::theme::a11y_tab(
+                                        ui,
+                                        resp,
+                                        title,
+                                        is_active,
+                                        true,
+                                        pal,
+                                        Rounding::same(6.0),
+                                    );
+                                    if tab_act {
+                                        self.settings_tab = tab;
+                                        if tab == SettingsTab::DataStorage {
+                                            crate::storage_manager::trigger_scan();
+                                        }
+                                        if tab == SettingsTab::Sync {
+                                            self.zalo_pc_detection = Some(
+                                                crate::store::detect_zalo_pc_installation(&self.user_uin),
+                                            );
+                                        }
+                                    }
+                                }
+                                let lo_lbl = tr(en, "Đăng xuất", "Log out");
+                                if crate::gui::theme::a11y_compact_button(
+                                    ui,
+                                    RichText::new(lo_lbl).size(11.5).color(pal.danger_text),
+                                    lo_lbl,
+                                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                )
+                                .clicked()
+                                {
+                                    do_logout = true;
+                                }
+                            });
+                        });
+                }
 
-                    let content_w = (win_w - sidebar_w - 20.0 - content_pad_x * 2.0).max(160.0);
-                    settings_modal_content_frame(content_pad_x)
-                        .show(ui, |ui| {
-                            // The sidebar row above zeroes horizontal spacing; restore it so
-                            // buttons, labels and inputs in every tab do not touch each other.
-                            {
-                                let s = ui.spacing_mut();
-                                s.item_spacing = Vec2::new(8.0, 6.0);
-                                s.interact_size.y = 30.0;
-                                s.button_padding = Vec2::new(12.0, 6.0);
-                                s.slider_width = 160.0;
-                            }
-                            ui.vertical(|ui| {
-                                ui.set_min_width(content_w);
-                                ui.set_max_width(content_w);
-                                ui.set_height(win_h - 32.0);
+                let content_w = ui.available_width().max(metrics.content_w);
+                settings_modal_content_frame(content_pad_x)
+                    .show(ui, |ui| {
+                        // Restore comfortable widget spacing inside Settings content.
+                        {
+                            let s = ui.spacing_mut();
+                            s.item_spacing = Vec2::new(8.0, 6.0);
+                            s.interact_size.y = 30.0;
+                            s.button_padding = Vec2::new(12.0, 6.0);
+                            s.slider_width = 160.0_f32.min((content_w - 60.0).max(100.0));
+                        }
+                        ui.vertical(|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.set_max_width(ui.available_width());
+                            ui.set_height(ui.available_height());
 
                                 ui.horizontal(|ui| {
                                     let tab_title = match self.settings_tab {
@@ -346,7 +412,7 @@ impl ZaloGuiApp {
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let (cr, c_resp) = ui.allocate_exact_size(
-                                            Vec2::splat(26.0),
+                                            Vec2::splat(28.0),
                                             Sense::click(),
                                         );
                                         if c_resp.hovered() {
@@ -367,10 +433,20 @@ impl ZaloGuiApp {
                                                 pal.text_secondary
                                             },
                                         );
-                                        if c_resp
+                                        let close_lbl = tr(en, "Đóng cài đặt", "Close settings");
+                                        let c_resp = c_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
+                                            .on_hover_text(close_lbl);
+                                        let (_, close_act) = crate::gui::theme::a11y_button(
+                                            ui,
+                                            c_resp,
+                                            close_lbl,
+                                            true,
+                                            pal,
+                                            Rounding::same(6.0),
+                                            false,
+                                        );
+                                        if close_act {
                                             open = false;
                                         }
                                     });
@@ -380,8 +456,9 @@ impl ZaloGuiApp {
                                 ui.separator();
                                 ui.add_space(8.0);
 
-                                let inner_w = (content_w - 14.0).max(300.0);
-                                let card_w = (inner_w - 28.0).max(220.0);
+                                let max_inner_w = (metrics.card_w + 28.0).max(180.0);
+                                let inner_w = (ui.available_width() - 8.0).clamp(180.0, max_inner_w.max(180.0));
+                                let card_w = (inner_w - 28.0).max(160.0);
                                 egui::ScrollArea::vertical()
                                     .max_width(content_w)
                                     .max_height((win_h - 86.0).max(240.0))
@@ -393,17 +470,17 @@ impl ZaloGuiApp {
                                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                                             match self.settings_tab {
                                                 SettingsTab::General => {
-                                                    ui.label(RichText::new(tr(en, "Danh bạ", "Contacts")).color(pal.text_primary).size(13.5).strong());
+                                                    ui.label(RichText::new(tr(en, "Thanh danh sách hội thoại", "Chat sidebar list")).color(pal.text_primary).size(13.5).strong());
                                                     ui.add_space(2.0);
-                                                    ui.label(RichText::new(tr(en, "Tùy chọn danh sách liên hệ hiển thị trong danh bạ:", "Choose which contacts appear in your contacts list:")).color(pal.text_secondary).size(12.0));
+                                                    ui.label(RichText::new(tr(en, "Kiểm soát việc hiển thị các cuộc trò chuyện chưa có tin nhắn trong thanh chat bên trái:", "Choose whether synced contacts without message history appear in the chat sidebar:")).color(pal.text_secondary).size(12.0));
                                                     ui.add_space(6.0);
                                                     settings_card_frame(pal).show(ui, |ui| {
                                                         ui.vertical(|ui| {
                                                             ui.set_min_width(card_w);
                                                             ui.set_max_width(card_w);
-                                                            ui.radio_value(&mut self.settings.show_all_contacts, true, tr(en, "Hiển thị tất cả danh bạ", "Show all contacts"));
+                                                            ui.radio_value(&mut self.settings.show_all_contacts, true, tr(en, "Hiển thị cả liên hệ chưa từng nhắn tin", "Include contacts with no message history"));
                                                             ui.add_space(4.0);
-                                                            ui.radio_value(&mut self.settings.show_all_contacts, false, tr(en, "Chỉ hiển thị bạn bè đang sử dụng Zalo", "Only show friends using Zalo"));
+                                                            ui.radio_value(&mut self.settings.show_all_contacts, false, tr(en, "Chỉ hiện hội thoại đã có tin nhắn hoặc khi tìm kiếm", "Only show active conversations & search matches"));
                                                         });
                                                     });
                                                     ui.add_space(14.0);
@@ -413,7 +490,7 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
                                                     ui.label(RichText::new(tr(en, "Thay đổi ngôn ngữ", "Change language")).color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         let prev_lang = self.settings.language.clone();
@@ -895,19 +972,24 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
-                                                match crate::account_manager::delete_saved_account(&target) {
-                                                    Ok(()) => {
-                                                        self.show_toast(tr(en, "✅ Đã xóa tài khoản đã lưu khỏi thiết bị.", "✅ Removed saved account from this device."));
-                                                    }
-                                                    Err(e) => {
-                                                        self.show_toast(if en {
-                                                            format!("⚠️ Could not delete all account data: {e}")
-                                                        } else {
-                                                            format!("⚠️ Không thể xóa hết dữ liệu tài khoản: {e}")
-                                                        });
-                                                    }
+                                                if let Some(acc) = self
+                                                    .account_menu_accounts
+                                                    .iter()
+                                                    .find(|a| a.uin == target)
+                                                    .cloned()
+                                                {
+                                                    self.request_delete_saved_account(&acc);
+                                                } else {
+                                                    let profile = crate::account_manager::AccountProfile {
+                                                        uin: target.clone(),
+                                                        display_name: target.clone(),
+                                                        phone: String::new(),
+                                                        avatar: None,
+                                                        last_active_ts: 0,
+                                                        is_current: target == self.user_uin,
+                                                    };
+                                                    self.request_delete_saved_account(&profile);
                                                 }
-                                                self.refresh_account_menu_accounts();
                                             }
 
                                             ui.add_space(14.0);
@@ -939,13 +1021,18 @@ impl ZaloGuiApp {
                                         SettingsTab::Privacy => {
                                             lock_now_requested |= self.render_privacy_app_lock_section(ui, ctx, pal);
                                             ui.add_space(14.0);
-                                            ui.label(RichText::new(tr(en, "Cá nhân", "Personal")).color(pal.text_primary).size(13.5).strong());
+                                            ui.label(RichText::new(tr(en, "Hiển thị trên ứng dụng này", "Local display preferences")).color(pal.text_primary).size(13.5).strong());
                                             ui.add_space(6.0);
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                ui.horizontal(|ui| {
-                                                    ui.label(RichText::new(tr(en, "Hiển thị trạng thái truy cập", "Show online status")).color(pal.text_primary).size(13.2));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let online_text_w = (card_w - 64.0).max(140.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width(online_text_w);
+                                                        ui.label(RichText::new(tr(en, "Hiển thị chấm trạng thái trực tuyến", "Show online indicator dot in app")).color(pal.text_primary).size(13.2));
+                                                        ui.label(RichText::new(tr(en, "Chỉ ẩn/hiện chấm xanh trên ảnh đại diện của bạn trong ứng dụng máy tính (không thay đổi cài đặt tài khoản trên máy chủ).", "Only toggles your green status dot locally inside this desktop UI; server privacy settings remain managed in Zalo mobile.")).color(pal.text_secondary).size(11.3));
+                                                    });
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if render_toggle_switch(ui, &mut self.settings.show_online_status, pal).changed() {
                                                             self.settings.save();
@@ -3731,7 +3818,6 @@ impl ZaloGuiApp {
                                     });
                             });
                         });
-                });
                 let min_r = ui.min_rect();
                 let border_rect =
                     min_r.union(Rect::from_min_size(min_r.min, Vec2::new(win_w, win_h)));
@@ -3781,10 +3867,11 @@ impl ZaloGuiApp {
             let threads: Vec<(String, String, bool)> = self
                 .threads
                 .iter()
-                .filter(|t| t.is_group || t.name.contains("Cloud của tôi"))
+                .filter(|t| t.is_group || self.is_thread_cloud(t))
                 .map(|t| (t.id.clone(), t.name.clone(), t.is_group))
                 .collect();
             let n = threads.len();
+            self.syncing_history = true;
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SyncHistory { threads });
             }

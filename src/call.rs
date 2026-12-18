@@ -1421,6 +1421,13 @@ fn call_group_member_left_status(en: bool, leaver_uid: u32) -> String {
     }
 }
 
+fn emit_call_participants(gui_tx: &crate::gui::GuiTx, st: &PureRustCallState) {
+    let _ = gui_tx.send(GuiEvent::CallParticipantsUpdated {
+        active_uids: st.group_active_uids.clone(),
+        pending_uids: st.group_pending_uids.clone(),
+    });
+}
+
 fn push_relay_server(out: &mut Vec<(String, String)>, rtp_raw: &str, rtcp_raw: Option<&str>) {
     if out.len() >= MAX_RELAY_SERVERS {
         return;
@@ -2605,6 +2612,9 @@ impl CallBridge {
                                             invite_payload: Value::Null,
                                             ringing_sent: true,
                                         });
+                                        if let Some(ref st) = *active_clone.lock().await {
+                                            emit_call_participants(&gui_tx_clone, st);
+                                        }
                                         let _ = gui_tx_clone
                                             .send(GuiEvent::CallStateChanged("calling".into()));
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
@@ -2847,6 +2857,7 @@ impl CallBridge {
                                     reason: last_err_reason.clone(),
                                 });
                                 let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                    account_uin: String::new(),
                                     client_message_id: String::new(),
                                     thread_id: partner_id,
                                     text: call_failed_summary_label(
@@ -2856,6 +2867,9 @@ impl CallBridge {
                                         Some(last_err_code),
                                     ),
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    mentions: Vec::new(),
+                                    op_id: 0,
+                                    draft_revision: None,
                                 });
                                 ctx_clone.request_repaint();
                                 return;
@@ -3198,6 +3212,7 @@ impl CallBridge {
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("free".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                        account_uin: String::new(),
                                         client_message_id: String::new(),
                                         thread_id: partner_id,
                                         text: call_declined_summary_label(
@@ -3205,7 +3220,10 @@ impl CallBridge {
                                             was_video,
                                         )
                                         .into(),
+                                        mentions: Vec::new(),
                                         msg_id: format!("call_{}", crate::login::unix_now()),
+                                        op_id: 0,
+                                        draft_revision: None,
                                     });
                                 }
                                 drop(guard);
@@ -3436,6 +3454,7 @@ impl CallBridge {
                             }
                             st.group_partners_str = serde_json::to_string(&existing_partners)
                                 .unwrap_or_else(|_| "[]".into());
+                            emit_call_participants(&gui_tx, st);
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             drop(guard);
@@ -3532,10 +3551,14 @@ impl CallBridge {
                                     duration_sec,
                                 );
                                 let _ = gui_tx.send(GuiEvent::MessageSent {
+                                    account_uin: String::new(),
                                     client_message_id: String::new(),
                                     thread_id: thread_id.clone(),
                                     text: label,
+                                    mentions: Vec::new(),
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    op_id: 0,
+                                    draft_revision: None,
                                 });
                             }
                             let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
@@ -3812,6 +3835,7 @@ impl CallBridge {
                                                     } else {
                                                         st.group_active_uids.retain(|&u| u != fid);
                                                     }
+                                                    emit_call_participants(&gui_tx, st);
                                                 }
                                             }
                                         }
@@ -3855,6 +3879,7 @@ impl CallBridge {
                                                 {
                                                     st.group_active_uids.push(fid);
                                                 }
+                                                emit_call_participants(&gui_tx, st);
                                             }
                                             continue;
                                         }
@@ -3983,6 +4008,7 @@ impl CallBridge {
                                                     if !st.group_active_uids.contains(&fid) {
                                                         st.group_active_uids.push(fid);
                                                     }
+                                                    emit_call_participants(&gui_tx, st);
                                                 }
                                             }
                                         }
@@ -4188,6 +4214,7 @@ impl CallBridge {
                                             {
                                                 st.group_pending_uids.retain(|&u| u != fid);
                                                 st.group_active_uids.retain(|&u| u != fid);
+                                                emit_call_participants(&gui_tx, st);
                                             }
                                             if !st.group_active_uids.is_empty()
                                                 || !st.group_pending_uids.is_empty()
@@ -4205,6 +4232,7 @@ impl CallBridge {
                                     });
                                     if let Some(st) = taken {
                                         let _ = gui_tx.send(GuiEvent::MessageSent {
+                                            account_uin: String::new(),
                                             client_message_id: String::new(),
                                             thread_id: st.thread_id.clone(),
                                             text: call_failed_summary_label(
@@ -4213,7 +4241,10 @@ impl CallBridge {
                                                 reason,
                                                 None,
                                             ),
+                                            mentions: Vec::new(),
                                             msg_id: format!("call_{}", crate::login::unix_now()),
+                                            op_id: 0,
+                                            draft_revision: None,
                                         });
                                     }
                                 }
@@ -4237,6 +4268,7 @@ impl CallBridge {
                                         if call_state == 3 && !st.group_active_uids.contains(&uid) {
                                             st.group_active_uids.push(uid);
                                         }
+                                        emit_call_participants(&gui_tx, st);
                                         if st.partner_uid_u32 == 0
                                             || st.partner_uid_u32 == st.from_uid_u32
                                         {
@@ -4315,6 +4347,7 @@ impl CallBridge {
                                         if leaver_uid != 0 && leaver_uid != st.from_uid_u32 {
                                             st.group_pending_uids.retain(|&u| u != leaver_uid);
                                             st.group_active_uids.retain(|&u| u != leaver_uid);
+                                            emit_call_participants(&gui_tx, st);
                                             // Keep the group call open while other members are active or still ringing,
                                             // or if we are the host of the group call room (`ZaloCall.exe` `0x0092BE79`).
                                             let we_are_host = st
@@ -4357,10 +4390,14 @@ impl CallBridge {
                                         duration_sec,
                                     );
                                     let _ = gui_tx.send(GuiEvent::MessageSent {
+                                        account_uin: String::new(),
                                         client_message_id: String::new(),
                                         thread_id: st.thread_id.clone(),
                                         text: label,
+                                        mentions: Vec::new(),
                                         msg_id: format!("call_{}", crate::login::unix_now()),
+                                        op_id: 0,
+                                        draft_revision: None,
                                     });
                                 }
                                 let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
@@ -4621,6 +4658,10 @@ impl CallBridge {
                                         is_video,
                                         is_group,
                                     });
+                                    let g_sync = active_call.lock().await;
+                                    if let Some(ref st) = *g_sync {
+                                        emit_call_participants(&gui_tx_clone, st);
+                                    }
                                     ctx_clone.request_repaint();
                                 }
 

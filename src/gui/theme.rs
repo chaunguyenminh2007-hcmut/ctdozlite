@@ -15,40 +15,40 @@ pub(crate) fn tr<'a>(en: bool, vi: &'a str, en_text: &'a str) -> &'a str {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ThemePalette {
-    pub(super) is_dark: bool,
-    pub(super) bg_app: Color32,
-    pub(super) bg_sidebar: Color32,
-    pub(super) bg_chat_canvas: Color32,
-    pub(super) bg_elevated: Color32,
-    pub(super) bg_hover: Color32,
-    pub(super) bg_selected: Color32,
-    pub(super) bg_input: Color32,
-    pub(super) bg_input_track: Color32,
-    pub(super) border: Color32,
-    pub(super) text_primary: Color32,
-    pub(super) text_secondary: Color32,
-    pub(super) text_muted: Color32,
-    pub(super) primary: Color32,
-    pub(super) primary_hover: Color32,
-    pub(super) accent_online: Color32,
-    pub(super) danger: Color32,
-    pub(super) danger_text: Color32,
-    pub(super) warning: Color32,
-    pub(super) reaction_star: Color32,
-    pub(super) code_bg: Color32,
-    pub(super) link_text: Color32,
-    pub(super) primary_fg: Color32,
-    pub(super) bubble_out_bg: Color32,
-    pub(super) bubble_out_text: Color32,
-    pub(super) bubble_out_meta: Color32,
-    pub(super) bubble_in_bg: Color32,
-    pub(super) bubble_in_border: Color32,
-    pub(super) bubble_in_text: Color32,
-    pub(super) bubble_in_meta: Color32,
+pub struct ThemePalette {
+    pub is_dark: bool,
+    pub bg_app: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_chat_canvas: Color32,
+    pub bg_elevated: Color32,
+    pub bg_hover: Color32,
+    pub bg_selected: Color32,
+    pub bg_input: Color32,
+    pub bg_input_track: Color32,
+    pub border: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub primary: Color32,
+    pub primary_hover: Color32,
+    pub accent_online: Color32,
+    pub danger: Color32,
+    pub danger_text: Color32,
+    pub warning: Color32,
+    pub reaction_star: Color32,
+    pub code_bg: Color32,
+    pub link_text: Color32,
+    pub primary_fg: Color32,
+    pub bubble_out_bg: Color32,
+    pub bubble_out_text: Color32,
+    pub bubble_out_meta: Color32,
+    pub bubble_in_bg: Color32,
+    pub bubble_in_border: Color32,
+    pub bubble_in_text: Color32,
+    pub bubble_in_meta: Color32,
 }
 
-pub(crate) fn relative_luminance(c: Color32) -> f32 {
+pub fn relative_luminance(c: Color32) -> f32 {
     let srgb_to_linear = |v: u8| -> f32 {
         let vf = v as f32 / 255.0;
         if vf <= 0.04045 {
@@ -60,22 +60,250 @@ pub(crate) fn relative_luminance(c: Color32) -> f32 {
     0.2126 * srgb_to_linear(c.r()) + 0.7152 * srgb_to_linear(c.g()) + 0.0722 * srgb_to_linear(c.b())
 }
 
-pub(crate) fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
+pub fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
     let l1 = relative_luminance(c1);
     let l2 = relative_luminance(c2);
     (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
 }
 
+pub const MIN_HIT_TARGET: f32 = 28.0;
+pub const MIN_ACTION_HIT_WIDTH: f32 = 44.0;
+
+/// Returns a keyboard focus ring color with >= 3:1 contrast in the active theme.
+pub fn focus_ring_color(pal: &ThemePalette, on_primary_fill: bool) -> Color32 {
+    if on_primary_fill {
+        if pal.is_dark {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(15, 23, 42)
+        }
+    } else if pal.is_dark {
+        Color32::from_rgb(147, 197, 253)
+    } else {
+        Color32::from_rgb(0, 85, 212)
+    }
+}
+
+/// Draws a high-contrast 2px focus ring around `rect`.
+pub fn draw_focus_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: Rounding,
+    pal: &ThemePalette,
+    on_primary_fill: bool,
+) {
+    let col = focus_ring_color(pal, on_primary_fill);
+    painter.rect_stroke(rect.expand(1.5), rounding, Stroke::new(2.0_f32, col));
+}
+
+/// Attaches button AccessKit semantics, draws keyboard focus ring, and handles Enter/Space activation.
+pub fn a11y_button(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    label: &str,
+    enabled: bool,
+    pal: &ThemePalette,
+    rounding: Rounding,
+    on_primary_fill: bool,
+) -> (egui::Response, bool) {
+    let lbl = label.to_string();
+    resp.widget_info({
+        let lbl = lbl.clone();
+        move || egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, lbl.clone())
+    });
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::Button);
+        b.set_name(lbl.clone());
+        if !enabled {
+            b.set_disabled();
+        }
+    });
+    if resp.has_focus() {
+        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, on_primary_fill);
+    }
+    let activated = enabled
+        && (resp.clicked()
+            || (resp.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    (resp, activated)
+}
+
+/// Attaches toggle button AccessKit semantics (`Toggled::True/False`), focus ring, and key activation.
+pub fn a11y_toggle(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    label: &str,
+    toggled: bool,
+    enabled: bool,
+    pal: &ThemePalette,
+    rounding: Rounding,
+    on_primary_fill: bool,
+) -> (egui::Response, bool) {
+    let lbl = label.to_string();
+    resp.widget_info({
+        let lbl = lbl.clone();
+        move || egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, toggled, lbl.clone())
+    });
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::Button);
+        b.set_name(lbl.clone());
+        b.set_toggled(if toggled {
+            egui::accesskit::Toggled::True
+        } else {
+            egui::accesskit::Toggled::False
+        });
+        if !enabled {
+            b.set_disabled();
+        }
+    });
+    if resp.has_focus() {
+        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, on_primary_fill);
+    }
+    let activated = enabled
+        && (resp.clicked()
+            || (resp.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    (resp, activated)
+}
+
+/// Attaches Tab AccessKit semantics (`Role::Tab` + `selected`), focus ring, and key activation.
+pub fn a11y_tab(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    pal: &ThemePalette,
+    rounding: Rounding,
+) -> (egui::Response, bool) {
+    let lbl = label.to_string();
+    resp.widget_info({
+        let lbl = lbl.clone();
+        move || {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                enabled,
+                selected,
+                lbl.clone(),
+            )
+        }
+    });
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::Tab);
+        b.set_name(lbl.clone());
+        b.set_selected(selected);
+        if !enabled {
+            b.set_disabled();
+        }
+    });
+    if resp.has_focus() {
+        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, false);
+    }
+    let activated = enabled
+        && (resp.clicked()
+            || (resp.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    (resp, activated)
+}
+
+/// Attaches ListBoxOption AccessKit semantics (`Role::ListBoxOption` + `selected`), focus ring, and activation.
+pub fn a11y_list_option(
+    ui: &egui::Ui,
+    resp: egui::Response,
+    label: &str,
+    selected: bool,
+    pal: &ThemePalette,
+    rounding: Rounding,
+) -> (egui::Response, bool) {
+    let lbl = label.to_string();
+    resp.widget_info({
+        let lbl = lbl.clone();
+        move || {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                lbl.clone(),
+            )
+        }
+    });
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::ListBoxOption);
+        b.set_name(lbl.clone());
+        b.set_selected(selected);
+    });
+    if resp.has_focus() {
+        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, false);
+    }
+    let activated = resp.clicked()
+        || (resp.has_focus()
+            && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
+    (resp, activated)
+}
+
+/// Emits a Polite or Assertive AccessKit live-region node for dynamic status, validation errors, or toasts.
+pub fn a11y_live_region(ui: &egui::Ui, id: Id, text: &str, assertive: bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let msg = trimmed.to_string();
+    ui.ctx().accesskit_node_builder(id, |b| {
+        b.set_role(egui::accesskit::Role::Status);
+        b.set_live(if assertive {
+            egui::accesskit::Live::Assertive
+        } else {
+            egui::accesskit::Live::Polite
+        });
+        b.set_name(msg);
+    });
+}
+
+/// Returns `true` when focused widget receives `Shift+F10` keyboard context menu trigger.
+pub fn a11y_context_menu_shortcut(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    resp.has_focus() && ui.input(|i| i.modifiers.shift && i.key_pressed(Key::F10))
+}
+
+/// Compact accessible button guaranteeing minimum `>= 28px` touch/click height and explicit AccessKit label.
+pub fn a11y_compact_button(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    a11y_label: &str,
+    min_w: f32,
+) -> egui::Response {
+    let resp = ui
+        .add(
+            egui::Button::new(text)
+                .min_size(Vec2::new(min_w.max(MIN_HIT_TARGET), MIN_HIT_TARGET)),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let lbl = a11y_label.to_string();
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::Button);
+        b.set_name(lbl.clone());
+    });
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, lbl.clone()));
+    if resp.has_focus() {
+        let pal = if ui.visuals().dark_mode {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
+        };
+        draw_focus_ring(ui.painter(), resp.rect, Rounding::same(6.0), &pal, false);
+    }
+    resp
+}
+
 impl ThemePalette {
-    pub(super) fn soft_tint(&self, accent: Color32) -> Color32 {
+    pub fn soft_tint(&self, accent: Color32) -> Color32 {
         accent.gamma_multiply(if self.is_dark { 0.14 } else { 0.08 })
     }
 
-    pub(super) fn soft_stroke(&self, accent: Color32) -> Color32 {
+    pub fn soft_stroke(&self, accent: Color32) -> Color32 {
         accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
     }
 
-    pub(super) fn stranger_fg(&self) -> Color32 {
+    pub fn stranger_fg(&self) -> Color32 {
         if self.is_dark {
             Color32::from_rgb(251, 146, 60)
         } else {
@@ -83,7 +311,7 @@ impl ThemePalette {
         }
     }
 
-    pub(super) fn dark() -> Self {
+    pub fn dark() -> Self {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
             is_dark: true,
@@ -119,7 +347,7 @@ impl ThemePalette {
         }
     }
 
-    pub(super) fn light() -> Self {
+    pub fn light() -> Self {
         // Zalo PC Light + layered surface depth + WCAG 2.1 AA contrast (>= 4.5:1)
         Self {
             is_dark: false,
@@ -181,7 +409,7 @@ impl ThemePalette {
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
         visuals.selection.bg_fill = self.bg_selected;
-        visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
+        visuals.selection.stroke = Stroke::new(2.0_f32, focus_ring_color(self, false));
 
         let r = Rounding::same(8.0);
         visuals.widgets.noninteractive.bg_fill = self.bg_app;
@@ -594,7 +822,7 @@ pub(super) fn avatar_initials(name: &str) -> String {
 
 /// Fold Vietnamese text to lowercase ASCII for diacritic-insensitive search
 /// (e.g. `"Nguyễn Văn An"` -> `"nguyen van an"`).
-pub(super) fn fold_vn_search(s: &str) -> String {
+pub fn fold_vn_search(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for raw in s.chars() {
         for c in raw.to_lowercase() {
@@ -621,7 +849,7 @@ pub(super) fn fold_vn_search(s: &str) -> String {
 }
 
 /// Check whether `haystack` matches `query_lower` (or `query_folded` without Vietnamese accents).
-pub(super) fn matches_vn_query(haystack: &str, query_lower: &str, query_folded: &str) -> bool {
+pub fn matches_vn_query(haystack: &str, query_lower: &str, query_folded: &str) -> bool {
     if query_lower.is_empty() {
         return true;
     }
@@ -822,6 +1050,47 @@ fn paint_single_circle_avatar(
 /// - For 1-1 contacts or groups with a custom uploaded group photo (`http(s)://...`), renders the circular image.
 /// - For groups without a single custom photo (`multi:...` or `None`), renders Zalo PC's `zavatar-multi`
 ///   composite layout (3-member triangle or 2x2 member grid with optional member count badge).
+/// Draw the unified circular My Cloud emblem using the exact same cloud vector glyph as the rail.
+pub(super) fn paint_cloud_avatar(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    pal: &ThemePalette,
+) {
+    painter.circle_filled(center, radius, pal.primary);
+    draw_icon_cloud(painter, center, radius * 0.96, pal.primary_fg);
+}
+
+/// Draw either the unified My Cloud emblem or a contact/group avatar cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_thread_or_cloud_avatar(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    name: &str,
+    is_group: bool,
+    is_cloud: bool,
+    avatar_url: Option<&str>,
+    pal: &ThemePalette,
+    textures: &HashMap<String, TextureHandle>,
+    loading: &mut HashSet<String>,
+) {
+    if is_cloud {
+        paint_cloud_avatar(painter, center, radius, pal);
+    } else {
+        paint_user_avatar(
+            painter,
+            center,
+            radius,
+            name,
+            is_group,
+            avatar_url,
+            textures,
+            loading,
+        );
+    }
+}
+
 pub(super) fn paint_user_avatar(
     painter: &egui::Painter,
     center: Pos2,
@@ -1840,6 +2109,7 @@ pub(super) fn context_menu_item(
         FontId::proportional(12.5),
         text_col,
     );
+    let (resp, _) = a11y_button(ui, resp, label, true, pal, Rounding::same(6.0), false);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -1851,7 +2121,7 @@ pub(super) fn context_menu_color_dot_item(
     pal: &ThemePalette,
 ) -> egui::Response {
     let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     if checked || resp.hovered() {
         let fill = if checked { pal.bg_selected } else { pal.bg_hover };
         ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
@@ -1874,6 +2144,7 @@ pub(super) fn context_menu_color_dot_item(
             pal.primary,
         );
     }
+    let (resp, _) = a11y_toggle(ui, resp, label, checked, true, pal, Rounding::same(6.0), false);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 

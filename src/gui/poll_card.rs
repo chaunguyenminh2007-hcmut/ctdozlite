@@ -365,13 +365,34 @@ fn render_poll_body(
             );
         }
         let resp = if can_click {
-            resp.on_hover_cursor(CursorIcon::PointingHand)
+            let lbl = if hidden {
+                opt.content.clone()
+            } else {
+                format!("{} ({})", opt.content, opt.votes)
+            };
+            let (r, act) = crate::gui::theme::a11y_toggle(
+                ui,
+                resp.on_hover_cursor(CursorIcon::PointingHand),
+                &lbl,
+                selected,
+                true,
+                pal,
+                rounding,
+                false,
+            );
+            if act {
+                action = Some(PollCardAction::Toggle(opt.id));
+            }
+            r
         } else {
-            resp
+            let lbl = if hidden {
+                opt.content.clone()
+            } else {
+                format!("{} ({})", opt.content, opt.votes)
+            };
+            crate::gui::theme::a11y_toggle(ui, resp, &lbl, selected, false, pal, rounding, false).0
         };
-        if resp.clicked() {
-            action = Some(PollCardAction::Toggle(opt.id));
-        }
+        let _ = resp;
         if !hidden && !d.is_anonymous && !opt.voters.is_empty() {
             ui.add(
                 egui::Label::new(
@@ -455,13 +476,18 @@ fn render_poll_body(
             {
                 action = Some(PollCardAction::Submit(selection.clone()));
             }
-            if st.draft.is_some()
-                && changed
-                && ui
-                    .small_button(crate::gui::theme::tr(en, "Hủy", "Cancel"))
-                    .clicked()
-            {
-                action = Some(PollCardAction::CancelDraft);
+            if st.draft.is_some() && changed {
+                let c_lbl = crate::gui::theme::tr(en, "Hủy", "Cancel");
+                if crate::gui::theme::a11y_compact_button(
+                    ui,
+                    c_lbl,
+                    c_lbl,
+                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                )
+                .clicked()
+                {
+                    action = Some(PollCardAction::CancelDraft);
+                }
             }
         });
     });

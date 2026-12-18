@@ -1,7 +1,7 @@
 use eframe::egui::Vec2;
 use serde_json::json;
 use zalo_rust::chat::{
-    apply_vanish_expiry, photo_size_from_content, video_size_from_content, ChatMessage,
+    apply_vanish_expiry, photo_size_from_content, video_size_from_content, ChatMessage, Thread,
     VANISH_EXPIRED_TEXT,
 };
 use zalo_rust::gui::{
@@ -317,4 +317,123 @@ fn pr213_save_app_settings_persists_before_writer_start_and_is_idempotent_across
         Some(post_flush_snapshot)
     );
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn unverified_at_tokens_and_at_all_stay_plain_while_wire_mentions_render() {
+    let mut plain_msg = ChatMessage {
+        id: "m-fake-tag".into(),
+        text: "tí nữa ai đọc phần nào v a @le và @All nhé".into(),
+        reply_to_sender: Some("le".into()),
+        ..Default::default()
+    };
+    let plain_runs = parse_inline_md_runs_for_message(&plain_msg, &plain_msg.text, false);
+    assert!(
+        !plain_runs
+            .iter()
+            .any(|r| matches!(r, InlineMdRun::Mention(_))),
+        "unverified @le, @All, and reply_to_sender must stay plain: {plain_runs:?}"
+    );
+
+    let targets = vec![
+        zalo_rust::chat::MentionTarget {
+            uid: "2001".into(),
+            name: "Lê Nguyên Khang".into(),
+        },
+        zalo_rust::chat::MentionTarget {
+            uid: zalo_rust::chat::ALL_MENTION_UID.into(),
+            name: "All".into(),
+        },
+    ];
+    plain_msg.text = "@Lê Nguyên Khang đọc phần 1 còn @All đọc phần 2".into();
+    zalo_rust::chat::apply_mention_targets_to_message(&mut plain_msg, &targets);
+    let tagged_runs = parse_inline_md_runs_for_message(&plain_msg, &plain_msg.text, false);
+    assert_eq!(
+        tagged_runs,
+        vec![
+            InlineMdRun::Mention("@Lê Nguyên Khang".into()),
+            InlineMdRun::Plain(" đọc phần 1 còn ".into()),
+            InlineMdRun::Mention("@All".into()),
+            InlineMdRun::Plain(" đọc phần 2".into()),
+        ]
+    );
+}
+
+#[test]
+fn sqlite_store_roundtrips_mentions_and_resolved_uids() {
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_path = std::env::temp_dir().join(format!(
+        "ctdozlite_mentions_roundtrip_{}_{ts_ns}.db",
+        std::process::id()
+    ));
+    let db_str = db_path.to_str().expect("temp db utf8");
+    let _ = std::fs::remove_file(&db_path);
+
+    let mut msg = ChatMessage {
+        id: "msg_mention_persist_1".into(),
+        sender: "Tôi".into(),
+        text: "Chào @Lê Nguyên Khang và @All".into(),
+        is_outgoing: true,
+        ts: 1_795_000_123,
+        ..Default::default()
+    };
+    let targets = vec![
+        zalo_rust::chat::MentionTarget {
+            uid: "2001".into(),
+            name: "Lê Nguyên Khang".into(),
+        },
+        zalo_rust::chat::MentionTarget {
+            uid: zalo_rust::chat::ALL_MENTION_UID.into(),
+            name: "All".into(),
+        },
+    ];
+    zalo_rust::chat::apply_mention_targets_to_message(&mut msg, &targets);
+
+    {
+        let mut store = MessageStore::open(db_str).expect("open db");
+        store
+            .upsert_thread(&StoredThread {
+                thread_id: "group_901".into(),
+                name: "Test Group".into(),
+                is_group: true,
+                last_ts: 1_795_000_123,
+                ..Default::default()
+            })
+            .expect("upsert thread");
+        let mut stored = StoredMessage::from(&msg);
+        stored.thread_id = "group_901".into();
+        store.upsert_message(&stored).expect("upsert msg");
+    }
+
+    let reopened = MessageStore::open_no_migrate(db_str).expect("reopen db");
+    let mut thread = Thread {
+        id: "group_901".into(),
+        name: "Test Group".into(),
+        is_group: true,
+        ..Default::default()
+    };
+    let loaded = reopened
+        .hydrate_single_thread(&mut thread, 50)
+        .expect("hydrate thread");
+    assert_eq!(loaded, 1);
+    let restored = &thread.messages[0];
+    assert_eq!(
+        restored.resolved_mention_uids.get("Lê Nguyên Khang").map(String::as_str),
+        Some("2001")
+    );
+    assert!(restored.wire_ref.fields.get("mentions").is_some());
+    let runs = parse_inline_md_runs_for_message(restored, &restored.text, false);
+    assert_eq!(
+        runs,
+        vec![
+            InlineMdRun::Plain("Chào ".into()),
+            InlineMdRun::Mention("@Lê Nguyên Khang".into()),
+            InlineMdRun::Plain(" và ".into()),
+            InlineMdRun::Mention("@All".into()),
+        ]
+    );
+    let _ = std::fs::remove_file(&db_path);
 }

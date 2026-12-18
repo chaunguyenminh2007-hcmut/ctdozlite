@@ -346,6 +346,10 @@ impl ZaloGuiApp {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
             }
+            if let Some(ref sk) = viewer.sr_tex_key {
+                self.sticker_textures.remove(sk);
+                self.texture_lru.remove(sk);
+            }
             self.image_viewer = None;
             return;
         }
@@ -427,34 +431,53 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
 
-        let active_tex = if let Some(tex) = viewer
+        let base_info = if let Some((hk, tex)) = viewer
             .hd_tex_key
             .as_ref()
             .and_then(|hk| self.sticker_textures.get(hk).map(|t| (hk.as_str(), t)))
         {
-            crate::gui::mark_texture_used(tex.0);
-            Some(tex.1.clone())
+            crate::gui::mark_texture_used(hk);
+            Some((hk.to_string(), tex.size(), viewer.full_url.clone(), tex.clone()))
         } else if let Some(tex) = self.sticker_textures.get(&viewer.tex_key) {
             crate::gui::mark_texture_used(&viewer.tex_key);
-            Some(tex.clone())
+            let thumb_fallback = viewer
+                .gallery
+                .get(viewer.gallery_index)
+                .map(|g| g.thumb_url.as_str())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(viewer.full_url.as_str())
+                .to_string();
+            Some((viewer.tex_key.clone(), tex.size(), thumb_fallback, tex.clone()))
         } else {
             None
         };
 
+        let ppp = ctx.pixels_per_point().max(1.0);
         let max_stage_w = (stage_area_rect.width() - 48.0).max(160.0);
         let max_stage_h = (stage_area_rect.height() - 36.0).max(120.0);
 
-        let (base_w, base_h, natural_dims) = if let Some(ref tex) = active_tex {
-            let [tw, th] = tex.size();
-            let tw_f = (tw.max(1)) as f32;
-            let th_f = (th.max(1)) as f32;
-            let fit_scale = (max_stage_w / tw_f).min(max_stage_h / th_f).min(1.5);
-            (tw_f * fit_scale, th_f * fit_scale, Some((tw, th)))
+        let (base_w, base_h, fit_scale, natural_dims) = if let Some((_, [tw, th], _, _)) = &base_info
+        {
+            let (_, fs, bw, bh) = crate::gui::layout::compute_viewer_image_rect(
+                stage_area_rect.center(),
+                Vec2::ZERO,
+                [*tw, *th],
+                max_stage_w,
+                max_stage_h,
+                1.0,
+                ppp,
+            );
+            (bw, bh, fs, Some((*tw, *th)))
         } else {
-            (340.0_f32.min(max_stage_w), 220.0_f32.min(max_stage_h), None)
+            (
+                340.0_f32.min(max_stage_w),
+                220.0_f32.min(max_stage_h),
+                1.0,
+                None,
+            )
         };
+        let max_user_zoom = (8.0 / fit_scale.max(0.05)).max(8.0).min(32.0);
 
-        // Mouse-wheel zoom (zooms smoothly around cursor without clamping disp_w/disp_h to max_stage)
         let scroll_y = ctx.input(|i| {
             if i.raw_scroll_delta.y.abs() > 0.1 {
                 i.raw_scroll_delta.y
@@ -465,7 +488,7 @@ impl ZaloGuiApp {
         if scroll_y.abs() > 0.1 {
             let old_zoom = viewer.zoom;
             let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
+            let new_zoom = (old_zoom * factor).max(0.25).min(max_user_zoom);
             if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
                 if stage_area_rect.contains(ptr) {
                     let rel = ptr - (stage_area_rect.center() + viewer.pan);
@@ -475,16 +498,69 @@ impl ZaloGuiApp {
             viewer.zoom = new_zoom;
         }
 
-        let disp_w = (base_w * viewer.zoom).max(48.0);
-        let disp_h = (base_h * viewer.zoom).max(48.0);
+        let (mut img_rect, disp_w, disp_h) = if let Some((_, dims, _, _)) = &base_info {
+            let (r, _, dw, dh) = crate::gui::layout::compute_viewer_image_rect(
+                stage_area_rect.center(),
+                viewer.pan,
+                *dims,
+                max_stage_w,
+                max_stage_h,
+                viewer.zoom,
+                ppp,
+            );
+            (r, dw, dh)
+        } else {
+            let dw = (base_w * viewer.zoom).max(48.0);
+            let dh = (base_h * viewer.zoom).max(48.0);
+            (
+                Rect::from_center_size(stage_area_rect.center() + viewer.pan, Vec2::new(dw, dh)),
+                dw,
+                dh,
+            )
+        };
 
-        // Clamp pan so the image stays centered when <= stage size, and pans within bounds when enlarged
         let max_pan_x = ((disp_w - stage_area_rect.width() + 40.0) * 0.5).max(0.0);
         let max_pan_y = ((disp_h - stage_area_rect.height() + 40.0) * 0.5).max(0.0);
         viewer.pan.x = viewer.pan.x.clamp(-max_pan_x, max_pan_x);
         viewer.pan.y = viewer.pan.y.clamp(-max_pan_y, max_pan_y);
+        if let Some((_, dims, _, _)) = &base_info {
+            img_rect = crate::gui::layout::compute_viewer_image_rect(
+                stage_area_rect.center(),
+                viewer.pan,
+                *dims,
+                max_stage_w,
+                max_stage_h,
+                viewer.zoom,
+                ppp,
+            )
+            .0;
+        }
 
-        // 1. Unified Clipped Stage Canvas (never uses a floating Area at img_pos so it NEVER shifts left!)
+        let active_tex: Option<egui::TextureHandle> =
+            if let Some((base_key, _, src_url, base_tex)) = base_info {
+                let (chosen_tex, wanted_sr) = crate::gui::messages::resolve_crisp_display_texture(
+                    &base_key,
+                    &base_tex,
+                    &src_url,
+                    img_rect.width() * ppp,
+                    img_rect.height() * ppp,
+                    &self.sticker_textures,
+                    &mut self.loading_stickers,
+                    &self.failed_stickers,
+                );
+                let chosen = chosen_tex.clone();
+                if viewer.sr_tex_key != wanted_sr {
+                    if let Some(old_sr) = viewer.sr_tex_key.take() {
+                        self.sticker_textures.remove(&old_sr);
+                        self.texture_lru.remove(&old_sr);
+                    }
+                    viewer.sr_tex_key = wanted_sr;
+                }
+                Some(chosen)
+            } else {
+                None
+            };
+
         egui::Area::new(Id::new("image_viewer_backdrop"))
             .order(egui::Order::Foreground)
             .constrain(false)
@@ -499,9 +575,6 @@ impl ZaloGuiApp {
                     Color32::from_rgba_unmultiplied(24, 28, 36, 228)
                 };
                 painter.rect_filled(bg_rect, Rounding::ZERO, bg_col);
-
-                let img_center = bg_rect.center() + viewer.pan;
-                let img_rect = Rect::from_center_size(img_center, Vec2::new(disp_w, disp_h));
 
                 if let Some(ref tex) = active_tex {
                     painter.image(
@@ -524,8 +597,16 @@ impl ZaloGuiApp {
                     }
 
                     if bg_resp.double_clicked() {
-                        if (viewer.zoom - 1.0).abs() < 0.05 {
-                            viewer.zoom = 2.0;
+                        if fit_scale < 0.85 {
+                            let native_zoom = (1.0 / fit_scale.max(0.05)).max(1.1).min(max_user_zoom);
+                            if (viewer.zoom - 1.0).abs() < 0.05 {
+                                viewer.zoom = native_zoom;
+                            } else {
+                                viewer.zoom = 1.0;
+                                viewer.pan = Vec2::ZERO;
+                            }
+                        } else if (viewer.zoom - 1.0).abs() < 0.05 {
+                            viewer.zoom = 2.0_f32.min(max_user_zoom);
                         } else {
                             viewer.zoom = 1.0;
                             viewer.pan = Vec2::ZERO;
@@ -796,15 +877,24 @@ impl ZaloGuiApp {
                                         pal.text_secondary
                                     },
                                 );
-                                if close_resp
+                                let close_lbl = crate::gui::theme::tr(
+                                    en,
+                                    "Đóng xem ảnh (Esc)",
+                                    "Close image viewer (Esc)",
+                                );
+                                let close_resp = close_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(crate::gui::theme::tr(
-                                        en,
-                                        "Đóng xem ảnh (Esc)",
-                                        "Close image viewer (Esc)",
-                                    ))
-                                    .clicked()
-                                {
+                                    .on_hover_text(close_lbl);
+                                let (_, close_act) = crate::gui::theme::a11y_button(
+                                    ui,
+                                    close_resp,
+                                    close_lbl,
+                                    true,
+                                    pal,
+                                    Rounding::same(6.0),
+                                    false,
+                                );
+                                if close_act {
                                     should_close = true;
                                 }
 
@@ -898,6 +988,7 @@ impl ZaloGuiApp {
                                 .stroke(Stroke::new(1.0_f32, pal.border))
                                 .rounding(Rounding::same(6.0))
                                 .min_size(Vec2::new(28.0, 28.0));
+                                let zoom_step = (0.25 / fit_scale.max(0.1)).max(0.25).min(1.0);
                                 if ui
                                     .add(zin_btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -908,10 +999,11 @@ impl ZaloGuiApp {
                                     ))
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom + 0.25).min(8.0);
+                                    viewer.zoom = (viewer.zoom + zoom_step).min(max_user_zoom);
                                 }
 
-                                let zoom_pct = format!("{:.0}%", viewer.zoom * 100.0);
+                                let zoom_pct =
+                                    format!("{:.0}%", fit_scale * viewer.zoom * 100.0);
                                 let zreset_btn = egui::Button::new(
                                     RichText::new(zoom_pct)
                                         .size(11.8)
@@ -927,8 +1019,8 @@ impl ZaloGuiApp {
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(crate::gui::theme::tr(
                                         en,
-                                        "Đặt lại 100% (hoặc nhấp đúp vào ảnh)",
-                                        "Reset to 100% (or double-click image)",
+                                        "Đặt lại vừa khung (hoặc nhấp đúp để xem 1:1)",
+                                        "Reset to fit (or double-click for 1:1)",
                                     ))
                                     .clicked()
                                 {
@@ -955,7 +1047,7 @@ impl ZaloGuiApp {
                                     ))
                                     .clicked()
                                 {
-                                    viewer.zoom = (viewer.zoom - 0.25).max(0.25);
+                                    viewer.zoom = (viewer.zoom - zoom_step).max(0.25);
                                     if viewer.zoom <= 1.0 {
                                         viewer.pan = Vec2::ZERO;
                                     }
@@ -972,6 +1064,10 @@ impl ZaloGuiApp {
             if let Some(ref hk) = viewer.hd_tex_key {
                 self.sticker_textures.remove(hk);
                 self.texture_lru.remove(hk);
+            }
+            if let Some(ref sk) = viewer.sr_tex_key {
+                self.sticker_textures.remove(sk);
+                self.texture_lru.remove(sk);
             }
             self.image_viewer = None;
         } else {
@@ -1015,6 +1111,14 @@ impl ZaloGuiApp {
         let Some(photo) = viewer.gallery.get(idx).cloned() else {
             return;
         };
+        if let Some(old_hk) = viewer.hd_tex_key.take() {
+            self.sticker_textures.remove(&old_hk);
+            self.texture_lru.remove(&old_hk);
+        }
+        if let Some(old_sk) = viewer.sr_tex_key.take() {
+            self.sticker_textures.remove(&old_sk);
+            self.texture_lru.remove(&old_sk);
+        }
         viewer.gallery_index = idx;
         viewer.tex_key = photo.tex_key.clone();
         viewer.full_url = photo.full_url.clone();
@@ -1475,15 +1579,24 @@ impl ZaloGuiApp {
                                         pal.text_secondary
                                     },
                                 );
-                                if close_resp
+                                let close_lbl = crate::gui::theme::tr(
+                                    en,
+                                    "Đóng xem video (Esc)",
+                                    "Close video viewer (Esc)",
+                                );
+                                let close_resp = close_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(crate::gui::theme::tr(
-                                        en,
-                                        "Đóng xem video (Esc)",
-                                        "Close video viewer (Esc)",
-                                    ))
-                                    .clicked()
-                                {
+                                    .on_hover_text(close_lbl);
+                                let (_, close_act) = crate::gui::theme::a11y_button(
+                                    ui,
+                                    close_resp,
+                                    close_lbl,
+                                    true,
+                                    pal,
+                                    Rounding::same(6.0),
+                                    false,
+                                );
+                                if close_act {
                                     should_close = true;
                                 }
 

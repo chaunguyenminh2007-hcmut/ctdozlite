@@ -2299,10 +2299,14 @@ pub(super) fn spawn_poll_messages(
                                                 if resp_error_code(&resp).is_none() {
                                                     let msg_id = extract_msg_id(&resp);
                                                     let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                                        account_uin: String::new(),
                                                         client_message_id: client_id.to_string(),
                                                         thread_id: t.id.clone(),
                                                         text: reply_text,
+                                                        mentions: Vec::new(),
                                                         msg_id,
+                                                        op_id: 0,
+                                                        draft_revision: None,
                                                     });
                                                 }
                                             }

@@ -2402,16 +2402,14 @@ impl MessageStore {
                 // gán thẳng sẽ đếm lại tin 150 thành unread.
                 merge_stored_read_point(&mut existing.unread, &st.last_read_msg_id);
             } else if !st.is_group
-                && st.name.contains("Cloud của tôi")
+                && (st.thread_id.starts_with("send2me_") || st.name == "Cloud của tôi (Lưu trữ)")
                 && threads
                     .iter()
-                    .any(|t| !t.is_group && t.name.contains("Cloud của tôi"))
+                    .any(|t| crate::chat::is_cloud_thread(t, ""))
             {
-                // Migrate stale session-scoped `send2me_id` ("Cloud của tôi") in SQLite to the active session's `id`.
-                // Normal contacts/groups must NEVER be merged by display name alone (#63).
                 if let Some(live_id) = threads
                     .iter()
-                    .find(|t| !t.is_group && t.name.contains("Cloud của tôi"))
+                    .find(|t| crate::chat::is_cloud_thread(t, ""))
                     .map(|t| t.id.clone())
                 {
                     let _ = self.conn.execute(
@@ -2433,6 +2431,7 @@ impl MessageStore {
                 threads.push(Thread {
                     presentation: crate::chat::SidebarPresentation {
                         contact_name: st_contact_name,
+                        is_cloud: st.thread_id.starts_with("send2me_"),
                         ..Default::default()
                     },
                     unread,
@@ -2568,6 +2567,9 @@ impl MessageStore {
                 let mut media_size: Option<[u32; 2]> = None;
                 let mut file_size: Option<u64> = None;
                 let mut local_path: Option<String> = None;
+                let mut mentions_val: Option<serde_json::Value> = None;
+                let mut resolved_mention_uids: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -2741,6 +2743,18 @@ impl MessageStore {
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.trim().is_empty())
                             .map(str::to_string);
+                        mentions_val = val
+                            .get("mentions")
+                            .or_else(|| val.pointer("/meta/mentionsList"))
+                            .cloned();
+                        if let Some(rmap) = val.get("resolved_mention_uids") {
+                            if let Ok(parsed) = serde_json::from_value::<
+                                std::collections::BTreeMap<String, String>,
+                            >(rmap.clone())
+                            {
+                                resolved_mention_uids = parsed;
+                            }
+                        }
                     }
                 }
                 let is_video_url = link_url.as_deref().is_some_and(|u| {
@@ -2841,8 +2855,13 @@ impl MessageStore {
                         link_thumb = link_url.clone();
                     }
                 }
+                let mut wire_ref = crate::message_model::WireMessageRef::default();
+                if let Some(mv) = mentions_val {
+                    wire_ref.fields.insert("mentions".into(), mv);
+                }
                 let cm = ChatMessage {
                     id: sm.msg_id,
+                    wire_ref,
                     sender: if !sm.sender_name.is_empty() {
                         sm.sender_name
                     } else {
@@ -2881,6 +2900,7 @@ impl MessageStore {
                     media_size,
                     file_size,
                     local_path,
+                    resolved_mention_uids,
 
                     ..Default::default()
                 };
@@ -3019,6 +3039,14 @@ impl MessageStore {
                     if existing.local_path.is_none() {
                         existing.local_path = cm.local_path;
                     }
+                    existing
+                        .resolved_mention_uids
+                        .extend(cm.resolved_mention_uids);
+                    if !existing.wire_ref.fields.contains_key("mentions") {
+                        if let Some(mv) = cm.wire_ref.fields.get("mentions").cloned() {
+                            existing.wire_ref.fields.insert("mentions".into(), mv);
+                        }
+                    }
                 } else {
                     t.messages.push(cm);
                     loaded_count += 1;
@@ -3132,6 +3160,19 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(lpath) = &m.local_path {
             meta.insert("local_path".into(), serde_json::json!(lpath));
+        }
+        if let Some(mentions_val) = m.wire_ref.fields.get("mentions").or_else(|| {
+            m.history_source
+                .as_ref()
+                .and_then(|s| s.pointer("/meta/mentionsList"))
+        }) {
+            meta.insert("mentions".into(), mentions_val.clone());
+        }
+        if !m.resolved_mention_uids.is_empty() {
+            meta.insert(
+                "resolved_mention_uids".into(),
+                serde_json::json!(m.resolved_mention_uids),
+            );
         }
         let raw_json = if meta.is_empty() || vanished {
             String::new()

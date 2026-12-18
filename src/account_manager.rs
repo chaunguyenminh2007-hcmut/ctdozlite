@@ -613,11 +613,71 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
     }
 }
 
+/// Remove root `session.json` and legacy root caches only when `session.json` belongs to `uin`.
+fn remove_matching_root_session_unlocked(data_dir: &Path, uin: &str, errors: &mut Vec<String>) {
+    let live = data_dir.join("session.json");
+    let Ok(text) = std::fs::read_to_string(&live) else {
+        return;
+    };
+    let owner = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/login/uin")
+                .and_then(|u| u.as_str())
+                .map(str::to_string)
+        });
+    if owner.as_deref() == Some(uin) {
+        if let Err(e) = remove_file_if_exists(&live) {
+            errors.push(format!("{}: {e}", live.display()));
+        }
+        remove_legacy_shared_caches_in(data_dir);
+    }
+}
+
+/// Remove per-account media and cache folders under `root` (`media/<uin>`, `cache/<uin>`).
+fn remove_account_media_and_cache_in(root: &Path, uin: &str, errors: &mut Vec<String>) {
+    for sub in ["media", "cache"] {
+        let dir = root.join(sub).join(uin);
+        if let Err(e) = remove_dir_all_if_exists(&dir) {
+            errors.push(format!("{}: {e}", dir.display()));
+        }
+    }
+}
+
+/// Delete a saved account, its `_friends.json`, matching root `session.json`, and storage under `storage_root`.
+pub fn delete_saved_account_with_storage_in(
+    data_dir: &Path,
+    storage_root: Option<&Path>,
+    uin: &str,
+) -> Result<()> {
+    if !is_safe_uin(uin) {
+        return Ok(());
+    }
+    let mut errors = Vec::<String>::new();
+    if let Err(e) = delete_saved_account_in(data_dir, uin) {
+        errors.push(e.to_string());
+    }
+    if let Some(root) = storage_root {
+        let same_root = root == data_dir;
+        if !same_root {
+            let _wipe_guard = lock_credential_wipe();
+            remove_account_media_and_cache_in(root, uin, &mut errors);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(errors.join("; "))
+    }
+}
+
 /// Delete a saved account and all of its isolated history/cache/sync files from `<data_dir>/accounts/`.
 pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
+    let _wipe_guard = lock_credential_wipe();
+    CREDENTIAL_WIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = accounts_dir_in(data_dir);
     let mut errors = Vec::<String>::new();
 
@@ -626,7 +686,13 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         errors.push(format!("{}: {e}", session_file.display()));
     }
 
-    for suffix in ["_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
+    for suffix in [
+        "_threads.json",
+        "_friends.json",
+        "_history.db",
+        "_history.db-wal",
+        "_history.db-shm",
+    ] {
         let target = dir.join(format!("{uin}{suffix}"));
         if let Err(e) = remove_file_if_exists(&target) {
             errors.push(format!("{}: {e}", target.display()));
@@ -637,6 +703,8 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if let Err(e) = remove_dir_all_if_exists(&account_subdir) {
         errors.push(format!("{}: {e}", account_subdir.display()));
     }
+    remove_account_media_and_cache_in(data_dir, uin, &mut errors);
+    remove_matching_root_session_unlocked(data_dir, uin, &mut errors);
 
     if !errors.is_empty() {
         anyhow::bail!(
@@ -652,7 +720,11 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
-    let res = delete_saved_account_in(Path::new("."), uin);
+    let storage_root = crate::storage_manager::storage_root();
+    let res = {
+        let _storage_guard = crate::storage_manager::acquire_storage_write_guard();
+        delete_saved_account_with_storage_in(Path::new("."), Some(&storage_root), uin)
+    };
     crate::background_accounts::request_reconcile();
     res
 }

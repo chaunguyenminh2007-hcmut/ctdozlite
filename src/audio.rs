@@ -369,11 +369,9 @@ impl VoiceRecorder {
         drop(self._stream.take());
     }
 
-    /// Dừng thu, encode PCM → AAC (ffmpeg) hoặc MP3 fallback, ghi vào thư
-    /// mục tạm owner-only. Trả `Err` thân thiện khi chưa thu được mẫu nào.
-    /// Caller (worker) MUST gọi [`VoiceRecord::cleanup`] sau upload, cả khi lỗi.
-    /// `Drop` xóa meter của recorder trên mọi đường về (Ok lẫn Err).
-    pub fn stop_and_encode(mut self) -> Result<VoiceRecord> {
+    /// Dừng thu âm, xả đuôi resampler và trả raw 16 kHz mono PCM ngay lập tức trên GUI thread
+    /// mà không encode ffmpeg/MP3.
+    pub fn stop_pcm(mut self) -> Result<RecordedPcm> {
         self.stop.store(true, Ordering::Relaxed);
         // Drop stream: callback mic dừng ngay, không cần join thread.
         drop(self._stream.take());
@@ -381,51 +379,80 @@ impl VoiceRecorder {
         if let (Ok(mut resamp), Ok(mut pcm)) = (self.resamp.lock(), self.pcm.lock()) {
             pcm.extend(resamp.flush());
         }
-        let samples_vec: Vec<f32> = self.pcm.lock().map(|b| b.clone()).unwrap_or_default();
-        if samples_vec.is_empty() {
+        let samples: Vec<f32> = self.pcm.lock().map(|b| b.clone()).unwrap_or_default();
+        if samples.is_empty() {
             anyhow::bail!("Chưa thu được âm thanh nào — hãy giữ micro và nói to hơn.");
         }
-        let duration_secs = (samples_vec.len() as u64).div_ceil(16000).max(1);
-        let tag = crate::login::unix_now();
-        let samples_n = samples_vec.len() as u64;
-        // Ưu tiên AAC/M4A đúng chuẩn Zalo; không có ffmpeg thì MP3 fallback.
-        // Encode vào thư mục riêng owner-only; M4A fail giữa chừng → dọn dir.
-        match encode_mono_aac_16k(&samples_vec, tag) {
-            Ok((path, dir)) => {
-                return Ok(VoiceRecord {
-                    path,
-                    mime: "audio/aac".into(),
-                    duration_secs,
-                    samples: samples_n,
-                    dir: Some(dir),
-                });
-            }
-            Err(_) => {
-                // fallback MP3 bên dưới (dir của lần M4A fail đã tự dọn).
-            }
-        }
-        let dir = voice_temp_dir(tag)?;
-        let mp3_bytes = encode_mono_mp3_16k(&samples_vec).inspect_err(|_| {
-            let _ = std::fs::remove_dir(&dir);
-        })?;
-        let path = dir.join(format!("ctdozlite_voice_{tag}.mp3"));
-        if let Err(e) = std::fs::write(&path, &mp3_bytes) {
-            let _ = std::fs::remove_dir(&dir);
-            anyhow::bail!("Không ghi được file thoại tạm ({e})");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(VoiceRecord {
-            path,
-            mime: "audio/mpeg".into(),
+        let duration_secs = (samples.len() as u64).div_ceil(16000).max(1);
+        Ok(RecordedPcm {
+            samples,
             duration_secs,
-            samples: samples_n,
-            dir: Some(dir),
         })
     }
+
+    /// Dừng thu, encode PCM → AAC (ffmpeg) hoặc MP3 fallback, ghi vào thư
+    /// mục tạm owner-only. Trả `Err` thân thiện khi chưa thu được mẫu nào.
+    /// Caller (worker) MUST gọi [`VoiceRecord::cleanup`] sau upload, cả khi lỗi.
+    /// `Drop` xóa meter của recorder trên mọi đường về (Ok lẫn Err).
+    pub fn stop_and_encode(self) -> Result<VoiceRecord> {
+        let pcm = self.stop_pcm()?;
+        encode_pcm_to_voice_record(&pcm.samples, pcm.duration_secs)
+    }
+}
+
+/// Raw 16 kHz mono float PCM captured by `VoiceRecorder::stop_pcm`.
+#[derive(Debug, Clone)]
+pub struct RecordedPcm {
+    pub samples: Vec<f32>,
+    pub duration_secs: u64,
+}
+
+/// Encode raw 16 kHz mono float PCM into an owner-only temp AAC (M4A) or MP3 [`VoiceRecord`].
+/// Intended to run on a background worker thread, keeping the GUI render loop unblocked.
+pub fn encode_pcm_to_voice_record(samples_vec: &[f32], duration_secs: u64) -> Result<VoiceRecord> {
+    if samples_vec.is_empty() {
+        anyhow::bail!("Chưa thu được âm thanh nào — hãy giữ micro và nói to hơn.");
+    }
+    let duration_secs = duration_secs.max(1);
+    let tag = crate::login::unix_now();
+    let samples_n = samples_vec.len() as u64;
+    // Ưu tiên AAC/M4A đúng chuẩn Zalo; không có ffmpeg thì MP3 fallback.
+    // Encode vào thư mục riêng owner-only; M4A fail giữa chừng → dọn dir.
+    match encode_mono_aac_16k(samples_vec, tag) {
+        Ok((path, dir)) => {
+            return Ok(VoiceRecord {
+                path,
+                mime: "audio/aac".into(),
+                duration_secs,
+                samples: samples_n,
+                dir: Some(dir),
+            });
+        }
+        Err(_) => {
+            // fallback MP3 bên dưới (dir của lần M4A fail đã tự dọn).
+        }
+    }
+    let dir = voice_temp_dir(tag)?;
+    let mp3_bytes = encode_mono_mp3_16k(samples_vec).inspect_err(|_| {
+        let _ = std::fs::remove_dir(&dir);
+    })?;
+    let path = dir.join(format!("ctdozlite_voice_{tag}.mp3"));
+    if let Err(e) = std::fs::write(&path, &mp3_bytes) {
+        let _ = std::fs::remove_dir(&dir);
+        anyhow::bail!("Không ghi được file thoại tạm ({e})");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(VoiceRecord {
+        path,
+        mime: "audio/mpeg".into(),
+        duration_secs,
+        samples: samples_n,
+        dir: Some(dir),
+    })
 }
 
 /// Message lỗi mic thân thiện, đặc biệt khi macOS từ chối quyền (không crash).

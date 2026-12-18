@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_SCHEDULE_HORIZON_SECS: i64 = 366 * 86_400;
 
-fn validate_deliver_at(deliver_at: i64, now_ts: i64) -> Result<()> {
+pub fn validate_deliver_at(deliver_at: i64, now_ts: i64) -> Result<()> {
     if deliver_at <= now_ts {
         anyhow::bail!("Thời điểm phát tin phải lớn hơn thời gian hiện tại");
     }
@@ -41,6 +41,24 @@ fn checked_future_offset(
         .ok_or_else(|| "Thời gian hẹn giờ không được vượt quá 366 ngày".to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSchedulePreset {
+    pub preset: SchedulePreset,
+    pub deliver_at: i64,
+    pub label_vi: &'static str,
+    pub label_en: &'static str,
+}
+
+impl ResolvedSchedulePreset {
+    pub fn label(&self, en: bool) -> &'static str {
+        if en {
+            self.label_en
+        } else {
+            self.label_vi
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
     In15Minutes,
@@ -60,7 +78,147 @@ impl SchedulePreset {
     }
 
     pub fn resolve_unix_ts(self, now_ts: i64) -> i64 {
-        compute_preset_timestamp(now_ts, self)
+        resolve_schedule_preset(now_ts, self).deliver_at
+    }
+}
+
+/// Resolve a quick preset into both its exact target unix timestamp and honest localized labels.
+pub fn resolve_schedule_preset_in_tz<Tz: TimeZone>(
+    now_ts: i64,
+    preset: SchedulePreset,
+    tz: &Tz,
+) -> ResolvedSchedulePreset {
+    match preset {
+        SchedulePreset::In15Minutes => ResolvedSchedulePreset {
+            preset,
+            deliver_at: now_ts + 15 * 60,
+            label_vi: "Sau 15 phút",
+            label_en: "In 15 min",
+        },
+        SchedulePreset::In1Hour => ResolvedSchedulePreset {
+            preset,
+            deliver_at: now_ts + 3600,
+            label_vi: "Sau 1 giờ",
+            label_en: "In 1 hour",
+        },
+        SchedulePreset::Today18h => {
+            if let Some(dt) = tz.timestamp_opt(now_ts, 0).single() {
+                let date = dt.date_naive();
+                if let Some(t18) = date.and_hms_opt(18, 0, 0) {
+                    if let Some(dt18) = tz.from_local_datetime(&t18).single() {
+                        if dt18.timestamp() > now_ts + 60 {
+                            return ResolvedSchedulePreset {
+                                preset,
+                                deliver_at: dt18.timestamp(),
+                                label_vi: "Chiều tối nay (18:00)",
+                                label_en: "Today (18:00)",
+                            };
+                        }
+                    }
+                }
+                if dt.hour() < 21 {
+                    if let Some(t21) = date.and_hms_opt(21, 0, 0) {
+                        if let Some(dt21) = tz.from_local_datetime(&t21).single() {
+                            if dt21.timestamp() > now_ts + 60 {
+                                return ResolvedSchedulePreset {
+                                    preset,
+                                    deliver_at: dt21.timestamp(),
+                                    label_vi: "Tối nay (21:00)",
+                                    label_en: "Tonight (21:00)",
+                                };
+                            }
+                        }
+                    }
+                }
+                if let Some(next_day) = date.succ_opt() {
+                    if let Some(t18) = next_day.and_hms_opt(18, 0, 0) {
+                        if let Some(dt18) = tz.from_local_datetime(&t18).single() {
+                            return ResolvedSchedulePreset {
+                                preset,
+                                deliver_at: dt18.timestamp(),
+                                label_vi: "Ngày mai (18:00)",
+                                label_en: "Tomorrow (18:00)",
+                            };
+                        }
+                    }
+                }
+            }
+            ResolvedSchedulePreset {
+                preset,
+                deliver_at: now_ts + 3 * 3600,
+                label_vi: "Sau 3 giờ",
+                label_en: "In 3 hours",
+            }
+        }
+        SchedulePreset::Tomorrow08h => {
+            if let Some(dt) = tz.timestamp_opt(now_ts, 0).single() {
+                let date = dt.date_naive();
+                if let Some(next_day) = date.succ_opt() {
+                    if let Some(t08) = next_day.and_hms_opt(8, 0, 0) {
+                        if let Some(dt08) = tz.from_local_datetime(&t08).single() {
+                            return ResolvedSchedulePreset {
+                                preset,
+                                deliver_at: dt08.timestamp(),
+                                label_vi: "Sáng mai (08:00)",
+                                label_en: "Tomorrow (08:00)",
+                            };
+                        }
+                    }
+                }
+            }
+            ResolvedSchedulePreset {
+                preset,
+                deliver_at: now_ts + 12 * 3600,
+                label_vi: "Sau 12 giờ",
+                label_en: "In 12 hours",
+            }
+        }
+    }
+}
+
+/// Resolve a quick preset in the local timezone.
+pub fn resolve_schedule_preset(now_ts: i64, preset: SchedulePreset) -> ResolvedSchedulePreset {
+    resolve_schedule_preset_in_tz(now_ts, preset, &Local)
+}
+
+/// Localized label for a persisted scheduled message status.
+pub fn schedule_status_label(status: &str, en: bool) -> &'static str {
+    match status {
+        "pending" => {
+            if en {
+                "Pending"
+            } else {
+                "Chờ gửi"
+            }
+        }
+        "sending" => {
+            if en {
+                "Sending"
+            } else {
+                "Đang gửi"
+            }
+        }
+        "failed" => {
+            if en {
+                "Failed"
+            } else {
+                "Lỗi"
+            }
+        }
+        "sent" => {
+            if en {
+                "Sent"
+            } else {
+                "Đã gửi"
+            }
+        }
+        _ => {
+            if en {
+                "Pending"
+            } else {
+                "Chờ gửi"
+            }
+        }
     }
 }
 

@@ -669,8 +669,10 @@ fn build_native_video_forward_params(
 }
 
 const STANDARD_PHOTO_MAX_SIDE: u32 = 1920;
-const STANDARD_PHOTO_JPEG_QUALITY: u8 = 85;
+const STANDARD_PHOTO_JPEG_QUALITY: u8 = 92;
+const STANDARD_FALLBACK_JPEG_QUALITY: u8 = 85;
 const STANDARD_JPEG_REENCODE_MIN_BYTES: u64 = 1_048_576;
+const STANDARD_LOSSLESS_KEEP_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const ZALO_PHOTO_MAX_BYTES: u64 = 25 * 1024 * 1024;
 const HD_FALLBACK_JPEG_QUALITY: u8 = 92;
 const IMAGE_DECODE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
@@ -787,7 +789,7 @@ fn fit_image_within_max_bytes(
     orig_w: u32,
     orig_h: u32,
 ) -> Option<(Vec<u8>, u32, u32, bool)> {
-    for q in [HD_FALLBACK_JPEG_QUALITY, STANDARD_PHOTO_JPEG_QUALITY] {
+    for q in [HD_FALLBACK_JPEG_QUALITY, STANDARD_FALLBACK_JPEG_QUALITY] {
         if let Some(bytes) = encode_jpeg_bytes(img, q) {
             if bytes.len() as u64 <= max_bytes {
                 return Some((bytes, orig_w, orig_h, true));
@@ -799,9 +801,9 @@ fn fit_image_within_max_bytes(
         if side >= longest {
             continue;
         }
-        let resized = img.resize(side, side, image::imageops::FilterType::Triangle);
+        let resized = img.resize(side, side, image::imageops::FilterType::Lanczos3);
         let (rw, rh) = (resized.width(), resized.height());
-        if let Some(bytes) = encode_jpeg_bytes(&resized, STANDARD_PHOTO_JPEG_QUALITY) {
+        if let Some(bytes) = encode_jpeg_bytes(&resized, STANDARD_FALLBACK_JPEG_QUALITY) {
             if bytes.len() as u64 <= max_bytes {
                 return Some((bytes, rw, rh, false));
             }
@@ -814,11 +816,12 @@ fn reencode_photo_for_server_compat(
     file_path: &std::path::Path,
     file_name: &str,
     is_hd: bool,
+    prefer_lossless_png: bool,
     max_bytes: u64,
 ) -> Option<PreparedImageUpload> {
     let img = decode_image_bounded(file_path)?;
     let (w, h) = (img.width(), img.height());
-    if is_hd || has_non_opaque_alpha(&img) {
+    if is_hd || prefer_lossless_png || has_non_opaque_alpha(&img) {
         if let Some(png) = encode_png_bytes(&img) {
             if png.len() as u64 <= max_bytes {
                 let size = png.len() as u64;
@@ -873,7 +876,7 @@ fn prepare_image_upload_with_cap(
 
     if is_original_hd {
         if ext == "bmp" {
-            return reencode_photo_for_server_compat(file_path, file_name, true, max_bytes)
+            return reencode_photo_for_server_compat(file_path, file_name, true, true, max_bytes)
                 .unwrap_or_else(original);
         }
         if orig_size <= max_bytes {
@@ -900,6 +903,20 @@ fn prepare_image_upload_with_cap(
     }
 
     let needs_resize = orig_w.max(orig_h) > STANDARD_PHOTO_MAX_SIDE;
+    let small_screen_budget =
+        !needs_resize && orig_size <= max_bytes.min(STANDARD_LOSSLESS_KEEP_MAX_BYTES);
+    if small_screen_budget && matches!(ext, "png" | "webp" | "jpg" | "jpeg") {
+        return original();
+    }
+    if !needs_resize && ext == "bmp" {
+        let bmp_png_cap = max_bytes.min(STANDARD_LOSSLESS_KEEP_MAX_BYTES);
+        if let Some(compat) =
+            reencode_photo_for_server_compat(file_path, file_name, false, true, bmp_png_cap)
+        {
+            return compat;
+        }
+    }
+
     let is_jpeg = matches!(ext, "jpg" | "jpeg");
     let should_inspect = needs_resize
         || ext == "bmp"
@@ -917,7 +934,7 @@ fn prepare_image_upload_with_cap(
         img.resize(
             STANDARD_PHOTO_MAX_SIDE,
             STANDARD_PHOTO_MAX_SIDE,
-            image::imageops::FilterType::Triangle,
+            image::imageops::FilterType::Lanczos3,
         )
     } else {
         img
@@ -1038,6 +1055,7 @@ fn build_photo_send_params(
     urls: PhotoSendUrls<'_>,
     layout: Option<&MediaGroupLayout>,
     imei: &str,
+    mention_info_json: Option<&str>,
 ) -> (serde_json::Map<String, Value>, bool) {
     let pid_val = photo_id
         .parse::<u64>()
@@ -1076,6 +1094,11 @@ fn build_photo_send_params(
     if is_group {
         send_obj.insert("grid".into(), json!(clean_target));
         send_obj.insert("visibility".into(), json!(0));
+        if !joined_album {
+            if let Some(info) = mention_info_json.filter(|s| !s.is_empty()) {
+                send_obj.insert("mentionInfo".into(), json!(info));
+            }
+        }
     } else {
         send_obj.insert("toid".into(), json!(clean_target));
     }
@@ -1262,6 +1285,33 @@ pub async fn send_attachment_in_layout_with_client_id(
     layout: Option<&MediaGroupLayout>,
     client_id_override: Option<u64>,
 ) -> Result<(Value, ChatMessage)> {
+    send_attachment_in_layout_with_client_id_and_mentions(
+        s,
+        to_id,
+        is_group,
+        file_path,
+        caption,
+        is_original_hd,
+        layout,
+        client_id_override,
+        &[],
+    )
+    .await
+}
+
+/// Upload and send one attachment with an explicit caller-provided `client_id` and group mentions.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_attachment_in_layout_with_client_id_and_mentions(
+    s: &Session,
+    to_id: &str,
+    is_group: bool,
+    file_path: &std::path::Path,
+    caption: &str,
+    is_original_hd: bool,
+    layout: Option<&MediaGroupLayout>,
+    client_id_override: Option<u64>,
+    mentions: &[crate::chat::MentionTarget],
+) -> Result<(Value, ChatMessage)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -1345,6 +1395,7 @@ pub async fn send_attachment_in_layout_with_client_id(
                 file_path,
                 &file_name,
                 is_original_hd,
+                true,
                 ZALO_PHOTO_MAX_BYTES,
             ) {
                 prepared = compat;
@@ -1379,7 +1430,12 @@ pub async fn send_attachment_in_layout_with_client_id(
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
             .filter(|&n| n > 0)
             .unwrap_or(prepared.total_size);
-        let effective_hd = is_original_hd && prepared.is_hd;
+        let small_lossless_preserved = prepared.width.max(prepared.height)
+            <= STANDARD_PHOTO_MAX_SIDE
+            && prepared.total_size <= STANDARD_LOSSLESS_KEEP_MAX_BYTES
+            && (matches!(prepared.source, PreparedImageSource::OriginalFile)
+                || prepared.mime == "image/png");
+        let effective_hd = (is_original_hd && prepared.is_hd) || small_lossless_preserved;
 
         let mut joined_album = false;
         let send_resp = if let Some(pid) = photo_id.filter(|_| !normal_url.is_empty()) {
@@ -1388,6 +1444,13 @@ pub async fn send_attachment_in_layout_with_client_id(
             } else {
                 "/api/message/photo_original/send"
             };
+            let wire_mentions = if is_group && layout.is_none() {
+                crate::chat::resolve_outgoing_mentions(caption, mentions)
+            } else {
+                Vec::new()
+            };
+            let mention_info_json = (!wire_mentions.is_empty())
+                .then(|| crate::chat::format_mention_info_json(&wire_mentions));
             let (send_obj, album_ok) = build_photo_send_params(
                 clean_target,
                 is_group,
@@ -1406,6 +1469,7 @@ pub async fn send_attachment_in_layout_with_client_id(
                 },
                 layout,
                 &s.imei,
+                mention_info_json.as_deref(),
             );
             joined_album = album_ok;
             let params = s.encoded_params(&Value::Object(send_obj))?;
@@ -1474,12 +1538,31 @@ pub async fn send_attachment_in_layout_with_client_id(
         let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
         let cache_dest =
             crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png"));
-        match &prepared.source {
+        let photos_dir = crate::storage_manager::ensure_media_category_dir(
+            s.login
+                .as_ref()
+                .map(|l| l.uin.as_str())
+                .unwrap_or_default(),
+            crate::storage_manager::MediaCategory::Photos,
+        );
+        let write_prepared_cache = |dest: std::path::PathBuf| match &prepared.source {
             PreparedImageSource::OriginalFile => {
-                let _ = std::fs::copy(file_path, cache_dest);
+                let _ = std::fs::copy(file_path, dest);
             }
             PreparedImageSource::EncodedBytes(bytes) => {
-                let _ = std::fs::write(cache_dest, bytes);
+                let _ = std::fs::write(dest, bytes);
+            }
+        };
+        write_prepared_cache(cache_dest);
+        for hd_url in [Some(final_url.as_str()), photo_original_url.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|u| is_authoritative_photo_url(u))
+        {
+            let hd_key = format!("hd_{}", crate::crypto::md5_hex(hd_url));
+            let hd_dest = photos_dir.join(format!("{hd_key}.png"));
+            if !hd_dest.exists() {
+                write_prepared_cache(hd_dest);
             }
         }
 
@@ -1508,7 +1591,7 @@ pub async fn send_attachment_in_layout_with_client_id(
                 format_file_size(uploaded_size)
             )
         };
-        let cm = ChatMessage {
+        let mut cm = ChatMessage {
             id: msg_id,
             client_message_id: client_id.to_string(),
             sender: "Tôi".into(),
@@ -1533,6 +1616,9 @@ pub async fn send_attachment_in_layout_with_client_id(
             local_path: Some(file_path.display().to_string()),
             ..Default::default()
         };
+        if is_group && !joined_album && !caption.trim().is_empty() && !mentions.is_empty() {
+            crate::chat::apply_mention_targets_to_message(&mut cm, mentions);
+        }
         return Ok((send_resp, cm));
     }
 
@@ -1977,6 +2063,58 @@ mod tests {
     }
 
     #[test]
+    fn prepare_image_upload_preserves_small_screenshots_losslessly_in_standard_mode() {
+        let small_png = unique_temp_path("small_table.png");
+        let img = image::RgbImage::from_fn(420, 140, |x, y| {
+            if (x % 12 < 2) || (y % 18 == 9 && x > 20 && x < 400) {
+                image::Rgb([220, 40, 40])
+            } else {
+                image::Rgb([248, 249, 252])
+            }
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .save_with_format(&small_png.0, image::ImageFormat::Png)
+            .expect("write small screenshot png");
+        let orig_size = std::fs::metadata(&small_png.0).expect("meta").len();
+
+        let std_small = prepare_image_upload_with_cap(
+            &small_png.0,
+            "small_table.png",
+            "png",
+            orig_size,
+            false,
+            ZALO_PHOTO_MAX_BYTES,
+        );
+        assert_eq!(std_small.source, PreparedImageSource::OriginalFile);
+        assert_eq!(std_small.mime, "image/png");
+        assert_eq!((std_small.width, std_small.height), (420, 140));
+
+        let small_bmp = unique_temp_path("small_snip.bmp");
+        let bmp = image::RgbImage::from_pixel(120, 60, image::Rgb([32, 96, 224]));
+        image::DynamicImage::ImageRgb8(bmp.clone())
+            .save_with_format(&small_bmp.0, image::ImageFormat::Bmp)
+            .expect("write small bmp");
+        let bmp_size = std::fs::metadata(&small_bmp.0).expect("bmp meta").len();
+        let std_bmp = prepare_image_upload_with_cap(
+            &small_bmp.0,
+            "small_snip.bmp",
+            "bmp",
+            bmp_size,
+            false,
+            ZALO_PHOTO_MAX_BYTES,
+        );
+        assert_eq!(std_bmp.mime, "image/png");
+        assert_eq!((std_bmp.width, std_bmp.height), (120, 60));
+        let PreparedImageSource::EncodedBytes(ref png_bytes) = std_bmp.source else {
+            panic!("expected lossless PNG conversion for small standard BMP");
+        };
+        let roundtrip = image::load_from_memory(png_bytes)
+            .expect("decode png")
+            .to_rgb8();
+        assert_eq!(roundtrip.get_pixel(10, 10), bmp.get_pixel(10, 10));
+    }
+
+    #[test]
     fn prepare_image_upload_preserves_gif_and_transparent_png_alpha() {
         let gif_tmp = unique_temp_path("anim.gif");
         let frame = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 60, 255]));
@@ -2041,8 +2179,13 @@ mod tests {
             urls,
             Some(&layout),
             "test-imei",
+            Some(r#"[{"pos":0,"len":4,"uid":"-1","type":1}]"#),
         );
         assert!(joined);
+        assert!(
+            !hd_params.contains_key("mentionInfo"),
+            "album photos must not carry per-photo mentionInfo"
+        );
         assert_eq!(hd_params.get("isHD"), Some(&json!(1)));
         assert_eq!(hd_params.get("hd"), Some(&json!(1)));
         assert_eq!(hd_params.get("isOriginal"), Some(&json!(1)));
@@ -2075,8 +2218,10 @@ mod tests {
             std_urls,
             None,
             "test-imei",
+            None,
         );
         assert!(!joined_std);
+        assert!(!std_params.contains_key("mentionInfo"));
         assert_eq!(std_params.get("isHD"), Some(&json!(0)));
         assert_eq!(std_params.get("hd"), Some(&json!(0)));
         assert_eq!(std_params.get("isOriginal"), Some(&json!(0)));
@@ -2146,5 +2291,56 @@ mod tests {
             "timeout wait took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn build_photo_send_params_includes_mention_info_for_single_group_photo() {
+        let urls = PhotoSendUrls {
+            normal_url: "https://f42.dlfl.vn/normal.jpg",
+            hd_url: "https://f42.dlfl.vn/hd.jpg",
+            ori_url: "https://f42.dlfl.vn/ori.jpg",
+            thumb_url: "https://f42.dlfl.vn/thumb.jpg",
+        };
+        let mention_json = r#"[{"pos":0,"len":16,"uid":"2001","type":0}]"#;
+        let (grp_params, joined) = build_photo_send_params(
+            "987654",
+            true,
+            "555003",
+            1700000000126,
+            "@Lê Nguyên Khang xem ảnh",
+            1280,
+            720,
+            120_000,
+            false,
+            urls,
+            None,
+            "test-imei",
+            Some(mention_json),
+        );
+        assert!(!joined);
+        assert_eq!(grp_params.get("mentionInfo"), Some(&json!(mention_json)));
+
+        let dm_urls = PhotoSendUrls {
+            normal_url: "https://f42.dlfl.vn/normal.jpg",
+            hd_url: "https://f42.dlfl.vn/hd.jpg",
+            ori_url: "https://f42.dlfl.vn/ori.jpg",
+            thumb_url: "https://f42.dlfl.vn/thumb.jpg",
+        };
+        let (dm_params, _) = build_photo_send_params(
+            "123456",
+            false,
+            "555004",
+            1700000000127,
+            "@An xem ảnh",
+            1280,
+            720,
+            120_000,
+            false,
+            dm_urls,
+            None,
+            "test-imei",
+            Some(mention_json),
+        );
+        assert!(!dm_params.contains_key("mentionInfo"));
     }
 }

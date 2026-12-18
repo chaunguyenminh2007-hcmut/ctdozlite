@@ -248,90 +248,31 @@ impl ZaloGuiApp {
                 });
             }
         }
-        // Extract participants for Zavi SFU group call multi-tile view (tile 0 = local user `(Bạn)`, followed by remote members)
-        let mut group_remotes: Vec<(String, Option<String>)> = Vec::new();
-        if call.is_group || self.sticker_textures.contains_key("call_remote_video_1") {
-            let self_disp = if self.user_name.trim().is_empty() {
-                crate::gui::theme::tr(en, "Tôi", "Me").to_string()
-            } else {
-                self.user_name.trim().to_string()
-            };
-            group_remotes.push((
-                format!("{self_disp} ({})", crate::gui::theme::tr(en, "Bạn", "You")),
-                self.user_avatar.clone(),
-            ));
-            let my_low = self.user_name.trim().to_lowercase();
-            let my_tokens: Vec<&str> = my_low.split_whitespace().collect();
-            let is_me = |cand: &str| -> bool {
-                let c_low = cand.trim().to_lowercase();
-                if c_low.is_empty() || my_low.is_empty() {
-                    return false;
-                }
-                c_low == my_low
-                    || (c_low.split_whitespace().count() >= 2
-                        && c_low.split_whitespace().all(|t| my_tokens.contains(&t)))
-            };
-            for part in call
-                .partner_name
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !is_me(part) {
-                    let p_low = part.to_lowercase();
-                    let matched_ava = self
-                        .threads
-                        .iter()
-                        .find(|t| !t.is_group && t.name.to_lowercase().contains(&p_low))
-                        .and_then(|t| t.avatar.clone());
-                    group_remotes.push((part.to_string(), matched_ava));
-                }
-            }
-            if group_remotes.len() < 3 {
-                if let Some(members) = self.group_members_map.get(&call.partner_id) {
-                    for m in members {
-                        if m.id != self.user_uin
-                            && !is_me(&m.name)
-                            && !group_remotes.iter().any(|(n, _)| n == &m.name)
-                        {
-                            group_remotes.push((m.name.clone(), m.avatar.clone()));
-                        }
-                    }
-                }
-            }
-            if group_remotes.len() < 3 {
-                if let Some(rest) = call_ava.as_deref().and_then(|s| s.strip_prefix("multi:")) {
-                    for (idx, seg) in rest.split(';').enumerate() {
-                        if idx == 0 && !seg.contains('|') {
-                            continue;
-                        }
-                        if let Some((m_name, m_url)) = seg.split_once('|') {
-                            let mn = m_name.trim();
-                            if !mn.is_empty()
-                                && !is_me(mn)
-                                && !group_remotes.iter().any(|(n, _)| n == mn)
-                            {
-                                let url_opt = if m_url.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(m_url.trim().to_string())
-                                };
-                                group_remotes.push((mn.to_string(), url_opt));
-                            }
-                        }
-                    }
-                }
-            }
-            while group_remotes.len() < 2 {
-                let n = group_remotes.len();
-                let label = if en {
-                    format!("Member {n}")
-                } else {
-                    format!("Thành viên {n}")
-                };
-                group_remotes.push((label, None));
-            }
-        }
+        // Resolve participants strictly from confirmed active & pending UIDs without splitting
+        // partner display names or inventing placeholder members.
+        let empty_members: Vec<crate::chat::SidebarMember> = Vec::new();
+        let group_members = self
+            .group_members_map
+            .get(&call.partner_id)
+            .unwrap_or(&empty_members);
+        let participant_roster = crate::gui::compose_state::resolve_group_call_participants(
+            call.is_group,
+            self.sticker_textures.contains_key("call_remote_video_1"),
+            &self.user_uin,
+            &self.user_name,
+            self.user_avatar.as_deref(),
+            crate::gui::theme::tr(en, "Tôi", "Me"),
+            crate::gui::theme::tr(en, "Bạn", "You"),
+            crate::gui::theme::tr(en, "Đang đổ chuông", "Ringing"),
+            &call.group_active_uids,
+            &call.group_pending_uids,
+            group_members,
+            &self.threads,
+        );
+        let group_remotes: Vec<(String, Option<String>)> = participant_roster
+            .iter()
+            .map(|p| (p.name.clone(), p.avatar.clone()))
+            .collect();
         let viewport_id = egui::ViewportId::from_hash_of("zalo_dedicated_call_window");
         let builder = egui::ViewportBuilder::default()
             .with_title(win_title)
@@ -918,9 +859,13 @@ impl ZaloGuiApp {
                                             cam_start_off: false,
                                         });
                                         let _ = tx.send(WorkerCmd::SendMessage {
+                                            account_uin: self.user_uin.clone(),
                                             to_id: call.partner_id.clone(),
                                             text: tpl,
+                                            mentions: Vec::new(),
                                             is_group: false,
+                                            op_id: 0,
+                                            draft_revision: None,
                                         });
                                     }
                                     self.show_toast(crate::gui::theme::tr(
@@ -1248,7 +1193,7 @@ impl ZaloGuiApp {
                                         end_r.center(),
                                         27.0,
                                         if end_resp.hovered() {
-                                            Color32::from_rgb(220, 38, 38)
+                                            Color32::from_rgb(185, 28, 28)
                                         } else {
                                             pal.danger
                                         },
@@ -1260,15 +1205,24 @@ impl ZaloGuiApp {
                                         21.0,
                                         Color32::WHITE,
                                     );
-                                    if end_resp
+                                    let end_lbl = crate::gui::theme::tr(
+                                        en,
+                                        "Kết thúc cuộc gọi",
+                                        "End call",
+                                    );
+                                    let end_resp = end_resp
                                         .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(crate::gui::theme::tr(
-                                            en,
-                                            "Kết thúc cuộc gọi",
-                                            "End call",
-                                        ))
-                                        .clicked()
-                                    {
+                                        .on_hover_text(end_lbl);
+                                    let (_, end_act) = crate::gui::theme::a11y_button(
+                                        ui,
+                                        end_resp,
+                                        end_lbl,
+                                        true,
+                                        pal,
+                                        Rounding::same(27.0),
+                                        true,
+                                    );
+                                    if end_act {
                                         hangup_clicked = true;
                                     }
 
@@ -1623,8 +1577,10 @@ impl ZaloGuiApp {
                     ui.add_space(4.0);
 
                     let q_fold = call.invite_search_query.trim().to_lowercase();
-                    let active_names: Vec<String> =
-                        group_remotes.iter().map(|(n, _)| n.clone()).collect();
+                    let active_or_pending_uids: HashSet<String> = participant_roster
+                        .iter()
+                        .map(|p| p.uid.clone())
+                        .collect();
                     let members_list = self
                         .group_members_map
                         .get(&call.partner_id)
@@ -1638,7 +1594,7 @@ impl ZaloGuiApp {
                             let mut any_shown = false;
                             for m in &members_list {
                                 if m.id == self.user_uin
-                                    || active_names.iter().any(|n| n == &m.name)
+                                    || active_or_pending_uids.contains(m.id.trim())
                                 {
                                     continue;
                                 }
@@ -1708,13 +1664,18 @@ impl ZaloGuiApp {
                 });
                 call.members_popover_open = popover_open;
                 if let Some((uid, uname)) = invited_member {
+                    if let Ok(uid_u32) = uid.trim().parse::<u32>() {
+                        if uid_u32 != 0
+                            && !call.group_active_uids.contains(&uid_u32)
+                            && !call.group_pending_uids.contains(&uid_u32)
+                        {
+                            call.group_pending_uids.push(uid_u32);
+                        }
+                    }
                     if let Some(tx) = WORKER_TX.get() {
                         let _ = tx.send(WorkerCmd::InviteGroupCallMembers {
                             user_ids: vec![uid],
                         });
-                    }
-                    if !call.partner_name.contains(&uname) {
-                        call.partner_name = format!("{}, {}", call.partner_name, uname);
                     }
                     self.show_toast(if en {
                         format!("Sent group call invite to {uname}")

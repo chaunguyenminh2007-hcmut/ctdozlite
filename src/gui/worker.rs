@@ -70,15 +70,23 @@ pub enum WorkerCmd {
         threads: Vec<(String, String, bool)>,
     },
     SendMessage {
+        account_uin: String,
         to_id: String,
         text: String,
+        mentions: Vec<crate::chat::MentionTarget>,
         is_group: bool,
+        op_id: u64,
+        draft_revision: Option<u64>,
     },
     SendQuote {
+        account_uin: String,
         to_id: String,
         text: String,
+        mentions: Vec<crate::chat::MentionTarget>,
         quoted: ChatMessage,
         is_group: bool,
+        op_id: u64,
+        draft_revision: Option<u64>,
     },
     Forward {
         target_id: String,
@@ -105,45 +113,86 @@ pub enum WorkerCmd {
     /// Sửa tin (WaveA3): recall tin cũ rồi gửi tin mới; worker báo
     /// `GuiEvent::MessageEdited` để GUI gắn cờ + lưu bản cũ.
     EditMessageCommit {
+        account_uin: String,
         to_id: String,
         is_group: bool,
         old_msg: ChatMessage,
         new_text: String,
+        op_id: u64,
+        draft_revision: Option<u64>,
     },
     SendSticker {
+        account_uin: String,
         to_id: String,
         sticker_id: u64,
         cate_id: u64,
         sticker_type: u32,
         is_group: bool,
+        op_id: u64,
     },
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
+        account_uin: String,
+        thread_id: String,
+        op_id: u64,
     },
     /// Decode previews for already-known paths (clipboard file list, drag-and-drop).
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
+        account_uin: String,
+        thread_id: String,
+        op_id: u64,
     },
     /// Upload and send queued files one after another. Still photos are moved together to
     /// the first photo's position (see `attachments::album_send_order`) so they form one
     /// album; everything else keeps its order. `caption` goes on the first photo, or, when
     /// the queue has no photo, is sent as a text message after the files.
     SendAttachments {
+        account_uin: String,
         to_id: String,
         is_group: bool,
         paths: Vec<std::path::PathBuf>,
         caption: String,
         hd: bool,
+        mentions: Vec<crate::chat::MentionTarget>,
+        op_id: u64,
+        draft_revision: Option<u64>,
     },
-    TriggerScreenshot,
+    /// Retry one failed attachment without duplicating already-sent siblings.
+    RetryAttachment {
+        account_uin: String,
+        to_id: String,
+        is_group: bool,
+        path: std::path::PathBuf,
+        caption: String,
+        hd: bool,
+        album_layout: Option<crate::chat::MediaGroupLayout>,
+        mentions: Vec<crate::chat::MentionTarget>,
+        op_id: u64,
+    },
+    TriggerScreenshot {
+        account_uin: String,
+        thread_id: String,
+        op_id: u64,
+    },
     SendVoice {
+        account_uin: String,
         to_id: String,
         is_group: bool,
         voice_path: std::path::PathBuf,
         voice_dir: Option<std::path::PathBuf>,
         mime: String,
         duration_secs: u64,
+        op_id: u64,
+    },
+    SendVoicePcm {
+        account_uin: String,
+        to_id: String,
+        is_group: bool,
+        samples: Vec<f32>,
+        duration_secs: u64,
+        op_id: u64,
     },
     SendTyping {
         thread_id: String,
@@ -152,6 +201,12 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+    },
+    FetchCrispUpscale {
+        sr_key: String,
+        src_key: String,
+        url: String,
+        scale: u32,
     },
     FetchZInstantCard {
         msg_id: String,
@@ -164,6 +219,7 @@ pub enum WorkerCmd {
         name: String,
     },
     SearchStickers {
+        request_id: u64,
         keyword: String,
     },
     SuggestComposerStickers {
@@ -183,6 +239,7 @@ pub enum WorkerCmd {
         generation: u64,
     },
     LookupPhone {
+        request_id: u64,
         phone: String,
     },
     StartCall {
@@ -226,6 +283,68 @@ pub enum WorkerCmd {
     PersistThreads {
         uin: String,
         threads: Vec<Thread>,
+    },
+    SaveDraft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+        updated_at: i64,
+    },
+    DeleteDraft {
+        uin: String,
+        thread_id: String,
+    },
+    RefreshDraftsAndReminders {
+        uin: String,
+    },
+    SaveMessageEdit {
+        uin: String,
+        old_msg_id: String,
+        thread_id: String,
+        old_text: String,
+        edited_at: i64,
+    },
+    LoadMessageEdits {
+        uin: String,
+        msg_id: String,
+    },
+    MarkOutgoingRecalled {
+        uin: String,
+        thread_id: String,
+        msg_id: String,
+        ts: i64,
+    },
+    MarkThreadRead {
+        uin: String,
+        thread_id: String,
+        msg_id: String,
+    },
+    DeleteLocalThread {
+        uin: String,
+        thread_id: String,
+    },
+    SaveGroupNote {
+        uin: String,
+        thread_id: String,
+        draft: String,
+        updated_at: i64,
+        en: bool,
+    },
+    AddGroupWatch {
+        uin: String,
+        thread_id: String,
+        keyword: String,
+        en: bool,
+    },
+    RemoveGroupWatch {
+        uin: String,
+        thread_id: String,
+        keyword: String,
+    },
+    LoadThreadVanish {
+        uin: String,
+        thread_id: String,
     },
     SyncSavedItems {
         uin: String,
@@ -375,6 +494,9 @@ pub enum WorkerCmd {
         last_msg_id: String,
     },
     SwitchAccount {
+        target_uin: String,
+    },
+    DeleteSavedAccount {
         target_uin: String,
     },
     DownloadVideoForPlayback {
@@ -1086,10 +1208,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 item.id,
                                             );
                                             let _ = gui_tx_sched.send(GuiEvent::MessageSent {
+                                                account_uin: cur_uin.clone(),
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: item.thread_id.clone(),
                                                 text: item.text.clone(),
+                                                mentions: Vec::new(),
                                                 msg_id,
+                                                op_id: 0,
+                                                draft_revision: None,
                                             });
                                         }
                                     }
@@ -1325,11 +1451,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .find(|t| t.id == o.thread_id)
                                                         .map(|t| t.is_group)
                                                         .unwrap_or(false);
-                                                    // Drain outbox qua SendMessage có sẵn.
                                                     let _ = wtx.send(WorkerCmd::SendMessage {
+                                                        account_uin: login_uin.clone(),
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
+                                                        mentions: Vec::new(),
                                                         is_group,
+                                                        op_id: 0,
+                                                        draft_revision: None,
                                                     });
                                                 }
                                             }
@@ -1563,7 +1692,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 if let Some(li) = s_snap.login.as_ref() {
                                                     if !li.send2me_id.is_empty() {
                                                         ws_threads.push(Thread {
-                                                            presentation: Default::default(),
+                                                            presentation: crate::chat::SidebarPresentation {
+                                                                is_cloud: true,
+                                                                pinned: true,
+                                                                is_oa: Some(false),
+                                                                ..Default::default()
+                                                            },
                                                             unread: Default::default(),
                                                             id: li.send2me_id.clone(),
                                                             name: "Cloud của tôi (Lưu trữ)"
@@ -1822,6 +1956,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 let history_sync = HistorySyncState::new();
+                let store_write_tx = spawn_store_writer_actor(
+                    gui_tx.clone(),
+                    egui_ctx.clone(),
+                    std::sync::Arc::clone(&history_sync.wipe_gate),
+                    std::sync::Arc::clone(&history_sync.wipe_gen),
+                );
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         WorkerCmd::ReadNotificationAuthorization { request_id }
@@ -1849,18 +1989,144 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             if uin.is_empty() || uin != crate::account_manager::active_uin() {
                                 continue;
                             }
-                            let db_path = crate::store::db_path_for_account(&uin);
-                            tokio::task::spawn_blocking(move || {
-                                if uin != crate::account_manager::active_uin() {
-                                    return;
-                                }
-                                if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
-                                    let _ = crate::store::persist_threads(
-                                        &mut store,
-                                        &threads_snapshot,
-                                    );
-                                }
-                                crate::chat::save_threads_cache_for(&uin, &threads_snapshot);
+                            let _ = store_write_tx.send(StoreWriteOp::PersistThreads {
+                                uin,
+                                threads: threads_snapshot,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::SaveDraft {
+                            uin,
+                            thread_id,
+                            text,
+                            reply_ref,
+                            updated_at,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::SaveDraft {
+                                uin,
+                                thread_id,
+                                text,
+                                reply_ref,
+                                updated_at,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::DeleteDraft { uin, thread_id } => {
+                            let _ = store_write_tx.send(StoreWriteOp::DeleteDraft {
+                                uin,
+                                thread_id,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::RefreshDraftsAndReminders { uin } => {
+                            let _ = store_write_tx.send(StoreWriteOp::RefreshDraftsAndReminders {
+                                uin,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::SaveMessageEdit {
+                            uin,
+                            old_msg_id,
+                            thread_id,
+                            old_text,
+                            edited_at,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::SaveMessageEdit {
+                                uin,
+                                old_msg_id,
+                                thread_id,
+                                old_text,
+                                edited_at,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::LoadMessageEdits { uin, msg_id } => {
+                            let _ = store_write_tx.send(StoreWriteOp::LoadMessageEdits {
+                                uin,
+                                msg_id,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::MarkOutgoingRecalled {
+                            uin,
+                            thread_id,
+                            msg_id,
+                            ts,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::MarkOutgoingRecalled {
+                                uin,
+                                thread_id,
+                                msg_id,
+                                ts,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::MarkThreadRead {
+                            uin,
+                            thread_id,
+                            msg_id,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::MarkThreadRead {
+                                uin,
+                                thread_id,
+                                msg_id,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::DeleteLocalThread { uin, thread_id } => {
+                            let _ = store_write_tx.send(StoreWriteOp::DeleteLocalThread {
+                                uin,
+                                thread_id,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::SaveGroupNote {
+                            uin,
+                            thread_id,
+                            draft,
+                            updated_at,
+                            en,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::SaveGroupNote {
+                                uin,
+                                thread_id,
+                                draft,
+                                updated_at,
+                                en,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::AddGroupWatch {
+                            uin,
+                            thread_id,
+                            keyword,
+                            en,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::AddGroupWatch {
+                                uin,
+                                thread_id,
+                                keyword,
+                                en,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::RemoveGroupWatch {
+                            uin,
+                            thread_id,
+                            keyword,
+                        } => {
+                            let _ = store_write_tx.send(StoreWriteOp::RemoveGroupWatch {
+                                uin,
+                                thread_id,
+                                keyword,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            });
+                        }
+                        WorkerCmd::LoadThreadVanish { uin, thread_id } => {
+                            let _ = store_write_tx.send(StoreWriteOp::LoadThreadVanish {
+                                uin,
+                                thread_id,
+                                wipe_gen: history_sync.wipe_gen.load(std::sync::atomic::Ordering::SeqCst),
                             });
                         }
                         WorkerCmd::SyncSavedItems {
@@ -1971,6 +2237,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     notify_auto_sent,
                                     toast: outcome.toast,
                                     clear_composer: outcome.clear_composer,
+                                    mutation_succeeded: outcome.mutation_succeeded,
+                                    error: outcome.error,
                                     send_now: outcome.send_now,
                                 });
                                 ctx_clone.request_repaint();
@@ -2071,6 +2339,60 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             )
                             .await;
                         }
+                        WorkerCmd::DeleteSavedAccount { target_uin } => {
+                            let active_uin_now = crate::account_manager::active_uin();
+                            let deleting_active =
+                                !active_uin_now.is_empty() && active_uin_now == target_uin;
+                            if deleting_active {
+                                history_sync
+                                    .wipe_gen
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let deleting_active_now = deleting_active;
+                            let wipe_gate_clone = std::sync::Arc::clone(&history_sync.wipe_gate);
+                            let uin_for_delete = target_uin.clone();
+                            let active_for_list = active_uin_now.clone();
+                            let delete_res = tokio::task::spawn_blocking(move || {
+                                let _wipe_lock =
+                                    wipe_gate_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                let res =
+                                    crate::account_manager::delete_saved_account(&uin_for_delete);
+                                let next_active = if res.is_ok() && deleting_active_now {
+                                    ""
+                                } else {
+                                    active_for_list.as_str()
+                                };
+                                let accounts = crate::account_manager::list_saved_accounts(next_active);
+                                (res, accounts)
+                            })
+                            .await;
+                            let (error, accounts, deleted) = match delete_res {
+                                Ok((Ok(()), accounts)) => (None, accounts, true),
+                                Ok((Err(e), accounts)) => (Some(e.to_string()), accounts, false),
+                                Err(e) => (
+                                    Some(format!("Delete task failed: {e}")),
+                                    crate::account_manager::list_saved_accounts(&active_uin_now),
+                                    false,
+                                ),
+                            };
+                            if deleted && deleting_active {
+                                reset_worker_session_state(
+                                    &session,
+                                    &poll_state,
+                                    &ctrl_poll_state,
+                                )
+                                .await;
+                                crate::account_manager::set_active_uin("");
+                                let _ = gui_tx.send(GuiEvent::LoggedOut);
+                            }
+                            let _ = gui_tx.send(GuiEvent::SavedAccountDeleted {
+                                uin: target_uin,
+                                error,
+                                accounts,
+                                signed_out_active: deleted && deleting_active,
+                            });
+                            egui_ctx.request_repaint();
+                        }
                         WorkerCmd::SwitchAccount { target_uin } => {
                             // A login left pending by "add account" must not sign in
                             // after the user went back to an existing account.
@@ -2096,6 +2418,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let mut s = session.lock().await;
                                 if s.load_from_file("session.json").is_ok() {
                                     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                                    let send2me_id = s.login.as_ref().map(|l| l.send2me_id.clone()).unwrap_or_default();
                                     let name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_default();
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     crate::account_manager::set_active_uin(&uin);
@@ -2104,8 +2427,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if let Ok(store) = crate::store::MessageStore::open(&db_path) {
                                         let _ = store.hydrate_threads(&mut threads, 50);
                                     }
-                                    // An in-flight poll holds `poll_state` across a request;
-                                    // release the session first so it cannot stall behind us.
+                                    crate::chat::migrate_legacy_cloud_thread(&mut threads, &send2me_id);
                                     drop(s);
                                     bump_poll_reset_epoch();
                                     *poll_state.lock().await =
@@ -2114,6 +2436,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     crate::background_accounts::request_reconcile();
                                     let _ = gui_tx.send(GuiEvent::AccountSwitched {
                                         uin,
+                                        send2me_id,
                                         name,
                                         avatar: ava,
                                         threads,
@@ -2635,10 +2958,16 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             .as_ref()
                                                             .map(|l| l.avatar.clone())
                                                             .filter(|a| !a.is_empty());
+                                                        let u_s2m = s
+                                                            .login
+                                                            .as_ref()
+                                                            .map(|l| l.send2me_id.clone())
+                                                            .unwrap_or_default();
                                                         let _ = gui_tx_clone.send(
                                                             GuiEvent::LoginSuccess {
                                                                 name: dname,
                                                                 uin: uin.clone(),
+                                                                send2me_id: u_s2m,
                                                                 avatar: u_ava,
                                                             },
                                                         );
@@ -2875,9 +3204,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             .as_ref()
                                             .map(|l| l.avatar.clone())
                                             .filter(|a| !a.is_empty());
+                                        let u_s2m = s
+                                            .login
+                                            .as_ref()
+                                            .map(|l| l.send2me_id.clone())
+                                            .unwrap_or_default();
                                         let _ = gui_tx_clone.send(GuiEvent::LoginSuccess {
                                             name,
                                             uin: uid,
+                                            send2me_id: u_s2m,
                                             avatar: u_ava,
                                         });
                                     }
@@ -3063,9 +3398,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             );
                         }
                         WorkerCmd::SendMessage {
+                            account_uin,
                             to_id,
                             text,
+                            mentions,
                             is_group,
+                            op_id,
+                            draft_revision,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -3073,6 +3412,23 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
+                                if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                    let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                        account_uin,
+                                        thread_id: to_id,
+                                        client_message_id: Some(client_id.to_string()),
+                                        op_id,
+                                        draft_revision,
+                                        text: text.clone(),
+                                        error: err_s,
+                                        retry: Some(super::compose_state::FailedRetryPayload::Text {
+                                            text,
+                                            mentions,
+                                        }),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 if let Some(found_url) = crate::chat::extract_first_url(&text) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
@@ -3085,8 +3441,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         });
                                     let _ =
                                         gui_tx_clone.send(GuiEvent::LinkPreviewReady(meta.clone()));
-                                    match crate::chat::send_link_message_with_client_id(
-                                        &s, &to_id, &text, &meta, is_group, client_id)
+                                    match crate::chat::send_link_message_with_mentions_client_id(
+                                        &s,
+                                        &to_id,
+                                        &text,
+                                        &meta,
+                                        is_group,
+                                        client_id,
+                                        if is_group { &mentions } else { &[] },
+                                    )
                                     .await
                                     {
                                         Ok(resp) => {
@@ -3097,7 +3460,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             } else {
                                                 msg_id
                                             };
-                                            let msg = ChatMessage {
+                                            let mut msg = ChatMessage {
                                                 id: final_id,
                                                 client_message_id: client_id.to_string(),
                                                 sender: "Tôi".into(),
@@ -3129,9 +3492,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 },
                                                 ..Default::default()
                                             };
+                                            if is_group && !mentions.is_empty() {
+                                                crate::chat::apply_mention_targets_to_message(
+                                                    &mut msg, &mentions,
+                                                );
+                                            }
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                                                account_uin,
                                                 thread_id: to_id,
                                                 msg,
+                                                op_id,
+                                                draft_revision,
                                             });
                                             ctx_clone.request_repaint();
                                             return;
@@ -3140,10 +3511,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_link", &err_s);
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                account_uin,
                                                 thread_id: to_id,
-                                                client_message_id: None,
-                                                text,
+                                                client_message_id: Some(client_id.to_string()),
+                                                op_id,
+                                                draft_revision,
+                                                text: text.clone(),
                                                 error: err_s,
+                                                retry: Some(super::compose_state::FailedRetryPayload::Text {
+                                                    text,
+                                                    mentions,
+                                                }),
                                             });
                                             ctx_clone.request_repaint();
                                             return;
@@ -3152,18 +3530,30 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
 
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &to_id, &text, client_id).await
+                                    crate::chat::send_group_message_with_mentions_client_id(
+                                        &s, &to_id, &text, client_id, &mentions,
+                                    )
+                                    .await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &to_id, &text, client_id).await
                                 };
                                 match res {
                                     Ok(resp) => {
                                         let msg_id = extract_msg_id(&resp);
+                                        let out_mentions = if is_group && !mentions.is_empty() {
+                                            crate::chat::resolve_outgoing_mentions(&text, &mentions)
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                            account_uin,
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
                                             text,
+                                            mentions: out_mentions,
                                             msg_id,
+                                            op_id,
+                                            draft_revision,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -3171,10 +3561,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_message", &err_s);
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
                                             thread_id: to_id,
-                                            client_message_id: None,
-                                            text,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision,
+                                            text: text.clone(),
                                             error: err_s.clone(),
+                                            retry: Some(super::compose_state::FailedRetryPayload::Text {
+                                                text,
+                                                mentions,
+                                            }),
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -3211,10 +3608,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::SendQuote {
+                            account_uin,
                             to_id,
                             text,
+                            mentions,
                             quoted,
                             is_group,
+                            op_id,
+                            draft_revision,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -3222,27 +3623,69 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
-                                match crate::chat::send_quote_message_with_client_id(
-                                    &s, &to_id, &text, &quoted, is_group, client_id)
+                                if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                    let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                        account_uin,
+                                        thread_id: to_id,
+                                        client_message_id: Some(client_id.to_string()),
+                                        op_id,
+                                        draft_revision,
+                                        text: text.clone(),
+                                        error: err_s,
+                                        retry: Some(super::compose_state::FailedRetryPayload::Quote {
+                                            text,
+                                            quoted,
+                                            mentions,
+                                        }),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
+                                match crate::chat::send_quote_message_with_mentions_client_id(
+                                    &s,
+                                    &to_id,
+                                    &text,
+                                    &quoted,
+                                    is_group,
+                                    client_id,
+                                    if is_group { &mentions } else { &[] },
+                                )
                                 .await
                                 {
                                     Ok(resp) => {
+                                        let out_mentions = if is_group && !mentions.is_empty() {
+                                            crate::chat::resolve_outgoing_mentions(&text, &mentions)
+                                        } else {
+                                            Vec::new()
+                                        };
                                         let _ = gui_tx_clone.send(GuiEvent::QuoteSent {
+                                            account_uin,
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
                                             text,
+                                            mentions: out_mentions,
                                             msg_id: extract_msg_id(&resp),
                                             quoted,
+                                            op_id,
+                                            draft_revision,
                                         });
                                     }
                                     Err(e) => {
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_quote", &err_s);
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
                                             thread_id: to_id,
-                                            client_message_id: None,
-                                            text,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision,
+                                            text: text.clone(),
                                             error: err_s,
+                                            retry: Some(super::compose_state::FailedRetryPayload::Quote {
+                                                text,
+                                                quoted,
+                                                mentions,
+                                            }),
                                         });
                                     }
                                 }
@@ -3269,15 +3712,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .await;
                                 match res {
                                     Ok(resp) if resp_error_code(&resp).is_none() => {
+                                        let fwd_uin = s
+                                            .login
+                                            .as_ref()
+                                            .map(|l| l.uin.clone())
+                                            .unwrap_or_default();
                                         let msg_id = extract_msg_id(&resp);
                                         if let Some(sid) = msg.sticker_id.filter(|v| *v > 0) {
                                             let _ = gui_tx_clone.send(GuiEvent::StickerSent {
+                                                account_uin: fwd_uin,
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: target_id.clone(),
                                                 msg_id,
                                                 sticker_id: sid,
                                                 cate_id: msg.sticker_cate_id.unwrap_or(0),
                                                 sticker_type: msg.sticker_type.unwrap_or(7),
+                                                op_id: 0,
                                             });
                                         } else if msg.link_url.is_some() {
                                             let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
@@ -3305,8 +3755,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 ..Default::default()
                                             };
                                             let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                                                account_uin: fwd_uin,
                                                 thread_id: target_id.clone(),
                                                 msg: out_msg,
+                                                op_id: 0,
+                                                draft_revision: None,
                                             });
                                         } else {
                                             let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
@@ -3315,10 +3768,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &msg.text
                                             };
                                             let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                                account_uin: fwd_uin,
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: target_id.clone(),
                                                 text: clean_text.to_string(),
+                                                mentions: Vec::new(),
                                                 msg_id,
+                                                op_id: 0,
+                                                draft_revision: None,
                                             });
                                         }
                                         let _ = gui_tx_clone.send(GuiEvent::ForwardFinished {
@@ -3506,19 +3963,38 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::EditMessageCommit {
+                            account_uin,
                             to_id,
                             is_group,
                             old_msg,
                             new_text,
+                            op_id,
+                            draft_revision,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
+                                if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                    let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                        account_uin,
+                                        thread_id: to_id,
+                                        client_message_id: Some(format!("edit_{op_id}")),
+                                        op_id,
+                                        draft_revision,
+                                        text: new_text.clone(),
+                                        error: err_s,
+                                        retry: Some(super::compose_state::FailedRetryPayload::EditCommit {
+                                            old_msg,
+                                            new_text,
+                                        }),
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 let old_id = old_msg.id.clone();
                                 let old_text = old_msg.text.clone();
-                                // 1. Recall tin cũ (local-only thì bỏ qua gọi mạng).
                                 let local_only = old_id.is_empty()
                                     || old_id.starts_with("out_")
                                     || old_id.starts_with("local_");
@@ -3548,12 +4024,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             msg_id
                                         };
                                         let _ = gui_tx_clone.send(GuiEvent::MessageEdited {
+                                            account_uin,
                                             thread_id: to_id,
                                             old_msg_id: old_id,
                                             old_text,
                                             new_text,
                                             new_msg_id: final_id,
                                             new_ts: (crate::login::unix_now() * 1000) as i64,
+                                            op_id,
+                                            draft_revision,
                                         });
                                     }
                                     Ok(resp) => {
@@ -3562,26 +4041,49 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             resp_error_code(&resp).unwrap_or(0)
                                         );
                                         crate::logger::log_error("gui::edit", &err_s);
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {err_s}"
-                                        )));
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
+                                            thread_id: to_id,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision,
+                                            text: new_text.clone(),
+                                            error: format!("Sửa tin nhắn thất bại: {err_s}"),
+                                            retry: Some(super::compose_state::FailedRetryPayload::EditCommit {
+                                                old_msg,
+                                                new_text,
+                                            }),
+                                        });
                                     }
                                     Err(e) => {
-                                        crate::logger::log_error("gui::edit", &e.to_string());
-                                        let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
-                                            "Sửa tin nhắn thất bại: {e}"
-                                        )));
+                                        let err_s = e.to_string();
+                                        crate::logger::log_error("gui::edit", &err_s);
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
+                                            thread_id: to_id,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision,
+                                            text: new_text.clone(),
+                                            error: format!("Sửa tin nhắn thất bại: {err_s}"),
+                                            retry: Some(super::compose_state::FailedRetryPayload::EditCommit {
+                                                old_msg,
+                                                new_text,
+                                            }),
+                                        });
                                     }
                                 }
                                 ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SendSticker {
+                            account_uin,
                             to_id,
                             sticker_id,
                             cate_id,
                             sticker_type,
                             is_group,
+                            op_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -3617,6 +4119,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                         let s = session_clone.lock().await.clone();
                                         let client_id = crate::chat::next_client_message_id();
+                                        if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                account_uin,
+                                                thread_id: to_id,
+                                                client_message_id: Some(client_id.to_string()),
+                                                op_id,
+                                                draft_revision: None,
+                                                text: "[Nhãn dán]".into(),
+                                                error: err_s,
+                                                retry: None,
+                                            });
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
                                         let ami_tag = format!("#ami_fat_cat_{idx:02}");
                                         match crate::chat::send_attachment(
                                             &s, &to_id, is_group, &gif_path, &ami_tag,
@@ -3625,12 +4141,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         {
                                             Ok((_resp, cm)) => {
                                                 let _ = gui_tx_clone.send(GuiEvent::StickerSent {
+                                                    account_uin,
                                                     client_message_id: cm.client_message_id,
                                                     thread_id: to_id,
                                                     msg_id: cm.id,
                                                     sticker_id,
                                                     cate_id,
                                                     sticker_type,
+                                                    op_id,
                                                 });
                                             }
                                             Err(e) => {
@@ -3639,13 +4157,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     "gui::send_ami_sticker",
                                                     &err_s,
                                                 );
-                                                let _ = gui_tx_clone.send(GuiEvent::StickerSent {
-                                                    client_message_id: client_id.to_string(),
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    account_uin,
                                                     thread_id: to_id,
-                                                    msg_id: format!("out_{client_id}"),
-                                                    sticker_id,
-                                                    cate_id,
-                                                    sticker_type,
+                                                    client_message_id: Some(client_id.to_string()),
+                                                    op_id,
+                                                    draft_revision: None,
+                                                    text: "[Nhãn dán]".into(),
+                                                    error: err_s,
+                                                    retry: None,
                                                 });
                                             }
                                         }
@@ -3657,6 +4177,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
+                                if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                    let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                        account_uin,
+                                        thread_id: to_id,
+                                        client_message_id: Some(client_id.to_string()),
+                                        op_id,
+                                        draft_revision: None,
+                                        text: "[Nhãn dán]".into(),
+                                        error: err_s,
+                                        retry: None,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 let res = crate::chat::send_sticker_with_client_id(
                                     &s,
                                     &to_id,
@@ -3677,12 +4211,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             })
                                             .unwrap_or_default();
                                         let _ = gui_tx_clone.send(GuiEvent::StickerSent {
+                                            account_uin,
                                             client_message_id: client_id.to_string(),
                                             thread_id: to_id,
                                             msg_id,
                                             sticker_id,
                                             cate_id,
                                             sticker_type,
+                                            op_id,
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -3690,10 +4226,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let err_s = e.to_string();
                                         crate::logger::log_error("gui::send_sticker", &err_s);
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
                                             thread_id: to_id,
-                                            client_message_id: None,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision: None,
                                             text: String::new(),
                                             error: err_s.clone(),
+                                            retry: None,
                                         });
                                         if crate::session::SessionStatus::from_error(&e)
                                             == crate::session::SessionStatus::Expired
@@ -3768,11 +4308,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::FetchStickerImage { key, url } => {
-                            let session_clone = session.clone();
-                            let gui_tx_clone = gui_tx.clone();
-                            let ctx_clone = egui_ctx.clone();
-                            let decode_sem = media_decode_sem.clone();
-                            let fetch_sem = media_fetch_sem.clone();
                             if key.starts_with("stk_99901_") {
                                 if let Some(sid) = key
                                     .strip_prefix("stk_99901_")
@@ -3800,229 +4335,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                             }
-                            tokio::spawn(async move {
-                                let cache_dir = if key.starts_with("hd_") {
-                                    crate::storage_manager::ensure_media_category_dir(
-                                        &crate::account_manager::active_uin(),
-                                        crate::storage_manager::MediaCategory::Photos,
-                                    )
-                                } else {
-                                    crate::account_manager::ensure_media_cache_dir()
-                                };
-                                let cache_path = cache_dir.join(format!("{key}.png"));
-
-                                let (bytes_opt, from_network, permanent_fail, decode_hint) =
-                                    if let Ok(disk_bytes) = std::fs::read(&cache_path) {
-                                        (Some(disk_bytes), false, false, url.clone())
-                                    } else if !url.starts_with("http://")
-                                        && !url.starts_with("https://")
-                                    {
-                                        let file_path = url.strip_prefix("local://").unwrap_or(&url);
-                                        (std::fs::read(file_path).ok(), false, false, url.clone())
-                                    } else {
-                                        let fetch_url = crate::store::jxl_to_jpg_url(&url);
-                                        if !crate::chat::is_safe_external_url(&fetch_url) {
-                                            let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                                key,
-                                                permanent: true,
-                                            });
-                                            ctx_clone.request_repaint();
-                                            return;
-                                        }
-                                        let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
-                                            return;
-                                        };
-                                        let client = { session_clone.lock().await.http.clone() };
-                                        let photo_preview = key.starts_with("thumb_");
-                                        let log_response = |status: reqwest::StatusCode| {
-                                            if photo_preview {
-                                                crate::logger::log_sync(&format!(
-                                                    "image preview request failed: HTTP {}",
-                                                    status.as_u16()
-                                                ));
-                                            }
-                                        };
-                                        let mut permanent = false;
-                                        let mut hint = fetch_url.clone();
-                                        let mut body: Option<Vec<u8>> = match client
-                                            .get(&fetch_url)
-                                            .timeout(std::time::Duration::from_secs(12))
-                                            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                            .header("Referer", "https://chat.zalo.me/")
-                                            .send()
-                                            .await
-                                        {
-                                            Ok(resp) if resp.status().is_success() => {
-                                                crate::media_resources::read_bounded_response(
-                                                    resp,
-                                                    crate::media_resources::PREVIEW_LIMIT,
-                                                )
-                                                .await
-                                                .ok()
-                                            }
-                                            Ok(resp) => {
-                                                log_response(resp.status());
-                                                if matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                    permanent = true;
-                                                }
-                                                None
-                                            }
-                                            Err(err) => {
-                                                if photo_preview {
-                                                    crate::logger::log_sync(if err.is_timeout() {
-                                                        "image preview request timed out"
-                                                    } else {
-                                                        "image preview request failed before HTTP response"
-                                                    });
-                                                }
-                                                None
-                                            }
-                                        };
-                                        if body.is_none()
-                                            && fetch_url != url
-                                            && crate::chat::is_safe_external_url(&url)
-                                        {
-                                            hint = url.clone();
-                                            body = match client
-                                                .get(&url)
-                                                .timeout(std::time::Duration::from_secs(12))
-                                                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                                                .header("Referer", "https://chat.zalo.me/")
-                                                .send()
-                                                .await
-                                            {
-                                                Ok(resp) if resp.status().is_success() => {
-                                                    permanent = false;
-                                                    crate::media_resources::read_bounded_response(
-                                                        resp,
-                                                        crate::media_resources::PREVIEW_LIMIT,
-                                                    )
-                                                    .await
-                                                    .ok()
-                                                }
-                                                Ok(resp) => {
-                                                    log_response(resp.status());
-                                                    if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
-                                                        permanent = false;
-                                                    }
-                                                    None
-                                                }
-                                                Err(_) => {
-                                                    permanent = false;
-                                                    None
-                                                }
-                                            };
-                                        }
-                                        (body, true, permanent, hint)
-                                    };
-                                let Some(bytes) = bytes_opt else {
-                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                        key,
-                                        permanent: permanent_fail,
-                                    });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                };
-
-                                let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
-                                    return;
-                                };
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _permit_guard = _decode_permit;
-                                    let is_svg = bytes.len() >= 5
-                                        && (bytes.starts_with(b"<svg")
-                                            || bytes.starts_with(b"<?xml")
-                                            || bytes.windows(5).any(|w| w == b"<svg "));
-                                    if is_svg {
-                                        // SVG không decode được bằng image crate: fail vĩnh viễn,
-                                        // không xoá cache, bubble hiển thị link fallback (#5508).
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                            key,
-                                            permanent: true,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    }
-                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint);
-                                    let Some((mut dyn_img, transcoded_png)) = decoded else {
-                                        if key.starts_with("thumb_") {
-                                            crate::logger::log_sync("image preview decode failed");
-                                        }
-                                        if !from_network {
-                                            // Corrupt cache entry: drop it so the next request refetches.
-                                            let _ = std::fs::remove_file(&cache_path);
-                                        }
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
-                                            key,
-                                            permanent: false,
-                                        });
-                                        ctx_clone.request_repaint();
-                                        return;
-                                    };
-                                    if from_network {
-                                        let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
-                                        let _ = std::fs::write(&cache_path, to_cache);
-                                    }
-                                    let max_dim = target_decode_max_dim(&key);
-                                    if !key.starts_with("ava_")
-                                        && (dyn_img.width() > max_dim || dyn_img.height() > max_dim)
-                                    {
-                                        dyn_img = dyn_img.thumbnail(max_dim, max_dim);
-                                    }
-                                    {
-                                        let mut rgba = dyn_img.to_rgba8();
-                                        // Apply smooth anti-aliased circular alpha mask for avatar textures (`ava_*`)
-                                        if key.starts_with("ava_") {
-                                            let side = rgba.width().min(rgba.height()).clamp(32, 160);
-                                            let x0 = (rgba.width() - side) / 2;
-                                            let y0 = (rgba.height() - side) / 2;
-                                            let cropped = image::imageops::crop_imm(
-                                                &rgba, x0, y0, side, side,
-                                            )
-                                            .to_image();
-                                            rgba = if side > 128 {
-                                                image::imageops::resize(
-                                                    &cropped,
-                                                    128,
-                                                    128,
-                                                    image::imageops::FilterType::Triangle,
-                                                )
-                                            } else {
-                                                cropped
-                                            };
-                                            let w = rgba.width() as f32;
-                                            let h = rgba.height() as f32;
-                                            let cx = (w - 1.0) * 0.5;
-                                            let cy = (h - 1.0) * 0.5;
-                                            let r = w.min(h) * 0.5;
-                                            for (x, y, px) in rgba.enumerate_pixels_mut() {
-                                                let dx = x as f32 - cx;
-                                                let dy = y as f32 - cy;
-                                                let dist = (dx * dx + dy * dy).sqrt();
-                                                if dist > r {
-                                                    px[3] = 0;
-                                                } else if dist > r - 1.4 {
-                                                    let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
-                                                    px[3] = (px[3] as f32 * cov) as u8;
-                                                }
-                                            }
-                                        }
-                                        let size =
-                                            [rgba.width() as usize, rgba.height() as usize];
-                                        let pixels = rgba.as_flat_samples();
-                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                                            size,
-                                            pixels.as_slice(),
-                                        );
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
-                                            key,
-                                            image: color_img,
-                                        });
-                                        ctx_clone.request_repaint();
-                                    }
-                                })
-                                .await;
-                            });
+                            spawn_image_decode_task(
+                                session.clone(),
+                                gui_tx.clone(),
+                                egui_ctx.clone(),
+                                media_decode_sem.clone(),
+                                media_fetch_sem.clone(),
+                                key.clone(),
+                                key,
+                                url,
+                                None,
+                            );
+                        }
+                        WorkerCmd::FetchCrispUpscale {
+                            sr_key,
+                            src_key,
+                            url,
+                            scale,
+                        } => {
+                            spawn_image_decode_task(
+                                session.clone(),
+                                gui_tx.clone(),
+                                egui_ctx.clone(),
+                                media_decode_sem.clone(),
+                                media_fetch_sem.clone(),
+                                sr_key,
+                                src_key,
+                                url,
+                                Some(scale),
+                            );
                         }
                         WorkerCmd::FetchStickerStore => {
                             let session_clone = session.clone();
@@ -4081,7 +4422,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SearchStickers { keyword } => {
+                        WorkerCmd::SearchStickers { request_id, keyword } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -4095,8 +4436,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             24,
                                         );
                                         let _ = gui_tx_clone.send(GuiEvent::StickerSearchResults {
+                                            request_id,
                                             keyword,
-                                            items,
+                                            result: Ok(items),
                                         });
                                         ctx_clone.request_repaint();
                                         prefetch_missing_sticker_thumbnails(
@@ -4113,8 +4455,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             &e.to_string(),
                                         );
                                         let _ = gui_tx_clone.send(GuiEvent::StickerSearchResults {
+                                            request_id,
                                             keyword,
-                                            items: Vec::new(),
+                                            result: Err(e.to_string()),
                                         });
                                         ctx_clone.request_repaint();
                                     }
@@ -4229,7 +4572,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PickAttachments { mode } => {
+                        WorkerCmd::PickAttachments {
+                            mode,
+                            account_uin,
+                            thread_id,
+                            op_id,
+                        } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
@@ -4237,25 +4585,44 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 };
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    account_uin,
+                                    thread_id,
+                                    op_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PrepareAttachments { paths } => {
+                        WorkerCmd::PrepareAttachments {
+                            paths,
+                            account_uin,
+                            thread_id,
+                            op_id,
+                        } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared {
+                                    account_uin,
+                                    thread_id,
+                                    op_id,
+                                    batch,
+                                });
                                 ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SendAttachments {
+                            account_uin,
                             to_id,
                             is_group,
                             paths,
                             caption,
                             hd,
+                            mentions,
+                            op_id,
+                            draft_revision,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
@@ -4263,11 +4630,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
-                                // Two or more still photos go out as one album; GIFs, videos
-                                // and files are sent standalone (same split as Zalo Web).
                                 let album_slots = super::attachments::plan_album_slots(&paths);
-                                // Only photo sends carry a description; for a queue without
-                                // photos the caption goes out as its own text message.
                                 let caption_idx = paths.iter().position(|p| {
                                     super::attachments::is_image_path(p)
                                         || super::attachments::is_video_path(p)
@@ -4277,8 +4640,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .map(|d| d.as_millis())
                                     .unwrap_or(0)
                                     .to_string();
-                                // Sequential on purpose: concurrent uploads reorder the
-                                // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
                                     let fname = path
                                         .file_name()
@@ -4294,82 +4655,56 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         "⏳ Đang tải lên và gửi '{fname}'{progress}…"
                                     )));
                                     ctx_clone.request_repaint();
-
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
-                                    let client_id = crate::chat::next_client_message_id();
-                                    let is_img = super::attachments::is_image_path(&path);
-                                    let is_vid = super::attachments::is_video_path(&path);
-                                    if !is_img {
-                                        let kind_label = if is_vid { "Video" } else { "Tập tin" };
-                                        let file_size = std::fs::metadata(&path).ok().map(|m| m.len());
-                                        let pending_msg = ChatMessage {
-                                            id: format!("out_{client_id}"),
-                                            client_message_id: client_id.to_string(),
-                                            sender: "Tôi".into(),
-                                            text: format!("[{kind_label}] {fname}"),
-                                            time: crate::ui::clock(),
-                                            is_outgoing: true,
-                                            ts: client_id as i64,
-                                            delivery: crate::message_model::DeliveryState::Pending,
-                                            kind: if is_vid {
-                                                crate::message_model::MessageKind::Video
-                                            } else {
-                                                crate::message_model::MessageKind::File
-                                            },
-                                            link_title: Some(fname.clone()),
-                                            link_src: Some(format!("{kind_label} Zalo")),
-                                            file_size,
-                                            local_path: Some(path.display().to_string()),
-                                            ..Default::default()
-                                        };
-                                        let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
-                                            thread_id: to_id.clone(),
-                                            msg: pending_msg,
-                                        });
-                                        ctx_clone.request_repaint();
-                                    }
-                                    let s = session_clone.lock().await.clone();
+                                    let item_mentions = if Some(idx) == caption_idx && is_group {
+                                        mentions.clone()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
-                                    match crate::chat::send_attachment_in_layout_with_client_id(
-                                        &s,
+                                    execute_send_attachment_item(
+                                        &session_clone,
+                                        &gui_tx_clone,
+                                        &ctx_clone,
+                                        &account_uin,
                                         &to_id,
                                         is_group,
-                                        &path,
-                                        item_caption,
+                                        path,
+                                        item_caption.to_string(),
                                         hd,
-                                        layout.as_ref(),
-                                        Some(client_id),
+                                        layout,
+                                        item_mentions,
+                                        op_id,
+                                        draft_revision,
                                     )
-                                    .await
-                                    {
-                                        Ok((_resp, cm)) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
-                                                thread_id: to_id.clone(),
-                                                msg: cm,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let err_s = e.to_string();
-                                            crate::logger::log_error("gui::send_attachment", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
-                                                thread_id: to_id.clone(),
-                                                client_message_id: Some(client_id.to_string()),
-                                                text: item_caption.to_string(),
-                                                error: format!("Lỗi gửi '{fname}': {err_s}"),
-                                            });
-                                        }
-                                    }
-                                    ctx_clone.request_repaint();
+                                    .await;
                                 }
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
                                     let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();
+                                    if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
+                                            thread_id: to_id,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision,
+                                            text: caption.clone(),
+                                            error: err_s,
+                                            retry: Some(super::compose_state::FailedRetryPayload::Text {
+                                                text: caption,
+                                                mentions,
+                                            }),
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
                                     let res = if is_group {
-                                        crate::chat::send_group_message_with_client_id(
-                                            &s, &to_id, &caption, client_id,
+                                        crate::chat::send_group_message_with_mentions_client_id(
+                                            &s, &to_id, &caption, client_id, &mentions,
                                         )
                                         .await
                                     } else {
@@ -4380,21 +4715,39 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     };
                                     match res {
                                         Ok(resp) => {
+                                            let out_mentions = if is_group && !mentions.is_empty() {
+                                                crate::chat::resolve_outgoing_mentions(
+                                                    &caption, &mentions,
+                                                )
+                                            } else {
+                                                Vec::new()
+                                            };
                                             let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                                account_uin,
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: to_id,
                                                 text: caption,
+                                                mentions: out_mentions,
                                                 msg_id: extract_msg_id(&resp),
+                                                op_id,
+                                                draft_revision,
                                             });
                                         }
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_caption", &err_s);
                                             let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                account_uin,
                                                 thread_id: to_id,
-                                                client_message_id: None,
-                                                text: caption,
+                                                client_message_id: Some(client_id.to_string()),
+                                                op_id,
+                                                draft_revision,
+                                                text: caption.clone(),
                                                 error: err_s,
+                                                retry: Some(super::compose_state::FailedRetryPayload::Text {
+                                                    text: caption,
+                                                    mentions,
+                                                }),
                                             });
                                         }
                                     }
@@ -4402,70 +4755,186 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::TriggerScreenshot => {
+                        WorkerCmd::RetryAttachment {
+                            account_uin,
+                            to_id,
+                            is_group,
+                            path,
+                            caption,
+                            hd,
+                            album_layout,
+                            mentions,
+                            op_id,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                execute_send_attachment_item(
+                                    &session_clone,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    &account_uin,
+                                    &to_id,
+                                    is_group,
+                                    path,
+                                    caption,
+                                    hd,
+                                    album_layout,
+                                    mentions,
+                                    op_id,
+                                    None,
+                                )
+                                .await;
+                            });
+                        }
+                        WorkerCmd::TriggerScreenshot {
+                            account_uin,
+                            thread_id,
+                            op_id,
+                        } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                capture_screen_interactive(
+                                    gui_tx_clone,
+                                    ctx_clone,
+                                    account_uin,
+                                    thread_id,
+                                    op_id,
+                                );
                             });
                         }
                         WorkerCmd::SendVoice {
+                            account_uin,
                             to_id,
                             is_group,
                             voice_path,
                             voice_dir,
                             mime,
                             duration_secs,
+                            op_id,
                         } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                // Dọn file + dir tạm đúng cả khi gửi xong lẫn khi lỗi:
-                                // không để lại bản ghi âm riêng tư trong thư mục chia sẻ.
-                                let cleanup = || {
-                                    let _ = std::fs::remove_file(&voice_path);
-                                    if let Some(d) = voice_dir.as_ref() {
-                                        let _ = std::fs::remove_dir(d);
+                                execute_send_voice_record(
+                                    &session_clone,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    account_uin,
+                                    to_id,
+                                    is_group,
+                                    voice_path,
+                                    voice_dir,
+                                    mime,
+                                    duration_secs,
+                                    op_id,
+                                )
+                                .await;
+                            });
+                        }
+                        WorkerCmd::SendVoicePcm {
+                            account_uin,
+                            to_id,
+                            is_group,
+                            samples,
+                            duration_secs,
+                            op_id,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let client_id = crate::chat::next_client_message_id();
+                                {
+                                    let s = session_clone.lock().await;
+                                    if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
+                                            thread_id: to_id,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision: None,
+                                            text: String::new(),
+                                            error: err_s,
+                                            retry: Some(super::compose_state::FailedRetryPayload::VoicePcm {
+                                                samples,
+                                                duration_secs,
+                                            }),
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
                                     }
-                                };
+                                }
                                 let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
-                                    "⏳ Đang tải lên và gửi tin nhắn thoại…".into(),
+                                    "⏳ Đang xử lý và nén tin nhắn thoại…".into(),
                                 ));
                                 ctx_clone.request_repaint();
-                                // send_voice_message tự đọc file voice + trả (resp, ChatMessage).
-                                let s = session_clone.lock().await.clone();
-                                let path_clone = voice_path.clone();
-                                match crate::chat::send_voice_message(
-                                    &s,
-                                    &to_id,
-                                    is_group,
-                                    &path_clone,
-                                    &mime,
-                                    duration_secs,
-                                )
-                                .await
-                                {
-                                    Ok((_resp, cm)) => {
-                                        let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                                let samples_for_enc = samples.clone();
+                                let encoded = tokio::task::spawn_blocking(move || {
+                                    crate::audio::encode_pcm_to_voice_record(
+                                        &samples_for_enc,
+                                        duration_secs,
+                                    )
+                                })
+                                .await;
+                                let rec = match encoded {
+                                    Ok(Ok(r)) => r,
+                                    Ok(Err(e)) => {
+                                        let err_s = e.to_string();
+                                        crate::logger::log_error("gui::encode_voice_pcm", &err_s);
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
                                             thread_id: to_id,
-                                            msg: cm,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision: None,
+                                            text: String::new(),
+                                            error: format!("Lỗi xử lý thoại: {err_s}"),
+                                            retry: Some(super::compose_state::FailedRetryPayload::VoicePcm {
+                                                samples,
+                                                duration_secs,
+                                            }),
                                         });
-                                        cleanup();
+                                        ctx_clone.request_repaint();
+                                        return;
                                     }
                                     Err(e) => {
                                         let err_s = e.to_string();
-                                        crate::logger::log_error("gui::send_voice", &err_s);
-                                        cleanup();
+                                        crate::logger::log_error("gui::encode_voice_pcm_join", &err_s);
                                         let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            account_uin,
                                             thread_id: to_id,
-                                            client_message_id: None,
+                                            client_message_id: Some(client_id.to_string()),
+                                            op_id,
+                                            draft_revision: None,
                                             text: String::new(),
-                                            error: format!("Lỗi gửi thoại: {err_s}"),
+                                            error: format!("Lỗi xử lý thoại: {err_s}"),
+                                            retry: Some(super::compose_state::FailedRetryPayload::VoicePcm {
+                                                samples,
+                                                duration_secs,
+                                            }),
                                         });
+                                        ctx_clone.request_repaint();
+                                        return;
                                     }
-                                }
-                                ctx_clone.request_repaint();
+                                };
+                                execute_send_voice_record(
+                                    &session_clone,
+                                    &gui_tx_clone,
+                                    &ctx_clone,
+                                    account_uin,
+                                    to_id,
+                                    is_group,
+                                    rec.path,
+                                    rec.dir,
+                                    rec.mime,
+                                    rec.duration_secs,
+                                    op_id,
+                                )
+                                .await;
                             });
                         }
                         WorkerCmd::StartCall {
@@ -4667,7 +5136,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::LookupPhone { phone } => {
+                        WorkerCmd::LookupPhone { request_id, phone } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -4675,16 +5144,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 match crate::chat::find_user_by_phone(&s, &phone).await {
                                     Ok(profile) => {
-                                        let _ = gui_tx_clone
-                                            .send(GuiEvent::PhoneLookupSuccess(profile));
+                                        let _ = gui_tx_clone.send(GuiEvent::PhoneLookupSuccess {
+                                            request_id,
+                                            result: profile,
+                                        });
                                     }
                                     Err(e) => {
                                         crate::logger::log_error(
                                             "gui::lookup_phone",
                                             &e.to_string(),
                                         );
-                                        let _ = gui_tx_clone
-                                            .send(GuiEvent::PhoneLookupFailed(e.to_string()));
+                                        let _ = gui_tx_clone.send(GuiEvent::PhoneLookupFailed {
+                                            request_id,
+                                            error: e.to_string(),
+                                        });
                                     }
                                 }
                                 ctx_clone.request_repaint();
@@ -4741,9 +5214,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     .as_ref()
                                                     .map(|l| l.avatar.clone())
                                                     .filter(|a| !a.is_empty());
+                                                let u_s2m = s
+                                                    .login
+                                                    .as_ref()
+                                                    .map(|l| l.send2me_id.clone())
+                                                    .unwrap_or_default();
                                                 let _ = gui_tx_clone.send(GuiEvent::LoginSuccess {
                                                     name,
                                                     uin: uin.clone(),
+                                                    send2me_id: u_s2m,
                                                     avatar: u_ava,
                                                 });
                                                 ctx_clone.request_repaint();
@@ -6133,14 +6612,349 @@ async fn download_preview_bytes(
 }
 
 /// Maximum pixel dimension for decoded GUI textures by key prefix.
-pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
+pub fn target_decode_max_dim(key: &str) -> u32 {
     if key.starts_with("avt_") || key.starts_with("ava_") {
         128
     } else if key.starts_with("hd_") {
-        2048
+        4096
     } else {
-        720
+        1920
     }
+}
+
+/// Downscale oversized decoded images cleanly with `Lanczos3` within per-key side and pixel budgets.
+pub fn downscale_decoded_for_key(
+    dyn_img: image::DynamicImage,
+    key: &str,
+) -> image::DynamicImage {
+    if key.starts_with("ava_") {
+        return dyn_img;
+    }
+    let max_side = target_decode_max_dim(key);
+    let max_pixels: u64 = if key.starts_with("avt_") {
+        128 * 128
+    } else if key.starts_with("hd_") {
+        4096 * 3072
+    } else {
+        1440 * 1080
+    };
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 {
+        return dyn_img;
+    }
+    let cur_pixels = u64::from(w).saturating_mul(u64::from(h));
+    if w <= max_side && h <= max_side && cur_pixels <= max_pixels {
+        return dyn_img;
+    }
+    let side_scale = max_side as f64 / w.max(h) as f64;
+    let area_scale = (max_pixels as f64 / cur_pixels as f64).sqrt();
+    let scale = side_scale.min(area_scale).min(1.0);
+    let nw = ((w as f64) * scale).round().max(1.0) as u32;
+    let nh = ((h as f64) * scale).round().max(1.0) as u32;
+    dyn_img.resize(nw, nh, image::imageops::FilterType::Lanczos3)
+}
+
+const CRISP_UPSCALE_MAX_SIDE: u32 = 1920;
+
+/// Smoothly upscales a small image (`scale` in `2..=3`, capped at `CRISP_UPSCALE_MAX_SIDE`)
+/// using `CatmullRom` resampling followed by clamped Contrast-Adaptive Sharpening (CAS).
+pub fn upscale_small_image_crisp(
+    dyn_img: &image::DynamicImage,
+    scale: u32,
+) -> image::DynamicImage {
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    let long = w.max(h);
+    if w <= 2 || h <= 2 || long >= CRISP_UPSCALE_MAX_SIDE || scale <= 1 {
+        return dyn_img.clone();
+    }
+    let clamped_scale = scale.clamp(2, 3);
+    let max_factor = CRISP_UPSCALE_MAX_SIDE as f64 / long as f64;
+    let eff_scale = (clamped_scale as f64).min(max_factor);
+    if eff_scale <= 1.05 {
+        return dyn_img.clone();
+    }
+    let new_w = ((w as f64) * eff_scale).round().max(1.0) as u32;
+    let new_h = ((h as f64) * eff_scale).round().max(1.0) as u32;
+    let rgba = dyn_img.to_rgba8();
+    let upscaled =
+        image::imageops::resize(&rgba, new_w, new_h, image::imageops::FilterType::CatmullRom);
+    let mut out = upscaled.clone();
+    let (uw, uh) = (upscaled.width(), upscaled.height());
+    if uw < 3 || uh < 3 {
+        return image::DynamicImage::ImageRgba8(upscaled);
+    }
+    let src_raw = upscaled.as_raw();
+    let dst_raw = out.as_mut();
+    let stride = (uw as usize) * 4;
+    const SHARP_GAIN: f32 = 0.55;
+    for y in 1..(uh as usize - 1) {
+        let row = y * stride;
+        for x in 1..(uw as usize - 1) {
+            let idx = row + x * 4;
+            if src_raw[idx + 3] == 0 {
+                continue;
+            }
+            let n_idx = idx - stride;
+            let s_idx = idx + stride;
+            let w_idx = idx - 4;
+            let e_idx = idx + 4;
+            for c in 0..3 {
+                let m = src_raw[idx + c] as f32;
+                let n = if src_raw[n_idx + 3] > 0 {
+                    src_raw[n_idx + c] as f32
+                } else {
+                    m
+                };
+                let s = if src_raw[s_idx + 3] > 0 {
+                    src_raw[s_idx + c] as f32
+                } else {
+                    m
+                };
+                let w_p = if src_raw[w_idx + 3] > 0 {
+                    src_raw[w_idx + c] as f32
+                } else {
+                    m
+                };
+                let e_p = if src_raw[e_idx + 3] > 0 {
+                    src_raw[e_idx + c] as f32
+                } else {
+                    m
+                };
+                let min5 = m.min(n).min(s).min(w_p).min(e_p);
+                let max5 = m.max(n).max(s).max(w_p).max(e_p);
+                let avg4 = (n + s + w_p + e_p) * 0.25;
+                let contrast = (max5 - min5) / 255.0;
+                let edge_gate = ((contrast - 0.02) / 0.08).clamp(0.0, 1.0);
+                let sharpened = m + SHARP_GAIN * edge_gate * (m - avg4);
+                let clamped = if sharpened < min5 {
+                    min5
+                } else if sharpened > max5 {
+                    max5
+                } else {
+                    sharpened
+                };
+                dst_raw[idx + c] = clamped.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    image::DynamicImage::ImageRgba8(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_image_decode_task(
+    session_clone: std::sync::Arc<tokio::sync::Mutex<Session>>,
+    gui_tx_clone: GuiTx,
+    ctx_clone: egui::Context,
+    decode_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    fetch_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    out_key: String,
+    disk_key: String,
+    url: String,
+    upscale_factor: Option<u32>,
+) {
+    tokio::spawn(async move {
+        let cache_dir = if disk_key.starts_with("hd_") {
+            crate::storage_manager::ensure_media_category_dir(
+                &crate::account_manager::active_uin(),
+                crate::storage_manager::MediaCategory::Photos,
+            )
+        } else {
+            crate::account_manager::ensure_media_cache_dir()
+        };
+        let cache_path = cache_dir.join(format!("{disk_key}.png"));
+
+        let (bytes_opt, from_network, permanent_fail, decode_hint) =
+            if let Ok(disk_bytes) = std::fs::read(&cache_path) {
+                (Some(disk_bytes), false, false, url.clone())
+            } else if !url.starts_with("http://") && !url.starts_with("https://") {
+                let file_path = url.strip_prefix("local://").unwrap_or(&url);
+                (std::fs::read(file_path).ok(), false, false, url.clone())
+            } else {
+                let fetch_url = crate::store::jxl_to_jpg_url(&url);
+                if !crate::chat::is_safe_external_url(&fetch_url) {
+                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                        key: out_key,
+                        permanent: true,
+                    });
+                    ctx_clone.request_repaint();
+                    return;
+                }
+                let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
+                    return;
+                };
+                let client = { session_clone.lock().await.http.clone() };
+                let photo_preview = disk_key.starts_with("thumb_");
+                let log_response = |status: reqwest::StatusCode| {
+                    if photo_preview {
+                        crate::logger::log_sync(&format!(
+                            "image preview request failed: HTTP {}",
+                            status.as_u16()
+                        ));
+                    }
+                };
+                let mut permanent = false;
+                let mut hint = fetch_url.clone();
+                let mut body: Option<Vec<u8>> = match client
+                    .get(&fetch_url)
+                    .timeout(std::time::Duration::from_secs(12))
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                    .header("Referer", "https://chat.zalo.me/")
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        crate::media_resources::read_bounded_response(
+                            resp,
+                            crate::media_resources::PREVIEW_LIMIT,
+                        )
+                        .await
+                        .ok()
+                    }
+                    Ok(resp) => {
+                        log_response(resp.status());
+                        if matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                            permanent = true;
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        if photo_preview {
+                            crate::logger::log_sync(if err.is_timeout() {
+                                "image preview request timed out"
+                            } else {
+                                "image preview request failed before HTTP response"
+                            });
+                        }
+                        None
+                    }
+                };
+                if body.is_none() && fetch_url != url && crate::chat::is_safe_external_url(&url) {
+                    hint = url.clone();
+                    body = match client
+                        .get(&url)
+                        .timeout(std::time::Duration::from_secs(12))
+                        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                        .header("Referer", "https://chat.zalo.me/")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            permanent = false;
+                            crate::media_resources::read_bounded_response(
+                                resp,
+                                crate::media_resources::PREVIEW_LIMIT,
+                            )
+                            .await
+                            .ok()
+                        }
+                        Ok(resp) => {
+                            log_response(resp.status());
+                            if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                                permanent = false;
+                            }
+                            None
+                        }
+                        Err(_) => {
+                            permanent = false;
+                            None
+                        }
+                    };
+                }
+                (body, true, permanent, hint)
+            };
+        let Some(bytes) = bytes_opt else {
+            let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                key: out_key,
+                permanent: permanent_fail,
+            });
+            ctx_clone.request_repaint();
+            return;
+        };
+
+        let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit_guard = _decode_permit;
+            let is_svg = bytes.len() >= 5
+                && (bytes.starts_with(b"<svg")
+                    || bytes.starts_with(b"<?xml")
+                    || bytes.windows(5).any(|w| w == b"<svg "));
+            if is_svg {
+                let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                    key: out_key,
+                    permanent: true,
+                });
+                ctx_clone.request_repaint();
+                return;
+            }
+            let decoded = decode_image_with_fallback(&bytes, &decode_hint);
+            let Some((dyn_img, transcoded_png)) = decoded else {
+                if disk_key.starts_with("thumb_") {
+                    crate::logger::log_sync("image preview decode failed");
+                }
+                if !from_network {
+                    let _ = std::fs::remove_file(&cache_path);
+                }
+                let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                    key: out_key,
+                    permanent: false,
+                });
+                ctx_clone.request_repaint();
+                return;
+            };
+            if from_network {
+                let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
+                let _ = std::fs::write(&cache_path, to_cache);
+            }
+            let mut dyn_img = downscale_decoded_for_key(dyn_img, &disk_key);
+            if let Some(scale) = upscale_factor {
+                dyn_img = upscale_small_image_crisp(&dyn_img, scale);
+            }
+            let mut rgba = dyn_img.to_rgba8();
+            if upscale_factor.is_none() && disk_key.starts_with("ava_") {
+                let side = rgba.width().min(rgba.height()).clamp(32, 160);
+                let x0 = (rgba.width() - side) / 2;
+                let y0 = (rgba.height() - side) / 2;
+                let cropped = image::imageops::crop_imm(&rgba, x0, y0, side, side).to_image();
+                rgba = if side > 128 {
+                    image::imageops::resize(
+                        &cropped,
+                        128,
+                        128,
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                } else {
+                    cropped
+                };
+                let w = rgba.width() as f32;
+                let h = rgba.height() as f32;
+                let cx = (w - 1.0) * 0.5;
+                let cy = (h - 1.0) * 0.5;
+                let r = w.min(h) * 0.5;
+                for (x, y, px) in rgba.enumerate_pixels_mut() {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > r {
+                        px[3] = 0;
+                    } else if dist > r - 1.4 {
+                        let cov = ((r - dist) / 1.4).clamp(0.0, 1.0);
+                        px[3] = (px[3] as f32 * cov) as u8;
+                    }
+                }
+            }
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = rgba.as_flat_samples();
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_slice());
+            let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                key: out_key,
+                image: color_img,
+            });
+            ctx_clone.request_repaint();
+        })
+        .await;
+    });
 }
 
 /// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
@@ -6281,9 +7095,16 @@ fn create_private_screenshot_temp_file(
     ))
 }
 
-pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
+pub(crate) fn capture_screen_interactive(
+    gui_tx: crate::gui::GuiTx,
+    ctx: egui::Context,
+    account_uin: String,
+    thread_id: String,
+    op_id: u64,
+) {
     #[cfg(target_os = "windows")]
     {
+        let _ = (&account_uin, &thread_id, op_id);
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
@@ -6350,6 +7171,9 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
                                     )
                                 {
                                     let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
+                                        account_uin,
+                                        thread_id,
+                                        op_id,
                                         path: final_path,
                                         width: w,
                                         height: h,
@@ -6369,6 +7193,549 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
         ));
         ctx.request_repaint();
     }
+}
+
+/// Check that the locked session UIN matches `expected_uin` before sending over the wire.
+fn account_mismatch_error(s: &Session, expected_uin: &str) -> Option<String> {
+    let active = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
+    if !expected_uin.is_empty() && active != expected_uin {
+        Some("Tài khoản đang hoạt động đã thay đổi trước khi gửi".to_string())
+    } else {
+        None
+    }
+}
+
+/// Shared worker helper that uploads a prepared voice file and notifies `AttachmentSent` or `SendFailed`.
+#[allow(clippy::too_many_arguments)]
+async fn execute_send_voice_record(
+    session_clone: &tokio::sync::Mutex<Session>,
+    gui_tx_clone: &GuiTx,
+    ctx_clone: &egui::Context,
+    account_uin: String,
+    to_id: String,
+    is_group: bool,
+    voice_path: std::path::PathBuf,
+    voice_dir: Option<std::path::PathBuf>,
+    mime: String,
+    duration_secs: u64,
+    op_id: u64,
+) {
+    let s = session_clone.lock().await.clone();
+    let client_id = crate::chat::next_client_message_id();
+    if let Some(err_s) = account_mismatch_error(&s, &account_uin) {
+        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+            account_uin,
+            thread_id: to_id,
+            client_message_id: Some(client_id.to_string()),
+            op_id,
+            draft_revision: None,
+            text: String::new(),
+            error: err_s,
+            retry: Some(super::compose_state::FailedRetryPayload::VoiceFile {
+                voice_path,
+                voice_dir,
+                mime,
+                duration_secs,
+            }),
+        });
+        ctx_clone.request_repaint();
+        return;
+    }
+    let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+        "⏳ Đang tải lên và gửi tin nhắn thoại…".into(),
+    ));
+    ctx_clone.request_repaint();
+    let path_clone = voice_path.clone();
+    match crate::chat::send_voice_message(
+        &s,
+        &to_id,
+        is_group,
+        &path_clone,
+        &mime,
+        duration_secs,
+    )
+    .await
+    {
+        Ok((_resp, mut cm)) => {
+            if cm.client_message_id.is_empty() {
+                cm.client_message_id = client_id.to_string();
+            }
+            let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                account_uin,
+                thread_id: to_id,
+                msg: cm,
+                op_id,
+                draft_revision: None,
+            });
+            let _ = std::fs::remove_file(&voice_path);
+            if let Some(d) = voice_dir.as_ref() {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+        Err(e) => {
+            let err_s = e.to_string();
+            crate::logger::log_error("gui::send_voice", &err_s);
+            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                account_uin,
+                thread_id: to_id,
+                client_message_id: Some(client_id.to_string()),
+                op_id,
+                draft_revision: None,
+                text: String::new(),
+                error: format!("Lỗi gửi thoại: {err_s}"),
+                retry: Some(super::compose_state::FailedRetryPayload::VoiceFile {
+                    voice_path,
+                    voice_dir,
+                    mime,
+                    duration_secs,
+                }),
+            });
+        }
+    }
+    ctx_clone.request_repaint();
+}
+
+/// Shared worker helper for uploading/sending one attachment and reporting `AttachmentSent` or
+/// `SendFailed` with an item-scoped retry payload.
+#[allow(clippy::too_many_arguments)]
+async fn execute_send_attachment_item(
+    session_clone: &tokio::sync::Mutex<Session>,
+    gui_tx_clone: &GuiTx,
+    ctx_clone: &egui::Context,
+    account_uin: &str,
+    to_id: &str,
+    is_group: bool,
+    path: std::path::PathBuf,
+    item_caption: String,
+    hd: bool,
+    layout: Option<crate::chat::MediaGroupLayout>,
+    mentions: Vec<crate::chat::MentionTarget>,
+    op_id: u64,
+    draft_revision: Option<u64>,
+) {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tập tin")
+        .to_string();
+    let client_id = crate::chat::next_client_message_id();
+    let is_img = super::attachments::is_image_path(&path);
+    let is_vid = super::attachments::is_video_path(&path);
+    let s = session_clone.lock().await.clone();
+    if let Some(err_s) = account_mismatch_error(&s, account_uin) {
+        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+            account_uin: account_uin.to_string(),
+            thread_id: to_id.to_string(),
+            client_message_id: Some(client_id.to_string()),
+            op_id,
+            draft_revision,
+            text: item_caption.clone(),
+            error: format!("Lỗi gửi '{fname}': {err_s}"),
+            retry: Some(super::compose_state::FailedRetryPayload::Attachment {
+                path,
+                caption: item_caption,
+                hd,
+                album_layout: layout,
+                mentions,
+            }),
+        });
+        ctx_clone.request_repaint();
+        return;
+    }
+    if !is_img {
+        let kind_label = if is_vid { "Video" } else { "Tập tin" };
+        let file_size = std::fs::metadata(&path).ok().map(|m| m.len());
+        let pending_msg = ChatMessage {
+            id: format!("out_{client_id}"),
+            client_message_id: client_id.to_string(),
+            sender: "Tôi".into(),
+            text: format!("[{kind_label}] {fname}"),
+            time: crate::ui::clock(),
+            is_outgoing: true,
+            ts: client_id as i64,
+            delivery: crate::message_model::DeliveryState::Pending,
+            kind: if is_vid {
+                crate::message_model::MessageKind::Video
+            } else {
+                crate::message_model::MessageKind::File
+            },
+            link_title: Some(fname.clone()),
+            link_src: Some(format!("{kind_label} Zalo")),
+            file_size,
+            local_path: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+            account_uin: account_uin.to_string(),
+            thread_id: to_id.to_string(),
+            msg: pending_msg,
+            op_id,
+            draft_revision,
+        });
+        ctx_clone.request_repaint();
+    }
+    match crate::chat::send_attachment_in_layout_with_client_id_and_mentions(
+        &s,
+        to_id,
+        is_group,
+        &path,
+        &item_caption,
+        hd,
+        layout.as_ref(),
+        Some(client_id),
+        if is_group { &mentions } else { &[] },
+    )
+    .await
+    {
+        Ok((_resp, cm)) => {
+            let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                account_uin: account_uin.to_string(),
+                thread_id: to_id.to_string(),
+                msg: cm,
+                op_id,
+                draft_revision,
+            });
+        }
+        Err(e) => {
+            let err_s = e.to_string();
+            crate::logger::log_error("gui::send_attachment", &err_s);
+            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                account_uin: account_uin.to_string(),
+                thread_id: to_id.to_string(),
+                client_message_id: Some(client_id.to_string()),
+                op_id,
+                draft_revision,
+                text: item_caption.clone(),
+                error: format!("Lỗi gửi '{fname}': {err_s}"),
+                retry: Some(super::compose_state::FailedRetryPayload::Attachment {
+                    path,
+                    caption: item_caption,
+                    hd,
+                    album_layout: layout,
+                    mentions,
+                }),
+            });
+        }
+    }
+    ctx_clone.request_repaint();
+}
+
+/// Ordered local SQLite write/read operations executed off the UI thread.
+enum StoreWriteOp {
+    PersistThreads {
+        uin: String,
+        threads: Vec<Thread>,
+        wipe_gen: u64,
+    },
+    SaveDraft {
+        uin: String,
+        thread_id: String,
+        text: String,
+        reply_ref: String,
+        updated_at: i64,
+        wipe_gen: u64,
+    },
+    DeleteDraft {
+        uin: String,
+        thread_id: String,
+        wipe_gen: u64,
+    },
+    RefreshDraftsAndReminders {
+        uin: String,
+        wipe_gen: u64,
+    },
+    SaveMessageEdit {
+        uin: String,
+        old_msg_id: String,
+        thread_id: String,
+        old_text: String,
+        edited_at: i64,
+        wipe_gen: u64,
+    },
+    LoadMessageEdits {
+        uin: String,
+        msg_id: String,
+        wipe_gen: u64,
+    },
+    MarkOutgoingRecalled {
+        uin: String,
+        thread_id: String,
+        msg_id: String,
+        ts: i64,
+        wipe_gen: u64,
+    },
+    MarkThreadRead {
+        uin: String,
+        thread_id: String,
+        msg_id: String,
+        wipe_gen: u64,
+    },
+    DeleteLocalThread {
+        uin: String,
+        thread_id: String,
+        wipe_gen: u64,
+    },
+    SaveGroupNote {
+        uin: String,
+        thread_id: String,
+        draft: String,
+        updated_at: i64,
+        en: bool,
+        wipe_gen: u64,
+    },
+    AddGroupWatch {
+        uin: String,
+        thread_id: String,
+        keyword: String,
+        en: bool,
+        wipe_gen: u64,
+    },
+    RemoveGroupWatch {
+        uin: String,
+        thread_id: String,
+        keyword: String,
+        wipe_gen: u64,
+    },
+    LoadThreadVanish {
+        uin: String,
+        thread_id: String,
+        wipe_gen: u64,
+    },
+}
+
+impl StoreWriteOp {
+    fn meta(&self) -> (&str, u64) {
+        match self {
+            Self::PersistThreads { uin, wipe_gen, .. }
+            | Self::SaveDraft { uin, wipe_gen, .. }
+            | Self::DeleteDraft { uin, wipe_gen, .. }
+            | Self::RefreshDraftsAndReminders { uin, wipe_gen }
+            | Self::SaveMessageEdit { uin, wipe_gen, .. }
+            | Self::LoadMessageEdits { uin, wipe_gen, .. }
+            | Self::MarkOutgoingRecalled { uin, wipe_gen, .. }
+            | Self::MarkThreadRead { uin, wipe_gen, .. }
+            | Self::DeleteLocalThread { uin, wipe_gen, .. }
+            | Self::SaveGroupNote { uin, wipe_gen, .. }
+            | Self::AddGroupWatch { uin, wipe_gen, .. }
+            | Self::RemoveGroupWatch { uin, wipe_gen, .. }
+            | Self::LoadThreadVanish { uin, wipe_gen, .. } => (uin.as_str(), *wipe_gen),
+        }
+    }
+}
+
+/// Single-thread FIFO actor serializing composer, draft, recall, read-point, note, and thread persistence.
+fn spawn_store_writer_actor(
+    gui_tx: GuiTx,
+    ctx: egui::Context,
+    wipe_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    wipe_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> std::sync::mpsc::Sender<StoreWriteOp> {
+    let (tx, rx) = std::sync::mpsc::channel::<StoreWriteOp>();
+    let _ = std::thread::Builder::new()
+        .name("ctdoz-sqlite-writer".to_string())
+        .spawn(move || {
+            while let Ok(op) = rx.recv() {
+                let (uin, op_wipe_gen) = op.meta();
+                if uin.is_empty() {
+                    continue;
+                }
+                let _wipe_guard = wipe_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if wipe_gen.load(std::sync::atomic::Ordering::SeqCst) != op_wipe_gen
+                    || uin != crate::account_manager::active_uin()
+                {
+                    continue;
+                }
+                let db = crate::store::db_path_for_account(uin);
+                match op {
+                    StoreWriteOp::PersistThreads { uin, threads, .. } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = crate::store::persist_threads(&mut st, &threads);
+                        }
+                        crate::chat::save_threads_cache_for(&uin, &threads);
+                    }
+                    StoreWriteOp::SaveDraft {
+                        thread_id,
+                        text,
+                        reply_ref,
+                        updated_at,
+                        ..
+                    } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.set_draft(&thread_id, &text, &reply_ref, updated_at);
+                        }
+                    }
+                    StoreWriteOp::DeleteDraft { thread_id, .. } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.delete_draft(&thread_id);
+                        }
+                    }
+                    StoreWriteOp::RefreshDraftsAndReminders { uin, .. } => {
+                        if let Ok(st) = crate::store::MessageStore::open_no_migrate(&db) {
+                            let tids = st.list_draft_threads();
+                            let drafts = tids.iter().filter_map(|id| st.get_draft(id)).collect();
+                            let reminders = st.list_reminders();
+                            let _ = gui_tx.send(GuiEvent::DraftsAndRemindersLoaded {
+                                account_uin: uin,
+                                drafts,
+                                reminders,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                    StoreWriteOp::SaveMessageEdit {
+                        old_msg_id,
+                        thread_id,
+                        old_text,
+                        edited_at,
+                        ..
+                    } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.save_message_edit(
+                                &old_msg_id,
+                                &thread_id,
+                                &old_text,
+                                edited_at,
+                            );
+                        }
+                    }
+                    StoreWriteOp::LoadMessageEdits { uin, msg_id, .. } => {
+                        if let Ok(st) = crate::store::MessageStore::open_no_migrate(&db) {
+                            let records = st.list_message_edits(&msg_id);
+                            let _ = gui_tx.send(GuiEvent::MessageEditsLoaded {
+                                account_uin: uin,
+                                msg_id,
+                                records,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                    StoreWriteOp::MarkOutgoingRecalled {
+                        thread_id,
+                        msg_id,
+                        ts,
+                        ..
+                    } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.mark_outgoing_recalled(&thread_id, &msg_id, ts);
+                        }
+                    }
+                    StoreWriteOp::MarkThreadRead {
+                        thread_id, msg_id, ..
+                    } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.set_thread_read(&thread_id, &msg_id);
+                        }
+                    }
+                    StoreWriteOp::DeleteLocalThread { thread_id, .. } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.delete_thread(&thread_id);
+                        }
+                    }
+                    StoreWriteOp::SaveGroupNote {
+                        thread_id,
+                        draft,
+                        updated_at,
+                        en,
+                        ..
+                    } => {
+                        let res = crate::store::MessageStore::open(&db)
+                            .and_then(|mut st| st.set_group_note(&thread_id, &draft, updated_at));
+                        match res {
+                            Ok(()) => {
+                                let saved_at = crate::clock::message_time(
+                                    chrono::Local::now().timestamp_millis(),
+                                );
+                                let _ = gui_tx.send(GuiEvent::GroupNoteSaved {
+                                    thread_id,
+                                    saved_at_label: format!(
+                                        "{} {saved_at}",
+                                        crate::gui::theme::tr(en, "Đã lưu", "Saved")
+                                    ),
+                                    error: None,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = gui_tx.send(GuiEvent::GroupNoteSaved {
+                                    thread_id,
+                                    saved_at_label: String::new(),
+                                    error: Some(e.to_string()),
+                                });
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                    StoreWriteOp::AddGroupWatch {
+                        uin,
+                        thread_id,
+                        keyword,
+                        en,
+                        ..
+                    } => {
+                        let (keywords, err_msg) = match crate::store::MessageStore::open(&db) {
+                            Ok(mut st) => match st.add_group_watch(&thread_id, &keyword) {
+                                Ok(true) => (st.list_group_watch(&thread_id), None),
+                                _ => (
+                                    st.list_group_watch(&thread_id),
+                                    Some(
+                                        crate::gui::theme::tr(
+                                            en,
+                                            "Từ khóa đã có hoặc lưu thất bại",
+                                            "Keyword already exists or failed to save",
+                                        )
+                                        .to_string(),
+                                    ),
+                                ),
+                            },
+                            Err(e) => (Vec::new(), Some(e.to_string())),
+                        };
+                        let _ = gui_tx.send(GuiEvent::GroupWatchUpdated {
+                            account_uin: uin,
+                            thread_id,
+                            keywords,
+                            clear_input: err_msg.is_none(),
+                            error: err_msg,
+                        });
+                        ctx.request_repaint();
+                    }
+                    StoreWriteOp::RemoveGroupWatch {
+                        uin,
+                        thread_id,
+                        keyword,
+                        ..
+                    } => {
+                        if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                            let _ = st.remove_group_watch(&thread_id, &keyword);
+                            let keywords = st.list_group_watch(&thread_id);
+                            let _ = gui_tx.send(GuiEvent::GroupWatchUpdated {
+                                account_uin: uin,
+                                thread_id,
+                                keywords,
+                                clear_input: false,
+                                error: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                    StoreWriteOp::LoadThreadVanish { thread_id, .. } => {
+                        if let Ok(st) = crate::store::MessageStore::open_no_migrate(&db) {
+                            if let Some((duration_sec, started_at_sec)) =
+                                st.load_thread_vanish(&thread_id)
+                            {
+                                if duration_sec > 0 {
+                                    let _ = gui_tx.send(GuiEvent::VanishSettingChanged {
+                                        thread_id,
+                                        duration_sec,
+                                        started_at_sec,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    tx
 }
 
 #[cfg(test)]

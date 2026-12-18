@@ -150,6 +150,7 @@ struct ThreadMeta {
     name: String,
     is_group: bool,
     muted: bool,
+    is_cloud: bool,
 }
 
 impl ThreadMeta {
@@ -158,6 +159,7 @@ impl ThreadMeta {
             name: thread.name.clone(),
             is_group: thread.is_group,
             muted: thread.presentation.muted || thread.unread.is_muted(),
+            is_cloud: crate::chat::is_cloud_thread(thread, ""),
         }
     }
 }
@@ -185,6 +187,7 @@ fn insert_known_thread(
         }
         existing.is_group |= thread.is_group;
         existing.muted |= thread.presentation.muted || thread.unread.is_muted();
+        existing.is_cloud |= crate::chat::is_cloud_thread(thread, "");
         return true;
     }
     if known.len() >= cap {
@@ -206,28 +209,45 @@ fn hydrate_touched_threads(touched: &mut [Thread], known: &mut HashMap<String, T
             if meta.muted {
                 thread.presentation.muted = true;
             }
+            if meta.is_cloud {
+                thread.presentation.is_cloud = true;
+            }
         }
     }
 }
 
-/// Seed an empty `"Cloud của tôi"` thread shell so `(uidFrom=0, idTo=0)` self-cloud frames merge and persist.
+/// Seed an empty My Cloud thread shell so `(uidFrom=0, idTo=0)` self-cloud frames merge and persist.
 fn seed_cloud_thread_shell(
     account_uin: &str,
     known: &HashMap<String, ThreadMeta>,
 ) -> Vec<Thread> {
     let cloud_seed = known
         .iter()
-        .find(|(id, meta)| !id.is_empty() && meta.name == "Cloud của tôi")
-        .map(|(id, meta)| (id.clone(), meta.muted))
-        .or_else(|| (!account_uin.is_empty()).then(|| (account_uin.to_string(), false)));
-    let Some((id, muted)) = cloud_seed else {
+        .find(|(id, meta)| !id.is_empty() && !meta.is_group && (meta.is_cloud || id.starts_with("send2me_")))
+        .map(|(id, meta)| (id.clone(), meta.name.clone(), meta.muted))
+        .or_else(|| {
+            (!account_uin.is_empty()).then(|| {
+                (
+                    account_uin.to_string(),
+                    "Cloud của tôi".to_string(),
+                    false,
+                )
+            })
+        });
+    let Some((id, name, muted)) = cloud_seed else {
         return Vec::new();
     };
     vec![Thread {
         id,
-        name: "Cloud của tôi".to_string(),
+        name: if name.trim().is_empty() {
+            "Cloud của tôi".to_string()
+        } else {
+            name
+        },
         presentation: crate::chat::SidebarPresentation {
             muted,
+            is_cloud: true,
+            is_oa: Some(false),
             ..Default::default()
         },
         ..Thread::default()
@@ -257,7 +277,23 @@ fn load_account(uin: &str) -> anyhow::Result<(Session, HashMap<String, ThreadMet
         .ok()
         .and_then(|text| serde_json::from_str::<Vec<Thread>>(&text).ok())
         .unwrap_or_default();
-    Ok((session, thread_meta_map(threads, KNOWN_THREADS_CAP)))
+    let mut map = thread_meta_map(threads, KNOWN_THREADS_CAP);
+    if let Some(s2m) = session
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.trim())
+        .filter(|s| !s.is_empty())
+    {
+        map.entry(s2m.to_string())
+            .and_modify(|m| m.is_cloud = true)
+            .or_insert_with(|| ThreadMeta {
+                name: "Cloud của tôi".to_string(),
+                is_group: false,
+                muted: false,
+                is_cloud: true,
+            });
+    }
+    Ok((session, map))
 }
 
 async fn listen(account: AccountProfile, sink: ActivitySink) {
@@ -296,7 +332,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
         let mut unknown_threads = Vec::new();
         for (idx, thread) in touched.iter_mut().enumerate() {
             if !known.contains_key(&thread.id) {
-                if thread.name == "Cloud của tôi" {
+                if crate::chat::is_cloud_thread(thread, "") {
                     insert_known_thread(&mut known, thread, KNOWN_THREADS_CAP);
                     continue;
                 }
@@ -535,8 +571,10 @@ mod tests {
 
     #[test]
     fn self_cloud_zero_zero_frame_merges_and_persists_into_cloud_thread() {
+        let mut cloud_thread = sample_thread("cloud_999", "Cloud của tôi", false, false);
+        cloud_thread.presentation.is_cloud = true;
         let mut known_with_cloud = thread_meta_map(
-            vec![sample_thread("cloud_999", "Cloud của tôi", false, false)],
+            vec![cloud_thread],
             KNOWN_THREADS_CAP,
         );
         let self_cloud_payload = serde_json::json!({

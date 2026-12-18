@@ -882,6 +882,8 @@ pub struct SidebarPresentation {
     pub muted: bool,
     pub hidden: bool,
     pub contact_name: bool,
+    #[serde(default)]
+    pub is_cloud: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_oa: Option<bool>,
 }
@@ -1094,7 +1096,7 @@ pub fn threads_represent_same_contact(a: &Thread, b: &Thread) -> bool {
     if a.is_group != b.is_group {
         return false;
     }
-    if !a.is_group && a.name.contains("Cloud của tôi") && b.name.contains("Cloud của tôi") {
+    if !a.is_group && is_cloud_thread(a, "") && is_cloud_thread(b, "") {
         return true;
     }
     if let (Some(ka), Some(kb)) = (
@@ -1670,7 +1672,7 @@ pub fn deduplicate_threads(
     }
     let cloud_msg_ids: std::collections::HashSet<String> = merged
         .iter()
-        .filter(|t| t.name.contains("Cloud của tôi"))
+        .filter(|t| is_cloud_thread(t, ""))
         .flat_map(|t| t.messages.iter())
         .filter_map(|m| {
             if !m.id.is_empty() && !m.id.starts_with("out_") && !m.id.starts_with("local_") {
@@ -1682,7 +1684,7 @@ pub fn deduplicate_threads(
         .collect();
     if !cloud_msg_ids.is_empty() {
         for t in merged.iter_mut() {
-            if !t.name.contains("Cloud của tôi") {
+            if !is_cloud_thread(t, "") {
                 let before = t.messages.len();
                 t.messages.retain(|m| !cloud_msg_ids.contains(&m.id));
                 if t.messages.len() != before {
@@ -2019,24 +2021,32 @@ pub async fn get_friends_with_ids(s: &Session) -> Result<(Vec<Thread>, Vec<Strin
     };
     let server_friend_ids = extract_server_friend_ids(&threads);
 
-    // If Cloud của tôi (send2me) is available, place it at the top
+    // If Cloud của tôi (send2me) is available, seed or upgrade its identity metadata cleanly.
     if let Some(li) = &s.login {
-        if !li.send2me_id.is_empty() && !threads.iter().any(|t| t.id == li.send2me_id) {
-            threads.insert(
-                0,
-                Thread {
-                    presentation: Default::default(),
-                    unread: Default::default(),
-                    id: li.send2me_id.clone(),
-                    name: "Cloud của tôi (Lưu trữ)".into(),
-                    preview: "".into(),
-                    time: crate::ui::clock(),
-                    avatar: None,
-                    is_group: false,
-                    messages: Vec::new(),
-                    vanish: None,
-                },
-            );
+        if !li.send2me_id.is_empty() {
+            if !threads.iter().any(|t| !t.is_group && t.id == li.send2me_id) {
+                threads.insert(
+                    0,
+                    Thread {
+                        presentation: SidebarPresentation {
+                            is_cloud: true,
+                            pinned: true,
+                            is_oa: Some(false),
+                            ..Default::default()
+                        },
+                        unread: Default::default(),
+                        id: li.send2me_id.clone(),
+                        name: "Cloud của tôi (Lưu trữ)".into(),
+                        preview: "".into(),
+                        time: crate::ui::clock(),
+                        avatar: None,
+                        is_group: false,
+                        messages: Vec::new(),
+                        vanish: None,
+                    },
+                );
+            }
+            migrate_legacy_cloud_thread(&mut threads, &li.send2me_id);
         }
     }
 
@@ -2333,6 +2343,154 @@ fn format_incoming_zalo_rtf(title: &str, params_str: &str) -> String {
     out
 }
 
+/// Mention UID reserved by Zalo group protocol for `@All` / `@all`.
+pub const ALL_MENTION_UID: &str = "-1";
+
+/// Selected mention candidate paired with its target Zalo UID before sending.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MentionTarget {
+    pub uid: String,
+    pub name: String,
+}
+
+/// Wire mention entry serialized in Zalo's `mentionInfo` (`[{"pos","len","uid","type"}]`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutgoingMention {
+    pub pos: usize,
+    pub len: usize,
+    pub uid: String,
+    #[serde(rename = "type")]
+    pub mention_type: u8,
+    #[serde(skip)]
+    pub name: String,
+}
+
+/// Match verified composer `targets` in `text` and emit UTF-16 wire mention spans.
+pub fn resolve_outgoing_mentions(text: &str, targets: &[MentionTarget]) -> Vec<OutgoingMention> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for t in targets {
+        let uid = t.uid.trim();
+        let name = t.name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        if !candidates.iter().any(|(u, n)| u == uid && n == name) {
+            candidates.push((uid.to_string(), name.to_string()));
+        }
+    }
+    if candidates.is_empty() || !text.contains('@') {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let total_u16 = text.encode_utf16().count();
+    let mut out = Vec::new();
+    let mut total_mention_u16 = 0usize;
+    let mut byte_idx = 0usize;
+    while let Some(rel_at) = text[byte_idx..].find('@') {
+        let at_pos = byte_idx + rel_at;
+        let prev_ok = at_pos == 0
+            || text[..at_pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '@');
+        if !prev_ok {
+            byte_idx = at_pos + 1;
+            continue;
+        }
+        let after_at = &text[at_pos + 1..];
+        let mut matched: Option<(&str, usize)> = None;
+        for (uid, name) in &candidates {
+            let matched_bytes = if after_at.starts_with(name.as_str()) {
+                Some(name.len())
+            } else if uid == ALL_MENTION_UID {
+                let name_chars = name.chars().count();
+                let prefix: String = after_at.chars().take(name_chars).collect();
+                (prefix.chars().count() == name_chars
+                    && prefix.to_lowercase() == name.to_lowercase())
+                .then_some(prefix.len())
+            } else {
+                None
+            };
+            let Some(name_bytes) = matched_bytes else {
+                continue;
+            };
+            let tail = &after_at[name_bytes..];
+            let next_ok = tail.is_empty()
+                || tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+            if next_ok {
+                matched = Some((uid.as_str(), name_bytes));
+                break;
+            }
+        }
+        if let Some((uid, name_bytes)) = matched {
+            let span_end = at_pos + 1 + name_bytes;
+            let pos_u16 = text[..at_pos].encode_utf16().count();
+            let len_u16 = text[at_pos..span_end].encode_utf16().count();
+            if len_u16 > 1
+                && pos_u16 + len_u16 <= total_u16
+                && total_mention_u16 + len_u16 <= total_u16
+            {
+                total_mention_u16 += len_u16;
+                out.push(OutgoingMention {
+                    pos: pos_u16,
+                    len: len_u16,
+                    uid: uid.to_string(),
+                    mention_type: u8::from(uid == ALL_MENTION_UID),
+                    name: text[at_pos + 1..span_end].to_string(),
+                });
+            }
+            byte_idx = span_end;
+        } else {
+            byte_idx = at_pos + 1;
+        }
+    }
+    out
+}
+
+/// Serialize `OutgoingMention` spans as Zalo's `mentionInfo` JSON array string.
+pub fn format_mention_info_json(mentions: &[OutgoingMention]) -> String {
+    serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Attach resolved mention metadata onto a local `ChatMessage` for immediate UI & SQLite persistence.
+pub fn apply_outgoing_mentions_to_message(msg: &mut ChatMessage, mentions: &[OutgoingMention]) {
+    if mentions.is_empty() {
+        return;
+    }
+    let wire_items: Vec<Value> = mentions
+        .iter()
+        .map(|m| {
+            json!({
+                "pos": m.pos,
+                "len": m.len,
+                "uid": m.uid,
+                "type": m.mention_type,
+            })
+        })
+        .collect();
+    let mut fields = msg.wire_ref.fields.clone();
+    fields.insert("mentions".into(), Value::Array(wire_items));
+    msg.wire_ref =
+        crate::message_model::WireMessageRef::from_raw(&Value::Object(fields.into_iter().collect()));
+    for m in mentions {
+        if !m.name.is_empty() && !m.uid.is_empty() {
+            msg.resolved_mention_uids
+                .entry(m.name.clone())
+                .or_insert_with(|| m.uid.clone());
+        }
+    }
+}
+
+/// Resolve composer `targets` against `msg.text` and attach mention metadata onto `msg`.
+pub fn apply_mention_targets_to_message(msg: &mut ChatMessage, targets: &[MentionTarget]) {
+    let resolved = resolve_outgoing_mentions(&msg.text, targets);
+    apply_outgoing_mentions_to_message(msg, &resolved);
+}
+
 /// Send a 1-1 text message: `POST {domains.chat}/api/message/sms?{common}`
 pub async fn send_message(s: &Session, to_id: &str, text: &str) -> Result<Value> {
     send_message_with_client_id(s, to_id, text, next_client_message_id()).await
@@ -2397,6 +2555,17 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
+    send_group_message_with_mentions_client_id(s, grid, text, now, &[]).await
+}
+
+/// Send a group text message, routing to `/api/group/mention` when resolved mentions exist.
+pub(crate) async fn send_group_message_with_mentions_client_id(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    now: u64,
+    mentions: &[MentionTarget],
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -2405,6 +2574,8 @@ pub(crate) async fn send_group_message_with_client_id(
         .trim_start_matches('g')
         .trim_start_matches('G');
     let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
+    let resolved_mentions = resolve_outgoing_mentions(&clean_text, mentions);
+    let has_mentions = !resolved_mentions.is_empty();
     let mut body = obj(&[
         ("grid", json!(clean_grid)),
         ("message", json!(clean_text)),
@@ -2412,15 +2583,25 @@ pub(crate) async fn send_group_message_with_client_id(
         ("imei", json!(s.imei)),
         ("visibility", json!(0)),
     ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
+    if let Some(map) = body.as_object_mut() {
+        if has_mentions {
+            map.insert("ttl".into(), json!(0));
+            map.insert(
+                "mentionInfo".into(),
+                json!(format_mention_info_json(&resolved_mentions)),
+            );
+        }
+        if let Some(tp) = text_props_opt {
+            map.insert("textProperties".into(), json!(tp));
+        }
     }
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/sendmsg?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let endpoint = if has_mentions {
+        "/api/group/mention"
+    } else {
+        "/api/group/sendmsg"
+    };
+    let url = format!("{}{endpoint}?{}", s.domains.group, s.common_params());
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -3260,6 +3441,19 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_link_message_with_mentions_client_id(s, to_id, text, meta, is_group, now, &[]).await
+}
+
+/// Send a rich link message with optional group mention targets.
+pub async fn send_link_message_with_mentions_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    meta: &LinkMetadata,
+    is_group: bool,
+    now: u64,
+    mentions: &[MentionTarget],
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -3289,6 +3483,12 @@ pub async fn send_link_message_with_client_id(
                 .trim_start_matches("group_")
                 .trim_start_matches('g')
                 .trim_start_matches('G');
+            let resolved_mentions = resolve_outgoing_mentions(msg_str, mentions);
+            let mention_info = if resolved_mentions.is_empty() {
+                "[]".to_string()
+            } else {
+                format_mention_info_json(&resolved_mentions)
+            };
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),
@@ -3300,7 +3500,7 @@ pub async fn send_link_message_with_client_id(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!("[]")),
+                ("mentionInfo", json!(mention_info)),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -3373,7 +3573,14 @@ pub async fn send_link_message_with_client_id(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
+                send_group_message_with_mentions_client_id(
+                    s,
+                    to_id,
+                    &fallback_text,
+                    now,
+                    mentions,
+                )
+                .await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -3798,16 +4005,17 @@ pub fn canonical_accented_vn_for_sticker(stripped: &str) -> Option<&'static str>
         "ngu" | "di ngu" | "buon ngu" | "ngu ngon" | "ngu ngon nhe" | "ngu ngon nha"
         | "good night" | "goodnight" | "gn" | "g9" => Some("ngủ"),
         "chao" | "xin chao" | "chao ban" | "chao anh" | "chao chi" | "chao em" | "he lo"
-        | "helo" => Some("xin chào"),
+        | "helo" | "hello" | "hi" => Some("xin chào"),
         "cam on" | "cam on ban" | "cam on anh" | "cam on chi" | "cam on em" | "cam on nhieu"
         | "thank" | "thanks" | "thank you" | "tks" | "tkss" | "thank kiu" => Some("cảm ơn"),
         "xin loi" | "xin loi nha" | "xin loi nhe" | "sorry" | "sr" | "so ry" => Some("xin lỗi"),
         "tam biet" | "tam biet nhe" | "bye" | "byebye" | "good bye" | "goodbye" | "bibi" | "pp" => {
             Some("tạm biệt")
         }
-        "chuc mung" | "happy birthday" | "hpbd" | "sinh nhat" | "cmsn" => Some("chúc mừng"),
+        "chuc mung" | "happy birthday" | "hpbd" | "sinh nhat" | "cmsn" | "congrats"
+        | "congratulations" => Some("chúc mừng"),
         "tet" | "chuc mung nam moi" | "nam moi" => Some("tết"),
-        "co len" | "co gang" | "fighting" => Some("cố lên"),
+        "co len" | "co gang" | "fighting" | "cheer up" => Some("cố lên"),
         "tuyet" | "tuyet voi" | "xuat sac" | "dinh" | "dinh qua" | "chuan" | "duoc" => {
             Some("tuyệt vời")
         }
@@ -4976,6 +5184,19 @@ pub(crate) async fn send_quote_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_quote_message_with_mentions_client_id(s, to_id, text, quoted, is_group, now, &[]).await
+}
+
+/// Send a reply/quote message with optional group mention targets.
+pub(crate) async fn send_quote_message_with_mentions_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    quoted: &ChatMessage,
+    is_group: bool,
+    now: u64,
+    mentions: &[MentionTarget],
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -5016,6 +5237,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 .trim_start_matches('g')
                 .trim_start_matches('G');
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
+            let resolved_mentions = resolve_outgoing_mentions(&clean_text, mentions);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("message", json!(clean_text)),
@@ -5032,8 +5254,16 @@ pub(crate) async fn send_quote_message_with_client_id(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
-            if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-                map.insert("textProperties".into(), json!(tp));
+            if let Some(map) = body.as_object_mut() {
+                if !resolved_mentions.is_empty() {
+                    map.insert(
+                        "mentionInfo".into(),
+                        json!(format_mention_info_json(&resolved_mentions)),
+                    );
+                }
+                if let Some(tp) = text_props_opt {
+                    map.insert("textProperties".into(), json!(tp));
+                }
             }
             let params = s.encoded_params(&body)?;
             let url = format!("{}/api/group/quote?{}", s.domains.group, s.common_params());
@@ -5105,7 +5335,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_message_with_mentions_client_id(s, to_id, text, now, mentions).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }
@@ -6683,11 +6913,16 @@ pub async fn get_mini_profiles(
 
 /// Automatically resolve real display names and avatars for 1-1 and group threads that only have placeholder names.
 pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
+    let s2m = s
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.as_str())
+        .unwrap_or_default();
     let unknown_ids: Vec<String> = threads
         .iter()
         .filter(|t| {
             !t.is_group
-                && !t.name.contains("Cloud của tôi")
+                && !is_cloud_thread(t, s2m)
                 && ((!t.presentation.contact_name
                     && (t.name.is_empty()
                         || is_placeholder_thread_name(&t.name, &t.id)
@@ -6819,7 +7054,7 @@ pub async fn resolve_thread_names(s: &Session, threads: &mut [Thread]) {
         .iter()
         .filter(|t| {
             !t.is_group
-                && !t.name.contains("Cloud của tôi")
+                && !is_cloud_thread(t, s2m)
                 && !t.avatar.as_deref().unwrap_or("").is_empty()
                 && !t.avatar.as_deref().unwrap_or("").ends_with("/default")
         })
@@ -9687,7 +9922,7 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
     }
     let cloud_tid: Option<String> = threads
         .iter()
-        .find(|t| t.name.contains("Cloud của tôi"))
+        .find(|t| is_cloud_thread(t, ""))
         .map(|t| t.id.clone());
 
     if let Some(arr) = data_node.as_array() {
@@ -10159,6 +10394,81 @@ pub fn is_system_or_oa_thread(thread_id: &str, thread_name: &str) -> bool {
     PREFIXES.iter().any(|p| norm.starts_with(p))
 }
 
+/// Resolution result for navigating to or opening the signed-in account's My Cloud chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDestination {
+    /// Confirmed My Cloud thread ID from `send2me_id` or `SidebarPresentation::is_cloud`.
+    ThreadId(String),
+    /// Signed-in session has no `send2me_id` and no persisted genuine Cloud entry exists.
+    Unavailable,
+}
+
+/// Return `true` when `thread_id` matches the active account's `send2me_id`.
+pub fn is_cloud_thread_id(thread_id: &str, send2me_id: &str) -> bool {
+    let tid = thread_id.trim();
+    let s2m = send2me_id.trim();
+    !tid.is_empty() && !s2m.is_empty() && tid == s2m
+}
+
+/// Return `true` when `thread` represents My Cloud via explicit metadata (`presentation.is_cloud`),
+/// matching `send2me_id`, or Zalo's `send2me_` protocol prefix — never by display name alone.
+pub fn is_cloud_thread(thread: &Thread, send2me_id: &str) -> bool {
+    if thread.is_group {
+        return false;
+    }
+    let tid = thread.id.trim();
+    if tid.is_empty() || tid == "0" {
+        return false;
+    }
+    thread.presentation.is_cloud
+        || is_cloud_thread_id(tid, send2me_id)
+        || tid.starts_with("send2me_")
+}
+
+/// Resolve the target conversation ID for **My Cloud**, returning [`CloudDestination::Unavailable`]
+/// when `send2me_id` is empty and no genuine `is_cloud` thread is present.
+pub fn resolve_cloud_destination(threads: &[Thread], send2me_id: &str) -> CloudDestination {
+    let s2m = send2me_id.trim();
+    if !s2m.is_empty() {
+        return CloudDestination::ThreadId(s2m.to_string());
+    }
+    if let Some(existing) = threads.iter().find(|t| is_cloud_thread(t, "")) {
+        return CloudDestination::ThreadId(existing.id.clone());
+    }
+    CloudDestination::Unavailable
+}
+
+/// Annotate or migrate legacy synthetic Cloud threads once `send2me_id` is known without claiming
+/// ordinary contacts whose display name happens to be `"Cloud của tôi"`.
+pub fn migrate_legacy_cloud_thread(threads: &mut [Thread], send2me_id: &str) -> bool {
+    let s2m = send2me_id.trim();
+    let mut changed = false;
+    for t in threads.iter_mut() {
+        if t.is_group {
+            continue;
+        }
+        let is_legacy_synthetic_cloud = t.presentation.is_cloud
+            || t.id.starts_with("send2me_")
+            || (!s2m.is_empty() && t.id == s2m);
+        if !is_legacy_synthetic_cloud {
+            continue;
+        }
+        if !t.presentation.is_cloud {
+            t.presentation.is_cloud = true;
+            changed = true;
+        }
+        if t.presentation.is_oa != Some(false) {
+            t.presentation.is_oa = Some(false);
+            changed = true;
+        }
+        if !s2m.is_empty() && t.id != s2m {
+            t.id = s2m.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Returns `true` when `thread` is a Zalo Official Account (OA) or system/service account
 /// (`presentation.is_oa == Some(true)` or [`is_system_or_oa_thread`]), excluding groups and
 /// My Cloud.
@@ -10170,11 +10480,7 @@ pub fn is_oa_thread(thread: &Thread) -> bool {
     if tid.is_empty() || tid == "0" {
         return false;
     }
-    let name_lower = thread.name.trim().to_lowercase();
-    if name_lower.contains("cloud của tôi")
-        || name_lower == "my cloud"
-        || name_lower.starts_with("my cloud (")
-    {
+    if is_cloud_thread(thread, "") {
         return false;
     }
     thread.presentation.is_oa == Some(true) || is_system_or_oa_thread(tid, &thread.name)
@@ -10201,11 +10507,7 @@ pub fn is_stranger_thread(
     if !self_uin.is_empty() && tid == self_uin {
         return false;
     }
-    let name_lower = thread.name.trim().to_lowercase();
-    if name_lower.contains("cloud của tôi")
-        || name_lower == "my cloud"
-        || name_lower.starts_with("my cloud (")
-    {
+    if is_cloud_thread(thread, "") {
         return false;
     }
     if is_oa_thread(thread) {
@@ -13161,5 +13463,234 @@ mod forward_temp_tests {
         assert!(!file_dir.exists());
 
         assert!(stage_forward_temp_file("zalo_fwd_file", "../escape.txt", b"x").is_err());
+    }
+
+    #[test]
+    fn resolve_outgoing_mentions_handles_utf16_emoji_all_boundaries_and_rtf() {
+        let targets = vec![
+            MentionTarget {
+                uid: "2001".into(),
+                name: "Lê Nguyên Khang".into(),
+            },
+            MentionTarget {
+                uid: ALL_MENTION_UID.into(),
+                name: "All".into(),
+            },
+            MentionTarget {
+                uid: "2002".into(),
+                name: "An".into(),
+            },
+        ];
+        let text = "😀 @Lê Nguyên Khang & @all (@An)! email@An.com @An123";
+        let resolved = resolve_outgoing_mentions(text, &targets);
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0].uid, "2001");
+        assert_eq!(resolved[0].mention_type, 0);
+        assert_eq!(resolved[0].pos, 3);
+        assert_eq!(resolved[0].len, "@Lê Nguyên Khang".encode_utf16().count());
+
+        assert_eq!(resolved[1].uid, ALL_MENTION_UID);
+        assert_eq!(resolved[1].mention_type, 1);
+        assert_eq!(resolved[1].len, 4);
+
+        assert_eq!(resolved[2].uid, "2002");
+        assert_eq!(resolved[2].len, 3);
+
+        let unverified = resolve_outgoing_mentions("tí nữa ai đọc phần nào v a @le", &targets);
+        assert!(unverified.is_empty());
+
+        let (clean_rtf, _) = extract_zalo_rtf_text_properties("**Gấp** @Lê Nguyên Khang ơi");
+        assert_eq!(clean_rtf, "Gấp @Lê Nguyên Khang ơi");
+        let rtf_mentions = resolve_outgoing_mentions(&clean_rtf, &targets);
+        assert_eq!(rtf_mentions.len(), 1);
+        assert_eq!(rtf_mentions[0].pos, 4);
+    }
+
+    fn capture_single_zalo_request(
+        resp_json: &'static str,
+    ) -> (String, std::thread::JoinHandle<(String, String)>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let host = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = vec![0u8; 32768];
+            let mut read_bytes = 0usize;
+            while let Ok(n) = stream.read(&mut buf[read_bytes..]) {
+                if n == 0 {
+                    break;
+                }
+                read_bytes += n;
+                let s = String::from_utf8_lossy(&buf[..read_bytes]);
+                if let Some(h_end) = s.find("\r\n\r\n") {
+                    let headers = &s[..h_end];
+                    let content_len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("Content-Length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if read_bytes - (h_end + 4) >= content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&buf[..read_bytes]);
+            let first_line = req.lines().next().unwrap_or_default().to_string();
+            let body = req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                resp_json.len(),
+                resp_json
+            );
+            stream.write_all(http.as_bytes()).expect("write response");
+            (first_line, body)
+        });
+        (host, handle)
+    }
+
+    fn percent_decode_utf8(input: &str) -> String {
+        let mut bytes = Vec::with_capacity(input.len());
+        let raw = input.as_bytes();
+        let mut i = 0usize;
+        while i < raw.len() {
+            if raw[i] == b'%' && i + 2 < raw.len() {
+                if let (Some(h), Some(l)) = (
+                    (raw[i + 1] as char).to_digit(16),
+                    (raw[i + 2] as char).to_digit(16),
+                ) {
+                    bytes.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+            } else if raw[i] == b'+' {
+                bytes.push(b' ');
+                i += 1;
+                continue;
+            }
+            bytes.push(raw[i]);
+            i += 1;
+        }
+        String::from_utf8(bytes).expect("utf-8 form param")
+    }
+
+    fn decode_zalo_form_body(session: &Session, form_body: &str) -> Value {
+        let raw_b64 = percent_decode_utf8(form_body.strip_prefix("params=").unwrap_or(form_body));
+        let decrypted =
+            crate::crypto::decode_aes(session.session_key_bytes(), &raw_b64).expect("decode aes");
+        serde_json::from_str(&decrypted).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn send_group_mention_routes_to_mention_endpoint_with_utf16_payload() {
+        let (host, handle) = capture_single_zalo_request(r#"{"error_code":0,"data":{"msgId":"9911"}}"#);
+        let mut s = Session::new(false, false, false).expect("session");
+        s.login = Some(crate::session::LoginInfo {
+            uin: "100".into(),
+            display_name: "Me".into(),
+            avatar: String::new(),
+            zpw_enk: String::new(),
+            zpw_sek: "1111222233334444".into(),
+            dkey: String::new(),
+            send2me_id: String::new(),
+            phone: String::new(),
+        });
+        s.imei = "imei-test".into();
+        s.secret_key = Some(b"1111222233334444".to_vec());
+        s.domains.group = host;
+
+        let targets = vec![MentionTarget {
+            uid: "2001".into(),
+            name: "Lê Nguyên Khang".into(),
+        }];
+        send_group_message_with_mentions_client_id(
+            &s,
+            "group_777",
+            "Chào @Lê Nguyên Khang",
+            1700000001000,
+            &targets,
+        )
+        .await
+        .expect("group mention send");
+
+        let (req_line, form_body) = handle.join().expect("server thread");
+        assert!(req_line.contains("/api/group/mention"), "req: {req_line}");
+        let body = decode_zalo_form_body(&s, &form_body);
+        assert_eq!(body.get("grid").and_then(Value::as_str), Some("777"));
+        let info_str = body
+            .get("mentionInfo")
+            .and_then(Value::as_str)
+            .expect("mentionInfo string");
+        let parsed: Value = serde_json::from_str(info_str).expect("mentionInfo json");
+        assert_eq!(
+            parsed,
+            json!([{"pos": 5, "len": 16, "uid": "2001", "type": 0}])
+        );
+    }
+
+    #[tokio::test]
+    async fn send_group_quote_includes_mention_info_payload() {
+        let (host, handle) = capture_single_zalo_request(r#"{"error_code":0,"data":{"msgId":"9922"}}"#);
+        let mut s = Session::new(false, false, false).expect("session");
+        s.login = Some(crate::session::LoginInfo {
+            uin: "100".into(),
+            display_name: "Me".into(),
+            avatar: String::new(),
+            zpw_enk: String::new(),
+            zpw_sek: "1111222233334444".into(),
+            dkey: String::new(),
+            send2me_id: String::new(),
+            phone: String::new(),
+        });
+        s.imei = "imei-test".into();
+        s.secret_key = Some(b"1111222233334444".to_vec());
+        s.domains.group = host;
+
+        let quoted = ChatMessage {
+            id: "88001".into(),
+            client_message_id: "1700000000500".into(),
+            sender: "Alice".into(),
+            text: "Gửi bài nhé".into(),
+            ts: 1700000000500,
+            ..Default::default()
+        };
+        let targets = vec![MentionTarget {
+            uid: ALL_MENTION_UID.into(),
+            name: "All".into(),
+        }];
+        send_quote_message_with_mentions_client_id(
+            &s,
+            "group_777",
+            "@All xem giúp em",
+            &quoted,
+            true,
+            1700000002000,
+            &targets,
+        )
+        .await
+        .expect("group quote send");
+
+        let (req_line, form_body) = handle.join().expect("server thread");
+        assert!(req_line.contains("/api/group/quote"), "req: {req_line}");
+        let body = decode_zalo_form_body(&s, &form_body);
+        let info_str = body
+            .get("mentionInfo")
+            .and_then(Value::as_str)
+            .expect("mentionInfo string");
+        let parsed: Value = serde_json::from_str(info_str).expect("mentionInfo json");
+        assert_eq!(
+            parsed,
+            json!([{"pos": 0, "len": 4, "uid": "-1", "type": 1}])
+        );
     }
 }

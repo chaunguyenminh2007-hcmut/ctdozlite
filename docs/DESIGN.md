@@ -132,8 +132,9 @@ Bảng màu xám xanh lạnh, một nhấn xanh dương, màu trạng thái dị
 
 ### Trạng thái
 - **Trực tuyến** (`*-online`): chấm online (đạt WCAG 2.1 AA >= 4.5:1 trên mọi nền chính).
-- **Nguy hiểm** (`*-danger` / `dark-danger-text`): nút xóa, thu hồi, lỗi gửi.
+- **Nguy hiểm** (`*-danger` / `*-danger-text`): nút nền nguy hiểm dùng `danger` + `primary-fg` (`#FFFFFF`), chữ/nhãn cảnh báo trên nền app dùng `danger-text` (Dark `#F87171`, Light `#C31818`, đều đạt >= 4.5:1).
 - **Cảnh báo** (`*-warning`): nhấn nhẹ cảnh báo; trạng thái sao "Đã lưu" dùng token `reaction-star` đạt >= 4.5:1 (Dark `#FBBF24`, Light `#9A5B00`).
+- **Focus bàn phím:** vòng focus 2px dùng `focus_ring_color(pal, on_primary_fill)` đạt tương phản tối thiểu >= 3:1 trên cả hai chế độ.
 
 ### Bong bóng chat
 - **Tin gửi đi** (`*-bubble-out-*`): xanh navy đậm ở bản tối, xanh nhạt ở bản sáng. Chữ phụ (giờ, trạng thái) dùng `bubble-out-meta`.
@@ -164,18 +165,18 @@ Cỡ thực tế đang dùng nhiều nhất (đếm trong `messages.rs`/`workspa
 - **Tiêu đề nhỏ** (600, 13.8–15px): tên hội thoại, tiêu đề hộp thoại.
 
 ### Named Rules
-**The Vietnamese-First Rule.** Chuỗi hiển thị viết bằng tiếng Việt có dấu. Không dùng tiếng Anh cho nhãn, toast, tooltip. Bình luận trong code vẫn bằng tiếng Anh (xem `AGENTS.md`).
+**The Bilingual-Parity Rule.** Mọi chuỗi hiển thị người dùng đều hỗ trợ song ngữ Việt / Anh qua `tr(en, vi, en)` dựa theo lựa chọn Ngôn ngữ trong Cài đặt. Bình luận mã nguồn luôn bằng tiếng Anh (xem `AGENTS.md`).
 
 **The Real-Icon Rule.** Icon cảm xúc dùng ảnh đóng gói trong `src/assets/emojis/` qua `emoji_to_tex_key`; chỉ rơi về ký tự emoji khi chưa có texture.
 
 ## Layout
 
-Bố cục desktop ba cột (chế độ rộng >= 880px): **thanh điều hướng trái** (rộng 62px, avatar tài khoản 40px ở trên, hành động ở dưới), **sidebar hội thoại** (rộng 300px, thu gọn còn 68px có chấm chưa đọc ở < 620px), **vùng chat** (phần còn lại: danh sách tin, rồi ô soạn tin), và **Info Drawer** (nổi dạng **Info Overlay** khi < 880px).
+Bố cục desktop ba cột (`>= 960px`): **thanh điều hướng trái** (`62px`, avatar tài khoản `40px` ở trên, hành động ở dưới), **sidebar hội thoại** (`260–340px`, thu gọn chỉ giữ rail khi `680..=959px` hoặc chuyển **chế độ 1 khung** dưới `680px`), **vùng chat** (cột đọc tối đa `840px` căn giữa, bố cục composer từ đáy lên trên), và **Info Drawer** (docked >= `960px`, nổi dạng **Info Overlay** dưới `960px`). Các màn Danh bạ / Nhật ký cũng thu gọn rail trái dưới `680px`, và hộp thoại Cài đặt tự xếp nav lên đỉnh dưới `560px`.
 
-- **Cửa sổ:** mặc định 1020×700, tối thiểu 480×360. Giao diện phải còn dùng được ở 480×360; Composer & nội dung không được bị đẩy khỏi đáy hoặc cắt ở mép phải.
+- **Cửa sổ:** mặc định `1020×700`, tối thiểu `480×360`. Mọi vùng tương tác nhỏ tối thiểu đạt `28×28px` (nút chữ hành động tối thiểu rộng `44px`) và có AccessKit role/name đầy đủ.
 - **Chuyển động (Animations):** Tích hợp chuyển động mượt cho trượt tab, hover reaction bar, Info Overlay, Sticker Picker và Toast; có nút **Bật/Tắt** và thanh chỉnh tốc độ **50%–200%** trong **Cài đặt → Giao diện** (`animations_enabled`, `animation_speed`). Khi tắt, mọi chuyển trạng thái diễn ra tức thì (0ms).
 - **Nhịp khoảng cách:** khoảng cách giữa các phần tử 8×6px, đệm nút 10×6px (cấu hình trong `apply_to_ctx`).
-- **Bong bóng:** rộng tối đa 72% vùng chat, kẹp trong 140–520px. Đệm trong 12px ngang, 8.5px dọc. Sticker và ảnh không khung dùng đệm 2px và rộng cố định (sticker 116px).
+- **Bong bóng:** rộng tối đa 72% cột đọc (hoặc rộng hơn hợp lý ở cửa sổ hẹp), kẹp theo `compute_bubble_widths`. Đệm trong 12px ngang, 8.5px dọc. Sticker không khung rộng 116px; ảnh/video giữ nguyên tỷ lệ khung hình thực.
 - **Nhóm tin liền nhau:** cùng người gửi thì cách 2.5px; đổi người cách 9px. Avatar 30px chỉ hiện ở tin đầu của cụm.
 - **Cuộn:** thanh cuộn đặc rộng 6px.
 
@@ -246,7 +247,7 @@ Hình khối mềm nhưng nhỏ. Bo góc theo bậc, đếm từ code: **8px** (
 - **Do** gom nhiều chip/pill cùng loại thành một phần tử gọn nếu có nguy cơ rộng hơn bong bóng chứa chúng.
 - **Do** xem giao diện ở 480px và ở 1020px trước khi báo xong.
 - **Do** để phần tử nổi tự giữ hover của nó và kiểm tra bằng cách đưa chuột vào chính phần tử đó.
-- **Do** dùng icon và emoji đóng gói (`src/assets/`), tiếng Việt cho mọi chuỗi hiển thị.
+- **Do** dùng icon và emoji đóng gói (`src/assets/`), hỗ trợ song ngữ Việt / Anh qua `tr(en, ...)` cho mọi chuỗi hiển thị.
 - **Do** để mọi việc nặng (mạng, đĩa, mã hóa) đi qua `WorkerCmd`; giao diện chỉ vẽ và gửi lệnh.
 - **Do** hiển thị số liệu thật. Số không có nguồn thì ghi rõ "chưa rõ".
 

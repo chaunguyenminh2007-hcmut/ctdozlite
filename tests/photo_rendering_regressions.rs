@@ -631,3 +631,107 @@ async fn get_cloud_messages_propagates_second_layer_error_and_rgetv2_jumps_to_ta
         Some("https://f48-zpc.zdn.vn/file/CSE_Research_Group.pdf")
     );
 }
+
+#[test]
+fn small_and_wide_screenshot_crisp_viewer_and_decode_invariants() {
+    use eframe::egui::{Pos2, Vec2};
+    use zalo_rust::gui::layout::compute_viewer_image_rect;
+    use zalo_rust::gui::{
+        downscale_decoded_for_key, photo_open_target, target_decode_max_dim,
+        upscale_small_image_crisp,
+    };
+
+    // 1. 1655x332 table screenshot on 1920x1033 @ 150% DPI (1232x574 logical stage) must
+    // map 1:1 to physical pixels at 100% without fractional upscale or half-pixel misalignment.
+    let (rect_wide, fit_wide, _, _) = compute_viewer_image_rect(
+        Pos2::new(640.0, 383.0),
+        Vec2::ZERO,
+        [1655, 332],
+        1232.0,
+        574.0,
+        1.0,
+        1.5,
+    );
+    assert!((fit_wide - 1.0).abs() < 1e-4, "expected 1:1 fit_scale, got {fit_wide}");
+    assert!(
+        (rect_wide.width() * 1.5 - 1655.0).abs() < 1e-3
+            && (rect_wide.height() * 1.5 - 332.0).abs() < 1e-3,
+        "expected exact 1655x332 physical size, got {}x{}",
+        rect_wide.width() * 1.5,
+        rect_wide.height() * 1.5
+    );
+    assert!(
+        ((rect_wide.min.x * 1.5) - (rect_wide.min.x * 1.5).round()).abs() < 1e-3,
+        "expected integer physical x alignment, got {}",
+        rect_wide.min.x * 1.5
+    );
+
+    // 2. Small image (400x200) must never blindly upscale to 1.5x at fit zoom.
+    let (rect_small, fit_small, _, _) = compute_viewer_image_rect(
+        Pos2::new(640.0, 383.0),
+        Vec2::ZERO,
+        [400, 200],
+        1232.0,
+        574.0,
+        1.0,
+        1.5,
+    );
+    assert!((fit_small - 1.0).abs() < 1e-4);
+    assert!((rect_small.width() * 1.5 - 400.0).abs() < 1e-3);
+
+    // 3. Oversized image (4000x3000) fits cleanly inside stage while preserving aspect ratio.
+    let (rect_big, fit_big, _, _) = compute_viewer_image_rect(
+        Pos2::new(640.0, 383.0),
+        Vec2::ZERO,
+        [4000, 3000],
+        1232.0,
+        574.0,
+        1.0,
+        1.5,
+    );
+    assert!(fit_big < 1.0);
+    assert!(rect_big.width() <= 1232.5 && rect_big.height() <= 574.5);
+    let aspect_diff = ((rect_big.width() / rect_big.height()) / (4000.0 / 3000.0) - 1.0).abs();
+    assert!(aspect_diff < 0.02);
+
+    // 4. Pixel-budgeted decode preserves wide 1655x332 preview without crushing to 720x144.
+    assert!(target_decode_max_dim("hd_abc") >= 4096);
+    assert!(target_decode_max_dim("thumb_abc") >= 1920);
+    let wide_src = image::DynamicImage::ImageRgb8(image::RgbImage::new(1655, 332));
+    let wide_thumb = downscale_decoded_for_key(wide_src, "thumb_wide");
+    assert_eq!((wide_thumb.width(), wide_thumb.height()), (1655, 332));
+
+    let large_src = image::DynamicImage::ImageRgb8(image::RgbImage::new(4000, 3000));
+    let scaled_thumb = downscale_decoded_for_key(large_src.clone(), "thumb_big");
+    assert!(scaled_thumb.width() <= 1920 && scaled_thumb.height() <= 1920);
+    let full_hd = downscale_decoded_for_key(large_src, "hd_big");
+    assert_eq!((full_hd.width(), full_hd.height()), (4000, 3000));
+
+    // 5. Crisp upscale enlarges small images smoothly while keeping transparent alpha clean.
+    let mut small_rgba = image::RgbaImage::from_pixel(120, 60, image::Rgba([250, 250, 250, 255]));
+    for y in 20..40 {
+        for x in 40..80 {
+            small_rgba.put_pixel(x, y, image::Rgba([20, 40, 200, 255]));
+        }
+    }
+    for x in 0..10 {
+        small_rgba.put_pixel(x, 0, image::Rgba([0, 0, 0, 0]));
+    }
+    let upscaled = upscale_small_image_crisp(&image::DynamicImage::ImageRgba8(small_rgba), 3);
+    assert_eq!((upscaled.width(), upscaled.height()), (360, 180));
+    let up_rgba = upscaled.to_rgba8();
+    assert_eq!(up_rgba.get_pixel(0, 0)[3], 0);
+    assert!(up_rgba.get_pixel(180, 90)[2] > 180);
+
+    // 6. photo_open_target prefers photo_original_url before link_url and link_thumb.
+    let msg = ChatMessage {
+        link_thumb: Some("https://f48-zpc.zdn.vn/jpg/thumb.jpg".into()),
+        link_url: Some("https://f48-zpc.zdn.vn/jpg/normal.jpg".into()),
+        photo_original_url: Some("https://f48-zpc.zdn.vn/jpg/ori.jpg".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        photo_open_target(&msg, "https://f48-zpc.zdn.vn/jpg/thumb.jpg"),
+        "https://f48-zpc.zdn.vn/jpg/ori.jpg"
+    );
+}

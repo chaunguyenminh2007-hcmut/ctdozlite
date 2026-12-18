@@ -1419,12 +1419,7 @@ where
     let cm_targets: Vec<usize> = threads
         .iter()
         .enumerate()
-        .filter(|(_, t)| {
-            !t.id.is_empty()
-                && (t.is_group
-                    || t.name.contains("Cloud của tôi")
-                    || (!send2me_id.is_empty() && t.id == send2me_id))
-        })
+        .filter(|(_, t)| !t.id.is_empty() && (t.is_group || chat::is_cloud_thread(t, &send2me_id)))
         .map(|(i, _)| i)
         .collect();
     let total_cm = cm_targets.len().max(1);

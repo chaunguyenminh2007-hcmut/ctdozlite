@@ -925,11 +925,14 @@ impl ZaloGuiApp {
             self.sticker_picker_open,
             0.16,
         );
-        let max_picker_h = (ui.ctx().screen_rect().height() * 0.38).clamp(160.0, 248.0);
+        let max_picker_h =
+            crate::gui::layout::compute_sticker_picker_height(ui.ctx().screen_rect().height());
         let animated_h = (max_picker_h * open_t).max(1.0);
 
+        let picker_pad = crate::gui::layout::reading_column_side_padding(ui.available_width());
         egui::Frame::none()
             .fill(pal.bg_sidebar)
+            .outer_margin(Margin::symmetric(picker_pad, 0.0))
             .stroke(Stroke::new(1.0_f32, pal.border))
             .inner_margin(Margin::symmetric(14.0, 8.0))
             .show(ui, |ui| {
@@ -952,7 +955,7 @@ impl ZaloGuiApp {
                     ] {
                         let active = self.sticker_tab == tab;
                         let btn = egui::Button::new(
-                            RichText::new(title)
+                            RichText::new(&title)
                                 .size(12.2)
                                 .color(if active {
                                     pal.primary_fg
@@ -967,21 +970,36 @@ impl ZaloGuiApp {
                             if active { pal.primary } else { pal.border },
                         ))
                         .rounding(Rounding::same(6.0));
-                        if ui
+                        let tab_lbl = title.clone();
+                        let tab_resp = ui
                             .add(btn)
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let (_, tab_act) = crate::gui::theme::a11y_tab(
+                            ui,
+                            tab_resp,
+                            &tab_lbl,
+                            active,
+                            true,
+                            pal,
+                            Rounding::same(6.0),
+                        );
+                        if tab_act {
                             self.sticker_tab = tab;
                         }
                     }
 
-                    if ui
-                        .small_button(format!("{} {}", lucide::X, tr(en, "Đóng", "Close")))
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
+                    let close_lbl = format!("{} {}", lucide::X, tr(en, "Đóng", "Close"));
+                    if crate::gui::theme::a11y_compact_button(
+                        ui,
+                        close_lbl.as_str(),
+                        tr(en, "Đóng nhãn dán", "Close stickers"),
+                        crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                    )
+                    .clicked()
                     {
                         self.sticker_picker_open = false;
+                        self.sticker_search_gate.cancel();
+                        self.sticker_search_loading = false;
                     }
                 });
 
@@ -1060,14 +1078,28 @@ impl ZaloGuiApp {
                                     .desired_width(filter_w),
                             );
                             if !self.sticker_store_filter.is_empty()
-                                && ui.small_button(tr(en, "Xóa", "Clear")).clicked()
+                                && crate::gui::theme::a11y_compact_button(
+                                    ui,
+                                    tr(en, "Xóa", "Clear"),
+                                    tr(en, "Xóa tìm kiếm", "Clear filter"),
+                                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                )
+                                .clicked()
                             {
                                 self.sticker_store_filter.clear();
                             }
-                            if ui
-                                .small_button(format!("{} {}", lucide::REFRESH, tr(en, "Tải lại kho", "Reload store")))
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
+                            let reload_lbl = format!(
+                                "{} {}",
+                                lucide::REFRESH,
+                                tr(en, "Tải lại kho", "Reload store")
+                            );
+                            if crate::gui::theme::a11y_compact_button(
+                                ui,
+                                reload_lbl.as_str(),
+                                tr(en, "Tải lại kho nhãn dán", "Reload sticker store"),
+                                crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                            )
+                            .clicked()
                             {
                                 self.sticker_store_loading = true;
                                 self.sticker_store_attempted = true;
@@ -1295,19 +1327,16 @@ impl ZaloGuiApp {
                                 ("chúc mừng", "congrats"),
                             ] {
                                 let chip_lbl = if en { en_lbl } else { vi_kw };
-                                if ui
-                                    .small_button(chip_lbl)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
+                                if crate::gui::theme::a11y_compact_button(
+                                    ui,
+                                    chip_lbl,
+                                    chip_lbl,
+                                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                )
+                                .clicked()
                                 {
                                     self.sticker_search_query = chip_lbl.to_string();
-                                    self.last_sticker_search_dispatched = chip_lbl.to_string();
-                                    self.sticker_search_loading = true;
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::SearchStickers {
-                                            keyword: vi_kw.to_string(),
-                                        });
-                                    }
+                                    self.dispatch_sticker_search(chip_lbl);
                                 }
                             }
                         });
@@ -1329,11 +1358,7 @@ impl ZaloGuiApp {
                         }
 
                         if let Some(kw) = trigger_kw {
-                            self.last_sticker_search_dispatched = kw.clone();
-                            self.sticker_search_loading = true;
-                            if let Some(tx) = WORKER_TX.get() {
-                                let _ = tx.send(WorkerCmd::SearchStickers { keyword: kw });
-                            }
+                            self.dispatch_sticker_search(&kw);
                         }
                         ui.add_space(4.0);
                         let items = self.sticker_search_results.clone();
@@ -1341,11 +1366,86 @@ impl ZaloGuiApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(28.0);
                                 ui.spinner();
-                                ui.label(tr(
+                                let loading_txt = tr(
                                     en,
                                     "Đang tìm nhãn dán phù hợp…",
                                     "Searching for matching stickers…",
-                                ));
+                                );
+                                crate::gui::theme::a11y_live_region(
+                                    ui,
+                                    Id::new("sticker_search_loading_live"),
+                                    loading_txt,
+                                    false,
+                                );
+                                ui.label(loading_txt);
+                            });
+                        } else if let Some(err) = self.sticker_search_error.clone() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(18.0);
+                                crate::gui::theme::a11y_live_region(
+                                    ui,
+                                    Id::new("sticker_search_error_live"),
+                                    &err,
+                                    true,
+                                );
+                                ui.label(
+                                    RichText::new(if en {
+                                        format!("Could not search stickers: {err}")
+                                    } else {
+                                        format!("Không tìm được nhãn dán: {err}")
+                                    })
+                                    .size(12.2)
+                                    .color(pal.danger_text),
+                                );
+                                ui.add_space(8.0);
+                                if !self.last_sticker_search_dispatched.is_empty()
+                                    && crate::gui::theme::a11y_compact_button(
+                                        ui,
+                                        tr(en, "Thử lại", "Retry"),
+                                        tr(en, "Thử tìm lại nhãn dán", "Retry sticker search"),
+                                        crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                    )
+                                    .clicked()
+                                {
+                                    let q_retry = self.last_sticker_search_dispatched.clone();
+                                    self.dispatch_sticker_search(&q_retry);
+                                }
+                            });
+                        } else if items.is_empty() && !self.last_sticker_search_dispatched.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(22.0);
+                                let empty_txt = if en {
+                                    format!(
+                                        "No stickers found for \"{}\".",
+                                        self.last_sticker_search_dispatched
+                                    )
+                                } else {
+                                    format!(
+                                        "Không tìm thấy nhãn dán nào cho \"{}\".",
+                                        self.last_sticker_search_dispatched
+                                    )
+                                };
+                                crate::gui::theme::a11y_live_region(
+                                    ui,
+                                    Id::new("sticker_search_empty_live"),
+                                    &empty_txt,
+                                    false,
+                                );
+                                ui.label(RichText::new(empty_txt).size(12.5).color(pal.text_muted));
+                                ui.add_space(6.0);
+                                if crate::gui::theme::a11y_compact_button(
+                                    ui,
+                                    tr(en, "Xóa tìm kiếm", "Clear search"),
+                                    tr(en, "Xóa từ khóa tìm kiếm", "Clear search query"),
+                                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                )
+                                .clicked()
+                                {
+                                    self.sticker_search_query.clear();
+                                    self.last_sticker_search_dispatched.clear();
+                                    self.sticker_search_results.clear();
+                                    self.sticker_search_error = None;
+                                }
                             });
                         } else if items.is_empty() {
                             ui.vertical_centered(|ui| {
@@ -1515,12 +1615,15 @@ impl ZaloGuiApp {
                         {
                             self.sticker_picker_open = false;
                             if let Some(tx) = WORKER_TX.get() {
+                                let op_id = self.compose.alloc_op_id();
                                 let _ = tx.send(WorkerCmd::SendSticker {
+                                    account_uin: self.user_uin.clone(),
                                     to_id: thread_id.to_string(),
                                     sticker_id: item.sticker_id,
                                     cate_id: item.cate_id,
                                     sticker_type: item.sticker_type,
                                     is_group,
+                                    op_id,
                                 });
                             }
                         }
@@ -1830,7 +1933,7 @@ impl ZaloGuiApp {
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (close_slot, close_resp) =
-                                    ui.allocate_exact_size(Vec2::new(26.0, 62.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(28.0, 62.0), Sense::click());
                                 let close_center = close_slot.center();
                                 if close_resp.hovered() {
                                     ui.painter()
@@ -1847,20 +1950,29 @@ impl ZaloGuiApp {
                                         pal.text_muted
                                     },
                                 );
-                                if close_resp
+                                let hide_tip = tr(
+                                    en,
+                                    "Ẩn thanh gợi ý nhãn dán (Esc)",
+                                    "Hide sticker suggestions (Esc)",
+                                );
+                                let close_resp = close_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(tr(
-                                        en,
-                                        "Ẩn thanh gợi ý nhãn dán (Esc)",
-                                        "Hide sticker suggestions (Esc)",
-                                    ))
-                                    .clicked()
-                                {
+                                    .on_hover_text(hide_tip);
+                                let (_, close_act) = crate::gui::theme::a11y_button(
+                                    ui,
+                                    close_resp,
+                                    hide_tip,
+                                    true,
+                                    pal,
+                                    Rounding::same(6.0),
+                                    false,
+                                );
+                                if close_act {
                                     dismiss_clicked = true;
                                 }
 
                                 let (more_slot, more_resp) =
-                                    ui.allocate_exact_size(Vec2::new(26.0, 62.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(28.0, 62.0), Sense::click());
                                 let more_center = more_slot.center();
                                 if more_resp.hovered() {
                                     ui.painter()
@@ -1906,11 +2018,7 @@ impl ZaloGuiApp {
                 self.sticker_picker_open = true;
                 self.sticker_tab = StickerTab::Search;
                 self.sticker_search_query = q.clone();
-                self.last_sticker_search_dispatched = q.clone();
-                self.sticker_search_loading = true;
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::SearchStickers { keyword: q });
-                }
+                self.dispatch_sticker_search(&q);
             }
         }
         if dismiss_clicked {
@@ -1924,14 +2032,31 @@ impl ZaloGuiApp {
             self.composer_sticker_selected = None;
             self.composer_focus_pending = true;
             if let Some(tx) = WORKER_TX.get() {
+                let op_id = self.compose.alloc_op_id();
                 let _ = tx.send(WorkerCmd::SendSticker {
+                    account_uin: self.user_uin.clone(),
                     to_id: thread_id.to_string(),
                     sticker_id: chosen.sticker_id,
                     cate_id: chosen.cate_id,
                     sticker_type: chosen.sticker_type,
                     is_group,
+                    op_id,
                 });
             }
+        }
+    }
+
+    /// Dispatch a generation-gated sticker keyword query so late responses never clobber newer queries.
+    pub(super) fn dispatch_sticker_search(&mut self, query: &str) {
+        self.last_sticker_search_dispatched = query.to_string();
+        self.sticker_search_loading = true;
+        self.sticker_search_error = None;
+        let request_id = self.sticker_search_gate.begin();
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::SearchStickers {
+                request_id,
+                keyword: query.to_string(),
+            });
         }
     }
 

@@ -3,202 +3,254 @@ use super::*;
 impl ZaloGuiApp {
     pub(super) fn render_contacts_page(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let en = self.is_en();
-        // 1. Left Contacts Menu Sidebar (300px, matching Zalo PC Danh bạ screenshot)
-        egui::SidePanel::left("contacts_left_sidebar")
-            .resizable(false)
-            .exact_width(300.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(pal.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(Margin::symmetric(12.0, 14.0)),
-            )
-            .show(ctx, |ui| {
-                // Search bar + Add friend / Create group buttons (matching Chat Sidebar header)
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let sbox_w = (ui.available_width() - 74.0).max(120.0);
-                    let (sbox_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(sbox_w, 32.0), Sense::hover());
-                    let has_q = !self.contacts_search_query.is_empty();
-                    ui.painter()
-                        .rect_filled(sbox_rect, Rounding::same(8.0), pal.bg_input);
-                    ui.painter().rect_stroke(
-                        sbox_rect,
-                        Rounding::same(8.0),
-                        Stroke::new(
-                            1.0_f32,
-                            if has_q {
-                                pal.primary.linear_multiply(0.65)
-                            } else {
-                                pal.border
-                            },
-                        ),
-                    );
-                    draw_icon_search(
-                        ui.painter(),
-                        Pos2::new(sbox_rect.left() + 15.0, sbox_rect.center().y),
-                        13.5,
-                        if has_q {
-                            pal.primary_hover
-                        } else {
-                            pal.text_muted
-                        },
-                    );
-                    let edit_min_x = sbox_rect.left() + 28.0;
-                    let edit_max_x = (sbox_rect.right() - 8.0).max(edit_min_x + 24.0);
-                    let edit_rect = Rect::from_min_max(
-                        Pos2::new(edit_min_x, sbox_rect.top() + 4.0),
-                        Pos2::new(edit_max_x, sbox_rect.bottom() - 4.0),
-                    );
-                    let mut edit_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(edit_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    edit_ui.set_clip_rect(edit_rect.intersect(ui.clip_rect()));
-                    edit_ui.add(
-                        egui::TextEdit::singleline(&mut self.contacts_search_query)
-                            .id(Id::new("contacts_sidebar_search"))
-                            .frame(false)
-                            .clip_text(true)
-                            .hint_text(crate::gui::theme::tr(en, "Tìm kiếm", "Search"))
-                            .desired_width(edit_rect.width()),
-                    );
+        let rail_w = crate::gui::layout::compute_social_rail_width(ctx.screen_rect().width());
 
-                    let (add_r, add_resp) =
-                        ui.allocate_exact_size(Vec2::new(31.0, 32.0), Sense::click());
-                    if add_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(add_r, Rounding::same(7.0), pal.bg_hover);
-                    }
-                    draw_icon_user_plus(
-                        ui.painter(),
-                        add_r.center(),
-                        16.5,
+        let render_contacts_search = |this: &mut Self, ui: &mut egui::Ui, box_w: f32| {
+            let (sbox_rect, _) =
+                ui.allocate_exact_size(Vec2::new(box_w.max(120.0), 32.0), Sense::hover());
+            let has_q = !this.contacts_search_query.is_empty();
+            ui.painter()
+                .rect_filled(sbox_rect, Rounding::same(8.0), pal.bg_input);
+            ui.painter().rect_stroke(
+                sbox_rect,
+                Rounding::same(8.0),
+                Stroke::new(
+                    1.0_f32,
+                    if has_q {
+                        pal.primary.linear_multiply(0.65)
+                    } else {
+                        pal.border
+                    },
+                ),
+            );
+            draw_icon_search(
+                ui.painter(),
+                Pos2::new(sbox_rect.left() + 15.0, sbox_rect.center().y),
+                13.5,
+                if has_q {
+                    pal.primary_hover
+                } else {
+                    pal.text_muted
+                },
+            );
+            let edit_min_x = sbox_rect.left() + 28.0;
+            let edit_max_x = (sbox_rect.right() - 8.0).max(edit_min_x + 24.0);
+            let edit_rect = Rect::from_min_max(
+                Pos2::new(edit_min_x, sbox_rect.top() + 4.0),
+                Pos2::new(edit_max_x, sbox_rect.bottom() - 4.0),
+            );
+            let mut edit_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(edit_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            edit_ui.set_clip_rect(edit_rect.intersect(ui.clip_rect()));
+            edit_ui.add(
+                egui::TextEdit::singleline(&mut this.contacts_search_query)
+                    .id(Id::new("contacts_sidebar_search"))
+                    .frame(false)
+                    .clip_text(true)
+                    .hint_text(crate::gui::theme::tr(
+                        en,
+                        "Tìm kiếm danh bạ…",
+                        "Search contacts…",
+                    ))
+                    .desired_width(edit_rect.width()),
+            );
+        };
+
+        let contacts_nav_items = [
+            (
+                ContactsSubTab::Friends,
+                lucide::USER,
+                crate::gui::theme::tr(en, "Danh sách bạn bè", "Friends list"),
+            ),
+            (
+                ContactsSubTab::Groups,
+                lucide::USERS,
+                crate::gui::theme::tr(
+                    en,
+                    "Danh sách nhóm và cộng đồng",
+                    "Groups and communities",
+                ),
+            ),
+            (
+                ContactsSubTab::FriendRequests,
+                lucide::USER_PLUS,
+                crate::gui::theme::tr(en, "Lời mời kết bạn", "Friend requests"),
+            ),
+            (
+                ContactsSubTab::GroupInvites,
+                lucide::USERS,
+                crate::gui::theme::tr(
+                    en,
+                    "Lời mời vào nhóm và cộng đồng",
+                    "Group and community invites",
+                ),
+            ),
+        ];
+
+        // 1. Left Contacts Menu Sidebar (responsive: collapses to a compact top strip below 680px)
+        if let Some(rw) = rail_w {
+            egui::SidePanel::left("contacts_left_sidebar")
+                .resizable(false)
+                .exact_width(rw)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(12.0, 14.0)),
+                )
+                .show(ctx, |ui| {
+                    // Search bar + Add friend / Create group buttons (matching Chat Sidebar header)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let sbox_w = (ui.available_width() - 74.0).max(110.0);
+                        render_contacts_search(self, ui, sbox_w);
+
+                        let (add_r, add_resp) =
+                            ui.allocate_exact_size(Vec2::new(31.0, 32.0), Sense::click());
                         if add_resp.hovered() {
-                            pal.primary_hover
-                        } else {
-                            pal.text_secondary
-                        },
-                    );
-                    if add_resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(crate::gui::theme::tr(
+                            ui.painter()
+                                .rect_filled(add_r, Rounding::same(7.0), pal.bg_hover);
+                        }
+                        draw_icon_user_plus(
+                            ui.painter(),
+                            add_r.center(),
+                            16.5,
+                            if add_resp.hovered() {
+                                pal.primary_hover
+                            } else {
+                                pal.text_secondary
+                            },
+                        );
+                        let add_lbl = crate::gui::theme::tr(
                             en,
                             "Thêm bạn qua số điện thoại",
                             "Add friend by phone number",
-                        ))
-                        .clicked()
-                    {
-                        self.phone_modal_open = true;
-                    }
+                        );
+                        let add_resp = add_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(add_lbl);
+                        let (_, add_act) = crate::gui::theme::a11y_button(
+                            ui,
+                            add_resp,
+                            add_lbl,
+                            true,
+                            pal,
+                            Rounding::same(7.0),
+                            false,
+                        );
+                        if add_act {
+                            self.phone_modal_open = true;
+                        }
 
-                    let (grp_r, grp_resp) =
-                        ui.allocate_exact_size(Vec2::new(31.0, 32.0), Sense::click());
-                    if grp_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(grp_r, Rounding::same(7.0), pal.bg_hover);
-                    }
-                    draw_icon_contacts(
-                        ui.painter(),
-                        grp_r.center(),
-                        16.5,
+                        let (grp_r, grp_resp) =
+                            ui.allocate_exact_size(Vec2::new(31.0, 32.0), Sense::click());
                         if grp_resp.hovered() {
-                            pal.primary_hover
-                        } else {
-                            pal.text_secondary
-                        },
-                    );
-                    if grp_resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(crate::gui::theme::tr(
+                            ui.painter()
+                                .rect_filled(grp_r, Rounding::same(7.0), pal.bg_hover);
+                        }
+                        draw_icon_contacts(
+                            ui.painter(),
+                            grp_r.center(),
+                            16.5,
+                            if grp_resp.hovered() {
+                                pal.primary_hover
+                            } else {
+                                pal.text_secondary
+                            },
+                        );
+                        let grp_lbl = crate::gui::theme::tr(
                             en,
                             "Danh sách nhóm và cộng đồng",
                             "Groups and communities",
-                        ))
-                        .clicked()
-                    {
-                        self.contacts_sub_tab = ContactsSubTab::Groups;
-                    }
-                });
+                        );
+                        let grp_resp = grp_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(grp_lbl);
+                        let (_, grp_act) = crate::gui::theme::a11y_button(
+                            ui,
+                            grp_resp,
+                            grp_lbl,
+                            true,
+                            pal,
+                            Rounding::same(7.0),
+                            false,
+                        );
+                        if grp_act {
+                            self.contacts_sub_tab = ContactsSubTab::Groups;
+                        }
+                    });
 
-                ui.add_space(12.0);
+                    ui.add_space(12.0);
 
-                let active_row_bg = if pal.is_dark {
-                    Color32::from_rgb(28, 56, 98) // Solid dark Zalo blue highlight (like Zalo PC screenshot)
-                } else {
-                    Color32::from_rgb(229, 241, 255)
-                };
+                    let active_row_bg = if pal.is_dark {
+                        Color32::from_rgb(28, 56, 98)
+                    } else {
+                        pal.bg_selected
+                    };
 
-                for (tab, icon, label) in [
-                    (
-                        ContactsSubTab::Friends,
-                        lucide::USER,
-                        crate::gui::theme::tr(en, "Danh sách bạn bè", "Friends list"),
-                    ),
-                    (
-                        ContactsSubTab::Groups,
-                        lucide::USERS,
-                        crate::gui::theme::tr(
-                            en,
-                            "Danh sách nhóm và cộng đồng",
-                            "Groups and communities",
-                        ),
-                    ),
-                    (
-                        ContactsSubTab::FriendRequests,
-                        lucide::USER_PLUS,
-                        crate::gui::theme::tr(en, "Lời mời kết bạn", "Friend requests"),
-                    ),
-                    (
-                        ContactsSubTab::GroupInvites,
-                        lucide::USERS,
-                        crate::gui::theme::tr(
-                            en,
-                            "Lời mời vào nhóm và cộng đồng",
-                            "Group and community invites",
-                        ),
-                    ),
-                ] {
-                    let active = self.contacts_sub_tab == tab;
-                    let (row_r, row_resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-                    if active {
-                        ui.painter()
-                            .rect_filled(row_r, Rounding::same(8.0), active_row_bg);
-                    } else if row_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(row_r, Rounding::same(8.0), pal.bg_hover);
-                    }
-                    draw_lucide_icon(
-                        ui.painter(),
-                        Pos2::new(row_r.left() + 20.0, row_r.center().y),
-                        icon,
-                        17.0,
+                    for (tab, icon, label) in contacts_nav_items {
+                        let active = self.contacts_sub_tab == tab;
+                        let (row_r, row_resp) = ui
+                            .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
                         if active {
-                            Color32::WHITE
+                            ui.painter()
+                                .rect_filled(row_r, Rounding::same(8.0), active_row_bg);
+                        } else if row_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(row_r, Rounding::same(8.0), pal.bg_hover);
+                        }
+                        let icon_col = if active {
+                            if pal.is_dark {
+                                Color32::WHITE
+                            } else {
+                                pal.primary_hover
+                            }
                         } else {
                             pal.text_secondary
-                        },
-                    );
-                    ui.painter().text(
-                        Pos2::new(row_r.left() + 44.0, row_r.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        FontId::proportional(13.5),
-                        if active {
-                            Color32::WHITE
+                        };
+                        let text_col = if active {
+                            if pal.is_dark {
+                                Color32::WHITE
+                            } else {
+                                pal.text_primary
+                            }
                         } else {
                             pal.text_primary
-                        },
-                    );
-                    if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        self.contacts_sub_tab = tab;
+                        };
+                        draw_lucide_icon(
+                            ui.painter(),
+                            Pos2::new(row_r.left() + 20.0, row_r.center().y),
+                            icon,
+                            17.0,
+                            icon_col,
+                        );
+                        ui.painter().text(
+                            Pos2::new(row_r.left() + 44.0, row_r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(13.5),
+                            text_col,
+                        );
+                        let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        let (_, row_act) = crate::gui::theme::a11y_tab(
+                            ui,
+                            row_resp,
+                            label,
+                            active,
+                            true,
+                            pal,
+                            Rounding::same(8.0),
+                        );
+                        if row_act {
+                            self.contacts_sub_tab = tab;
+                        }
+                        ui.add_space(4.0);
                     }
-                    ui.add_space(4.0);
-                }
-            });
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
@@ -254,44 +306,97 @@ impl ZaloGuiApp {
                     pal.text_primary,
                 );
 
-                let q_low = self.contacts_search_query.trim().to_lowercase();
-                let q_fold = fold_vn_search(&q_low);
+                if rail_w.is_none() {
+                    egui::Frame::none()
+                        .fill(pal.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                let cw = ui.available_width();
+                                render_contacts_search(self, ui, (cw - 80.0).max(140.0));
+                                if crate::gui::theme::a11y_compact_button(
+                                    ui,
+                                    lucide::USER_PLUS,
+                                    crate::gui::theme::tr(
+                                        en,
+                                        "Tìm qua SĐT",
+                                        "Find by phone",
+                                    ),
+                                    crate::gui::theme::MIN_HIT_TARGET,
+                                )
+                                .clicked()
+                                {
+                                    self.phone_modal_open = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for (tab, _, label) in contacts_nav_items {
+                                    let active = self.contacts_sub_tab == tab;
+                                    let pill = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.0)
+                                            .color(if active {
+                                                pal.primary_fg
+                                            } else {
+                                                pal.text_primary
+                                            }),
+                                    )
+                                    .fill(if active { pal.primary } else { pal.bg_elevated })
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(68.0, 28.0));
+                                    let resp = ui.add(pill).on_hover_cursor(CursorIcon::PointingHand);
+                                    let (_, act) = crate::gui::theme::a11y_tab(
+                                        ui,
+                                        resp,
+                                        label,
+                                        active,
+                                        true,
+                                        pal,
+                                        Rounding::same(8.0),
+                                    );
+                                    if act {
+                                        self.contacts_sub_tab = tab;
+                                    }
+                                }
+                            });
+                        });
+                }
+
                 let mut open_thread_id: Option<(String, bool)> = None;
+                let mut view_timeline_uid: Option<(String, String, Option<String>)> = None;
+                let mut toggle_pin_action: Option<(String, bool, bool)> = None;
+                let mut open_phone_modal = false;
 
                 egui::ScrollArea::vertical()
                     .id_salt(("contacts_main_scroll", self.contacts_sub_tab as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let pad_x = if rail_w.is_none() { 12.0 } else { 24.0 };
                         egui::Frame::none()
-                            .inner_margin(Margin::symmetric(24.0, 18.0))
+                            .inner_margin(Margin::symmetric(pad_x, 16.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 match self.contacts_sub_tab {
                                     ContactsSubTab::Friends | ContactsSubTab::Groups => {
                                         let want_group =
                                             self.contacts_sub_tab == ContactsSubTab::Groups;
-                                        let mut items: Vec<(String, String, Option<String>, bool)> =
-                                            self.threads
-                                                .iter()
-                                                .filter(|t| {
-                                                    t.is_group == want_group
-                                                        && !t.name.contains("Cloud của tôi")
-                                                        && matches_vn_query(
-                                                            &t.name, &q_low, &q_fold,
-                                                        )
-                                                })
-                                                .map(|t| {
-                                                    (
-                                                        t.id.clone(),
-                                                        t.name.clone(),
-                                                        t.avatar.clone(),
-                                                        t.is_group,
-                                                    )
-                                                })
-                                                .collect();
-                                        items.sort_by(|a, b| {
-                                            fold_vn_search(&a.1).cmp(&fold_vn_search(&b.1))
-                                        });
+                                        let items = crate::gui::compose_state::filter_and_sort_contact_threads(
+                                            &self.threads,
+                                            want_group,
+                                            &self.friend_ids,
+                                            &self.user_uin,
+                                            &self.friend_status_map,
+                                            &self.user_send2me_id,
+                                            &self.user_online_map,
+                                            &self.unread_counts,
+                                            &self.contacts_search_query,
+                                            self.contacts_sort_order,
+                                            self.contacts_filter,
+                                        );
 
                                         ui.label(
                                             RichText::new(if want_group {
@@ -304,7 +409,7 @@ impl ZaloGuiApp {
                                                     format!("Nhóm và cộng đồng ({})", items.len())
                                                 }
                                             } else if en {
-                                                format!("Friends ({})", items.len())
+                                                format!("Confirmed friends ({})", items.len())
                                             } else {
                                                 format!("Bạn bè ({})", items.len())
                                             })
@@ -318,115 +423,188 @@ impl ZaloGuiApp {
                                             .fill(pal.bg_sidebar)
                                             .stroke(Stroke::new(1.0_f32, pal.border))
                                             .rounding(Rounding::same(10.0))
-                                            .inner_margin(Margin::symmetric(20.0, 16.0))
+                                            .inner_margin(Margin::symmetric(16.0, 14.0))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
-                                                // Filter Toolbar Row (`🔍 Tìm bạn...` | `Tên (A-Z) ▾` | `Tất cả ▾`)
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                                    let fb_w = 270.0_f32;
-                                                    let (fb_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::new(fb_w, 34.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        fb_rect,
+                                                // Working Sort & Filter pills (single search lives in sidebar/top bar)
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                                    let sort_lbl = match self.contacts_sort_order {
+                                                        crate::gui::compose_state::ContactsSortOrder::NameAsc => {
+                                                            crate::gui::theme::tr(en, "Tên (A–Z)", "Name (A–Z)")
+                                                        }
+                                                        crate::gui::compose_state::ContactsSortOrder::NameDesc => {
+                                                            crate::gui::theme::tr(en, "Tên (Z–A)", "Name (Z–A)")
+                                                        }
+                                                        crate::gui::compose_state::ContactsSortOrder::RecentActivity => {
+                                                            crate::gui::theme::tr(en, "Hoạt động gần đây", "Recent activity")
+                                                        }
+                                                    };
+                                                    let sort_btn_txt = format!("{sort_lbl}  {}", lucide::CHEVRON_DOWN);
+                                                    let sort_btn = egui::Button::new(
+                                                        RichText::new(sort_btn_txt)
+                                                            .size(12.2)
+                                                            .color(pal.text_primary),
+                                                    )
+                                                    .fill(pal.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .rounding(Rounding::same(8.0))
+                                                    .min_size(Vec2::new(124.0, 32.0));
+                                                    let sort_resp = ui
+                                                        .add(sort_btn)
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(crate::gui::theme::tr(
+                                                            en,
+                                                            "Đổi thứ tự sắp xếp",
+                                                            "Change sort order",
+                                                        ));
+                                                    let (_, sort_act) = crate::gui::theme::a11y_button(
+                                                        ui,
+                                                        sort_resp,
+                                                        sort_lbl,
+                                                        true,
+                                                        pal,
                                                         Rounding::same(8.0),
-                                                        pal.bg_input,
+                                                        false,
                                                     );
-                                                    ui.painter().rect_stroke(
-                                                        fb_rect,
-                                                        Rounding::same(8.0),
-                                                        Stroke::new(1.0_f32, pal.border),
-                                                    );
-                                                    draw_icon_search(
-                                                        ui.painter(),
-                                                        Pos2::new(
-                                                            fb_rect.left() + 15.0,
-                                                            fb_rect.center().y,
-                                                        ),
-                                                        13.5,
-                                                        pal.text_muted,
-                                                    );
-                                                    let fb_min_x = fb_rect.left() + 29.0;
-                                                    let fb_max_x = (fb_rect.right() - 8.0).max(fb_min_x + 24.0);
-                                                    let fb_edit = Rect::from_min_max(
-                                                        Pos2::new(
-                                                            fb_min_x,
-                                                            fb_rect.top() + 5.0,
-                                                        ),
-                                                        Pos2::new(
-                                                            fb_max_x,
-                                                            fb_rect.bottom() - 5.0,
-                                                        ),
-                                                    );
-                                                    let mut fb_ui = ui.new_child(
-                                                        egui::UiBuilder::new()
-                                                            .max_rect(fb_edit)
-                                                            .layout(Layout::left_to_right(Align::Center)),
-                                                    );
-                                                    fb_ui.set_clip_rect(fb_edit.intersect(ui.clip_rect()));
-                                                    fb_ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut self.contacts_search_query,
-                                                        )
-                                                        .id(Id::new("contacts_main_filter_input"))
-                                                        .frame(false)
-                                                        .clip_text(true)
-                                                        .hint_text(if want_group {
-                                                            crate::gui::theme::tr(
-                                                                en,
-                                                                "Tìm nhóm...",
-                                                                "Search groups...",
-                                                            )
-                                                        } else {
-                                                            crate::gui::theme::tr(
-                                                                en,
-                                                                "Tìm bạn...",
-                                                                "Search friends...",
-                                                            )
-                                                        })
-                                                        .desired_width(fb_edit.width()),
-                                                    );
+                                                    if sort_act {
+                                                        self.contacts_sort_order = self.contacts_sort_order.cycle();
+                                                    }
 
-                                                    for pill_txt in [
-                                                        format!(
-                                                            "{}  {}",
+                                                    let filter_lbl = match self.contacts_filter {
+                                                        crate::gui::compose_state::ContactsPresenceFilter::All => {
+                                                            crate::gui::theme::tr(en, "Tất cả", "All")
+                                                        }
+                                                        crate::gui::compose_state::ContactsPresenceFilter::OnlineOnly => {
+                                                            crate::gui::theme::tr(en, "Đang trực tuyến", "Online")
+                                                        }
+                                                        crate::gui::compose_state::ContactsPresenceFilter::UnreadOnly => {
+                                                            crate::gui::theme::tr(en, "Chưa đọc", "Unread")
+                                                        }
+                                                    };
+                                                    let filter_active = self.contacts_filter
+                                                        != crate::gui::compose_state::ContactsPresenceFilter::All;
+                                                    let filter_txt = format!(
+                                                        "{}  {filter_lbl}  {}",
+                                                        lucide::SLIDERS,
+                                                        lucide::CHEVRON_DOWN
+                                                    );
+                                                    let filter_btn = egui::Button::new(
+                                                        RichText::new(filter_txt)
+                                                            .size(12.2)
+                                                            .color(if filter_active {
+                                                                pal.primary_hover
+                                                            } else {
+                                                                pal.text_primary
+                                                            }),
+                                                    )
+                                                    .fill(if filter_active {
+                                                        pal.soft_tint(pal.primary)
+                                                    } else {
+                                                        pal.bg_input
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        if filter_active {
+                                                            pal.soft_stroke(pal.primary)
+                                                        } else {
+                                                            pal.border
+                                                        },
+                                                    ))
+                                                    .rounding(Rounding::same(8.0))
+                                                    .min_size(Vec2::new(112.0, 32.0));
+                                                    let filter_resp = ui
+                                                        .add(filter_btn)
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(crate::gui::theme::tr(
+                                                            en,
+                                                            "Lọc danh sách liên hệ",
+                                                            "Filter contacts list",
+                                                        ));
+                                                    let (_, filter_act) = crate::gui::theme::a11y_button(
+                                                        ui,
+                                                        filter_resp,
+                                                        filter_lbl,
+                                                        true,
+                                                        pal,
+                                                        Rounding::same(8.0),
+                                                        false,
+                                                    );
+                                                    if filter_act {
+                                                        self.contacts_filter = self.contacts_filter.cycle();
+                                                    }
+
+                                                    if filter_active || !self.contacts_search_query.trim().is_empty() {
+                                                        if crate::gui::theme::a11y_compact_button(
+                                                            ui,
+                                                            crate::gui::theme::tr(en, "Đặt lại", "Reset"),
                                                             crate::gui::theme::tr(
                                                                 en,
-                                                                "Tên (A-Z)",
-                                                                "Name (A-Z)",
+                                                                "Xóa lọc danh bạ",
+                                                                "Reset contact filters",
                                                             ),
-                                                            lucide::CHEVRON_DOWN
-                                                        ),
-                                                        format!(
-                                                            "{}  {}  {}",
-                                                            lucide::SLIDERS,
-                                                            crate::gui::theme::tr(
-                                                                en,
-                                                                "Tất cả",
-                                                                "All",
-                                                            ),
-                                                            lucide::CHEVRON_DOWN
-                                                        ),
-                                                    ] {
-                                                        let btn = egui::Button::new(
-                                                            RichText::new(pill_txt)
-                                                                .size(12.2)
-                                                                .color(pal.text_primary),
+                                                            crate::gui::theme::MIN_ACTION_HIT_WIDTH,
                                                         )
-                                                        .fill(pal.bg_input)
-                                                        .stroke(Stroke::new(1.0_f32, pal.border))
-                                                        .rounding(Rounding::same(8.0))
-                                                        .min_size(Vec2::new(126.0, 34.0));
-                                                        let _ = ui.add(btn);
+                                                        .clicked()
+                                                        {
+                                                            self.contacts_filter =
+                                                                crate::gui::compose_state::ContactsPresenceFilter::All;
+                                                            self.contacts_search_query.clear();
+                                                        }
                                                     }
                                                 });
 
                                                 ui.add_space(10.0);
 
+                                                if items.is_empty() {
+                                                    ui.vertical_centered(|ui| {
+                                                        ui.add_space(20.0);
+                                                        let empty_msg = if !self.friends_loaded && !want_group {
+                                                            crate::gui::theme::tr(
+                                                                en,
+                                                                "Đang đồng bộ danh sách bạn bè…",
+                                                                "Syncing confirmed friends list…",
+                                                            )
+                                                        } else if !self.contacts_search_query.trim().is_empty()
+                                                            || self.contacts_filter
+                                                                != crate::gui::compose_state::ContactsPresenceFilter::All
+                                                        {
+                                                            crate::gui::theme::tr(
+                                                                en,
+                                                                "Không có liên hệ nào khớp bộ lọc hiện tại.",
+                                                                "No contacts match the active filter.",
+                                                            )
+                                                        } else if want_group {
+                                                            crate::gui::theme::tr(
+                                                                en,
+                                                                "Chưa có nhóm nào trong danh bạ.",
+                                                                "No groups loaded yet.",
+                                                            )
+                                                        } else {
+                                                            crate::gui::theme::tr(
+                                                                en,
+                                                                "Chưa có bạn bè đã xác nhận.",
+                                                                "No confirmed friends loaded yet.",
+                                                            )
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(empty_msg)
+                                                                .size(13.0)
+                                                                .color(pal.text_muted),
+                                                        );
+                                                        ui.add_space(12.0);
+                                                    });
+                                                }
+
                                                 let mut current_letter = String::new();
-                                                for (tid, tname, tava, is_grp) in items {
+                                                for row in items {
+                                                    let tid = row.id;
+                                                    let tname = row.name;
+                                                    let tava = row.avatar;
+                                                    let is_grp = row.is_group;
+                                                    let show_letters = !want_group
+                                                        && self.contacts_sort_order
+                                                            != crate::gui::compose_state::ContactsSortOrder::RecentActivity;
                                                     let first_ch = tname
                                                         .trim()
                                                         .chars()
@@ -434,7 +612,7 @@ impl ZaloGuiApp {
                                                         .unwrap_or('#')
                                                         .to_uppercase()
                                                         .to_string();
-                                                    if !want_group && first_ch != current_letter {
+                                                    if show_letters && first_ch != current_letter {
                                                         current_letter = first_ch.clone();
                                                         ui.add_space(10.0);
                                                         ui.label(
@@ -447,11 +625,35 @@ impl ZaloGuiApp {
                                                     }
 
                                                     let row_w = ui.available_width();
-                                                    let (r, resp) = ui.allocate_exact_size(
+                                                    let (r, _) = ui.allocate_exact_size(
                                                         Vec2::new(row_w, 60.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let row_open_rect = Rect::from_min_max(
+                                                        r.min,
+                                                        Pos2::new(
+                                                            (r.right() - 42.0).max(r.left() + 40.0),
+                                                            r.bottom(),
+                                                        ),
+                                                    );
+                                                    let row_resp = ui.interact(
+                                                        row_open_rect,
+                                                        Id::new(("contact_row_open", &tid)),
                                                         Sense::click(),
                                                     );
-                                                    if resp.hovered() {
+                                                    let menu_rect = Rect::from_center_size(
+                                                        Pos2::new(r.right() - 18.0, r.center().y),
+                                                        Vec2::splat(28.0),
+                                                    );
+                                                    let menu_btn_id = Id::new(("contact_row_menu_btn", &tid));
+                                                    let menu_popup_id = Id::new(("contact_row_menu_popup", &tid));
+                                                    let menu_resp = ui.interact(
+                                                        menu_rect,
+                                                        menu_btn_id,
+                                                        Sense::click(),
+                                                    );
+
+                                                    if row_resp.hovered() || menu_resp.hovered() {
                                                         ui.painter().rect_filled(
                                                             r,
                                                             Rounding::same(8.0),
@@ -471,16 +673,30 @@ impl ZaloGuiApp {
                                                     ui.painter().text(
                                                         Pos2::new(r.left() + 60.0, r.center().y),
                                                         egui::Align2::LEFT_CENTER,
-                                                        &tname,
+                                                        truncate_chars(
+                                                            &tname,
+                                                            ((row_w - 110.0) / 8.0).max(12.0) as usize,
+                                                        ),
                                                         FontId::proportional(14.2),
                                                         pal.text_primary,
                                                     );
+                                                    if menu_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            menu_rect,
+                                                            Rounding::same(6.0),
+                                                            pal.bg_elevated,
+                                                        );
+                                                    }
                                                     ui.painter().text(
-                                                        Pos2::new(r.right() - 16.0, r.center().y),
-                                                        egui::Align2::RIGHT_CENTER,
+                                                        menu_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
                                                         "•••",
                                                         FontId::proportional(13.0),
-                                                        pal.text_muted,
+                                                        if menu_resp.hovered() {
+                                                            pal.text_primary
+                                                        } else {
+                                                            pal.text_muted
+                                                        },
                                                     );
                                                     ui.painter().line_segment(
                                                         [
@@ -492,15 +708,123 @@ impl ZaloGuiApp {
                                                             pal.border.linear_multiply(0.45),
                                                         ),
                                                     );
-                                                    if resp
+
+                                                    let row_resp = row_resp
                                                         .on_hover_cursor(CursorIcon::PointingHand)
                                                         .on_hover_text(crate::gui::theme::tr(
                                                             en,
                                                             "Bấm để mở cuộc trò chuyện",
                                                             "Click to open conversation",
-                                                        ))
-                                                        .clicked()
+                                                        ));
+                                                    let (_, row_act) = crate::gui::theme::a11y_list_option(
+                                                        ui,
+                                                        row_resp.clone(),
+                                                        &tname,
+                                                        false,
+                                                        pal,
+                                                        Rounding::same(8.0),
+                                                    );
+                                                    let menu_a11y = if en {
+                                                        format!("More actions for {tname}")
+                                                    } else {
+                                                        format!("Tùy chọn cho {tname}")
+                                                    };
+                                                    let menu_resp = menu_resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(&menu_a11y);
+                                                    let (_, menu_act) = crate::gui::theme::a11y_button(
+                                                        ui,
+                                                        menu_resp.clone(),
+                                                        &menu_a11y,
+                                                        true,
+                                                        pal,
+                                                        Rounding::same(6.0),
+                                                        false,
+                                                    );
+                                                    if menu_act
+                                                        || crate::gui::theme::a11y_context_menu_shortcut(
+                                                            ui,
+                                                            &row_resp,
+                                                        )
                                                     {
+                                                        ui.ctx().memory_mut(|m| m.open_popup(menu_popup_id));
+                                                    }
+                                                    let is_pinned = self
+                                                        .settings
+                                                        .pinned_threads
+                                                        .contains(&tid);
+                                                    egui::popup::popup_above_or_below_widget(
+                                                        ui,
+                                                        menu_popup_id,
+                                                        &menu_resp,
+                                                        egui::AboveOrBelow::Below,
+                                                        egui::PopupCloseBehavior::CloseOnClick,
+                                                        |ui| {
+                                                            ui.set_min_width(170.0);
+                                                            if crate::gui::theme::a11y_compact_button(
+                                                                ui,
+                                                                crate::gui::theme::tr(
+                                                                    en,
+                                                                    "Mở đoạn chat",
+                                                                    "Open chat",
+                                                                ),
+                                                                &tname,
+                                                                crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                open_thread_id = Some((tid.clone(), is_grp));
+                                                                ui.close_menu();
+                                                            }
+                                                            if !is_grp
+                                                                && crate::gui::theme::a11y_compact_button(
+                                                                    ui,
+                                                                    crate::gui::theme::tr(
+                                                                        en,
+                                                                        "Xem Nhật ký",
+                                                                        "View Timeline",
+                                                                    ),
+                                                                    &tname,
+                                                                    crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                view_timeline_uid = Some((
+                                                                    tid.clone(),
+                                                                    tname.clone(),
+                                                                    tava.clone(),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            let pin_lbl = if is_pinned {
+                                                                crate::gui::theme::tr(
+                                                                    en,
+                                                                    "Bỏ ghim hội thoại",
+                                                                    "Unpin conversation",
+                                                                )
+                                                            } else {
+                                                                crate::gui::theme::tr(
+                                                                    en,
+                                                                    "Ghim hội thoại",
+                                                                    "Pin conversation",
+                                                                )
+                                                            };
+                                                            if crate::gui::theme::a11y_compact_button(
+                                                                ui,
+                                                                pin_lbl,
+                                                                pin_lbl,
+                                                                crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                toggle_pin_action =
+                                                                    Some((tid.clone(), is_grp, !is_pinned));
+                                                                ui.close_menu();
+                                                            }
+                                                        },
+                                                    );
+
+                                                    if row_act {
                                                         open_thread_id = Some((tid, is_grp));
                                                     }
                                                 }
@@ -508,34 +832,70 @@ impl ZaloGuiApp {
                                     }
                                     ContactsSubTab::FriendRequests
                                     | ContactsSubTab::GroupInvites => {
-                                        ui.vertical_centered(|ui| {
-                                            ui.add_space(60.0);
-                                            ui.label(
-                                                RichText::new(crate::gui::theme::tr(
-                                                    en,
-                                                    "Chưa có lời mời mới nào đang chờ xử lý.",
-                                                    "No pending invites yet.",
-                                                ))
-                                                .size(14.0)
-                                                .color(pal.text_muted),
+                                        let inv_state =
+                                            crate::gui::compose_state::classify_invites_panel_state(
+                                                false, None, 0,
                                             );
-                                            ui.add_space(10.0);
-                                            if ui
-                                                .button(
-                                                    RichText::new(format!(
-                                                        "{} {}",
-                                                        lucide::SEARCH,
+                                        let is_fr = self.contacts_sub_tab
+                                            == ContactsSubTab::FriendRequests;
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space(56.0);
+                                            let title_msg = match inv_state {
+                                                Some(crate::gui::compose_state::InvitesPanelState::UnsupportedByClient) => {
+                                                    if is_fr {
                                                         crate::gui::theme::tr(
                                                             en,
-                                                            "Tìm bạn qua số điện thoại",
-                                                            "Find friends by phone number",
+                                                            "Chưa hỗ trợ đồng bộ hộp thư lời mời kết bạn trong phiên bản này.\nVui lòng kiểm tra trên điện thoại hoặc tìm bạn qua SĐT.",
+                                                            "Server friend-request inbox sync is not supported yet in ctdozlite.\nCheck Zalo on your phone or add friends by phone number below.",
                                                         )
-                                                    ))
-                                                    .size(12.5),
-                                                )
-                                                .clicked()
+                                                    } else {
+                                                        crate::gui::theme::tr(
+                                                            en,
+                                                            "Chưa hỗ trợ đồng bộ lời mời vào nhóm trong phiên bản này.\nVui lòng xác nhận lời mời trên ứng dụng Zalo điện thoại.",
+                                                            "Server group-invite inbox sync is not supported yet in ctdozlite.\nRespond to group invites in the Zalo mobile app.",
+                                                        )
+                                                    }
+                                                }
+                                                Some(crate::gui::compose_state::InvitesPanelState::Failed) => {
+                                                    crate::gui::theme::tr(
+                                                        en,
+                                                        "Không thể tải danh sách lời mời.",
+                                                        "Failed to load invitations.",
+                                                    )
+                                                }
+                                                _ => crate::gui::theme::tr(
+                                                    en,
+                                                    "Không có lời mời nào.",
+                                                    "No pending invitations.",
+                                                ),
+                                            };
+                                            ui.label(
+                                                RichText::new(title_msg)
+                                                    .size(13.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                            ui.add_space(12.0);
+                                            if crate::gui::theme::a11y_compact_button(
+                                                ui,
+                                                format!(
+                                                    "{} {}",
+                                                    lucide::SEARCH,
+                                                    crate::gui::theme::tr(
+                                                        en,
+                                                        "Tìm bạn qua số điện thoại",
+                                                        "Find friends by phone number",
+                                                    )
+                                                ),
+                                                crate::gui::theme::tr(
+                                                    en,
+                                                    "Tìm bạn qua số điện thoại",
+                                                    "Find friends by phone number",
+                                                ),
+                                                crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                                            )
+                                            .clicked()
                                             {
-                                                self.phone_modal_open = true;
+                                                open_phone_modal = true;
                                             }
                                         });
                                     }
@@ -543,12 +903,48 @@ impl ZaloGuiApp {
                             });
                     });
 
+                if open_phone_modal {
+                    self.phone_modal_open = true;
+                }
+                if let Some((tid, is_grp, pin)) = toggle_pin_action {
+                    self.toggle_thread_pin(tid, is_grp, pin);
+                }
+                if let Some((uid, tname, tava)) = view_timeline_uid {
+                    self.contacts_view_open = false;
+                    self.feed_modal_open = true;
+                    self.feed_modal_tab = FeedModalTab::Profile;
+                    self.feed_target_uid = uid.clone();
+                    self.feed_profile_error = None;
+                    self.feed_profile = Some(crate::feed::SocialUserProfile {
+                        uid: uid.clone(),
+                        username: String::new(),
+                        display_name: tname,
+                        zalo_name: String::new(),
+                        avatar_url: tava.unwrap_or_default(),
+                        cover_url: String::new(),
+                        gender: 0,
+                        sdob: String::new(),
+                        status: String::new(),
+                        is_friend: true,
+                        last_action_time: None,
+                    });
+                    if let Some(tx) = WORKER_TX.get() {
+                        let _ = tx.send(WorkerCmd::FetchSocialProfile { target_uid: uid });
+                    }
+                    self.trigger_feed_timeline_load();
+                }
+
                 if let Some((tid, is_grp)) = open_thread_id {
                     if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
                         let have = self.threads[idx].messages.len();
-                        self.selected_thread_index = idx;
-                        self.contacts_view_open = false;
-                        self.thread_filter = ThreadFilter::All;
+                        self.open_conversation_index(
+                            idx,
+                            crate::gui::compose_state::OpenConversationOpts {
+                                dismiss_overlays: true,
+                                reset_filter_to_all: true,
+                                ..Default::default()
+                            },
+                        );
                         if is_grp {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
@@ -569,6 +965,7 @@ impl ZaloGuiApp {
             return;
         }
         self.feed_loading_timeline = true;
+        self.feed_timeline_error = None;
         let (friend_uids, shared_media_by_uid) =
             collect_friend_shared_media_from_threads(&self.threads, &self.user_uin);
         if let Some(tx) = WORKER_TX.get() {
@@ -581,16 +978,18 @@ impl ZaloGuiApp {
 
     pub(super) fn render_feed_page(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let en = self.is_en();
-        egui::SidePanel::left("feed_friends_sidebar")
-            .resizable(false)
-            .exact_width(292.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(pal.bg_sidebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(Margin::symmetric(14.0, 14.0)),
-            )
-            .show(ctx, |ui| {
+        let rail_w = crate::gui::layout::compute_social_rail_width(ctx.screen_rect().width());
+        if let Some(rw) = rail_w {
+            egui::SidePanel::left("feed_friends_sidebar")
+                .resizable(false)
+                .exact_width(rw)
+                .frame(
+                    egui::Frame::none()
+                        .fill(pal.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(14.0, 14.0)),
+                )
+                .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(crate::gui::theme::tr(en, "Tường nhà", "Timeline"))
@@ -847,11 +1246,47 @@ impl ZaloGuiApp {
                         }
                     });
             });
+        }
 
         // Main Central Panel — Social Timeline Stream
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
             .show(ctx, |ui| {
+                if rail_w.is_none() {
+                    egui::Frame::none()
+                        .fill(pal.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.feed_search_query)
+                                        .desired_width((ui.available_width() - 120.0).max(120.0))
+                                        .hint_text(crate::gui::theme::tr(
+                                            en,
+                                            "Tìm trên Nhật ký…",
+                                            "Search timeline…",
+                                        )),
+                                );
+                                let refresh_lbl = format!(
+                                    "{} {}",
+                                    lucide::REFRESH,
+                                    crate::gui::theme::tr(en, "Làm mới", "Refresh")
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !self.feed_loading_timeline,
+                                        egui::Button::new(RichText::new(refresh_lbl).size(12.0))
+                                            .min_size(Vec2::new(76.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_feed_timeline_load();
+                                }
+                            });
+                        });
+                }
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::hover());
                 ui.painter()
@@ -864,8 +1299,8 @@ impl ZaloGuiApp {
                     Stroke::new(1.0_f32, pal.border),
                 );
                 let tab_inner = Rect::from_min_max(
-                    Pos2::new(hdr_rect.left() + 24.0, hdr_rect.top() + 10.0),
-                    Pos2::new(hdr_rect.right() - 24.0, hdr_rect.bottom() - 10.0),
+                    Pos2::new(hdr_rect.left() + 18.0, hdr_rect.top() + 10.0),
+                    Pos2::new(hdr_rect.right() - 18.0, hdr_rect.bottom() - 10.0),
                 );
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tab_inner), |ui| {
                     ui.horizontal_centered(|ui| {
@@ -880,15 +1315,6 @@ impl ZaloGuiApp {
                                 FeedModalTab::Avatars,
                                 lucide::IMAGE,
                                 crate::gui::theme::tr(en, "Kho Ảnh Cá Nhân", "My Photos"),
-                            ),
-                            (
-                                FeedModalTab::Packet50001,
-                                lucide::FILE_TEXT,
-                                crate::gui::theme::tr(
-                                    en,
-                                    "Giao thức Feed (Cmd 50001)",
-                                    "Feed Protocol (Cmd 50001)",
-                                ),
                             ),
                         ] {
                             let active = self.feed_modal_tab == tab;
@@ -909,18 +1335,27 @@ impl ZaloGuiApp {
                                 Stroke::new(1.0_f32, pal.border)
                             })
                             .rounding(Rounding::same(8.0))
-                            .min_size(Vec2::new(145.0, 34.0));
-                            if ui
+                            .min_size(Vec2::new(136.0, 34.0));
+                            let resp = ui
                                 .add(btn)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let (_, tab_act) = crate::gui::theme::a11y_tab(
+                                ui,
+                                resp,
+                                title,
+                                active,
+                                true,
+                                pal,
+                                Rounding::same(8.0),
+                            );
+                            if tab_act {
                                 self.feed_modal_tab = tab;
                                 if tab == FeedModalTab::Avatars
                                     && self.feed_avatars.is_empty()
                                     && !self.feed_loading_avatars
                                 {
                                     self.feed_loading_avatars = true;
+                                    self.feed_avatars_error = None;
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::FetchMySocialAvatars {
                                             page: 1,
@@ -939,11 +1374,11 @@ impl ZaloGuiApp {
                     .show(ui, |ui| {
                         let avail = ui.available_width();
                         let feed_col_w = if avail.is_finite() {
-                            (avail - 48.0).clamp(420.0, 680.0)
+                            (avail - 32.0).clamp(260.0, 680.0)
                         } else {
                             520.0
                         };
-                        let side_pad = ((avail - feed_col_w) * 0.5).max(16.0);
+                        let side_pad = ((avail - feed_col_w) * 0.5).max(12.0);
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
                             ui.add_space(side_pad);
@@ -956,9 +1391,6 @@ impl ZaloGuiApp {
                                     FeedModalTab::Avatars => {
                                         self.render_feed_avatars_column(ui, pal, feed_col_w);
                                     }
-                                    FeedModalTab::Packet50001 => {
-                                        self.render_feed_packet_column(ui, pal, feed_col_w);
-                                    }
                                 }
                                 ui.add_space(32.0);
                             });
@@ -969,7 +1401,115 @@ impl ZaloGuiApp {
 
     fn render_feed_timeline_column(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, col_w: f32) {
         let en = self.is_en();
-        // 1. Selected Friend Header Banner (if filtering by a specific friend)
+        // 1. Profile summary / selected friend header banner
+        if self.feed_loading_profile && self.feed_profile.is_none() {
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(14.0))
+                .inner_margin(Margin::same(16.0))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 32.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(crate::gui::theme::tr(
+                            en,
+                            "Đang tải hồ sơ cá nhân…",
+                            "Loading profile…",
+                        ));
+                    });
+                });
+            ui.add_space(14.0);
+        } else if let Some(ref prof_err) = self.feed_profile_error.clone() {
+            egui::Frame::none()
+                .fill(pal.soft_tint(pal.danger))
+                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 28.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(if en {
+                                format!("Could not load profile: {prof_err}")
+                            } else {
+                                format!("Không tải được hồ sơ: {prof_err}")
+                            })
+                            .size(12.5)
+                            .color(pal.danger_text),
+                        );
+                        if !self.feed_target_uid.is_empty()
+                            && crate::gui::theme::a11y_compact_button(
+                                ui,
+                                crate::gui::theme::tr(en, "Thử lại", "Retry"),
+                                crate::gui::theme::tr(en, "Thử tải lại hồ sơ", "Retry profile load"),
+                                crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                            )
+                            .clicked()
+                        {
+                            self.feed_loading_profile = true;
+                            self.feed_profile_error = None;
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::FetchSocialProfile {
+                                    target_uid: self.feed_target_uid.clone(),
+                                });
+                            }
+                        }
+                    });
+                });
+            ui.add_space(14.0);
+        } else if self.feed_profile.is_none() && self.feed_target_uid.is_empty() {
+            let my_disp = if self.user_name.trim().is_empty() {
+                crate::gui::theme::tr(en, "Tài khoản Zalo của tôi", "My Zalo Profile")
+            } else {
+                self.user_name.trim()
+            };
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(14.0))
+                .inner_margin(Margin::symmetric(18.0, 14.0))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 36.0);
+                    ui.horizontal(|ui| {
+                        let (av_r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                        paint_user_avatar(
+                            ui.painter(),
+                            av_r.center(),
+                            24.0,
+                            my_disp,
+                            false,
+                            self.user_avatar.as_deref(),
+                            &self.sticker_textures,
+                            &mut self.loading_stickers,
+                        );
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(my_disp)
+                                    .size(15.5)
+                                    .color(pal.text_primary)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(if self.user_uin.is_empty() {
+                                    crate::gui::theme::tr(
+                                        en,
+                                        "Nhật ký cá nhân & bạn bè",
+                                        "Personal & friends timeline",
+                                    )
+                                    .to_string()
+                                } else {
+                                    format!("UID: {}", self.user_uin)
+                                })
+                                .size(11.8)
+                                .color(pal.text_muted),
+                            );
+                        });
+                    });
+                });
+            ui.add_space(14.0);
+        }
         if let Some(prof) = self.feed_profile.clone() {
             let (prof_name, prof_ava) = resolve_feed_author_identity(
                 &prof.uid,
@@ -1021,6 +1561,7 @@ impl ZaloGuiApp {
                                 self.image_viewer = Some(ImageViewerModal {
                                     tex_key: ckey,
                                     hd_tex_key: hd,
+                                    sr_tex_key: None,
                                     full_url: prof.cover_url.clone(),
                                     title: if en {
                                         format!("{prof_name}'s cover photo")
@@ -1173,15 +1714,84 @@ impl ZaloGuiApp {
         ui.add_space(14.0);
 
         if self.feed_loading_timeline && self.feed_items.is_empty() {
-            ui.label(
-                RichText::new(crate::gui::theme::tr(
-                    en,
-                    "Đang đồng bộ Nhật ký & bài đăng của bạn bè…",
-                    "Syncing timeline & friends' posts…",
-                ))
-                .size(13.5)
-                .color(pal.text_secondary),
-            );
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(crate::gui::theme::tr(
+                        en,
+                        "Đang đồng bộ Nhật ký & bài đăng của bạn bè…",
+                        "Syncing timeline & friends' posts…",
+                    ))
+                    .size(13.5)
+                    .color(pal.text_secondary),
+                );
+            });
+            return;
+        }
+        if let Some(ref tl_err) = self.feed_timeline_error.clone() {
+            egui::Frame::none()
+                .fill(pal.soft_tint(pal.danger))
+                .stroke(Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(16.0, 12.0))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 32.0);
+                    ui.label(
+                        RichText::new(if en {
+                            format!("Could not load timeline feed: {tl_err}")
+                        } else {
+                            format!("Không tải được bảng tin Nhật ký: {tl_err}")
+                        })
+                        .size(12.8)
+                        .color(pal.danger_text),
+                    );
+                    ui.add_space(8.0);
+                    if crate::gui::theme::a11y_compact_button(
+                        ui,
+                        crate::gui::theme::tr(en, "Thử lại", "Retry"),
+                        crate::gui::theme::tr(en, "Tải lại Nhật ký", "Retry loading timeline"),
+                        crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                    )
+                    .clicked()
+                    {
+                        self.trigger_feed_timeline_load();
+                    }
+                });
+            ui.add_space(12.0);
+            if self.feed_items.is_empty() {
+                return;
+            }
+        } else if self.feed_items.is_empty() {
+            egui::Frame::none()
+                .fill(pal.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(20.0, 22.0))
+                .show(ui, |ui| {
+                    ui.set_width(col_w - 40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(crate::gui::theme::tr(
+                                en,
+                                "Chưa có bài viết Nhật ký nào được tải.",
+                                "No timeline posts available yet.",
+                            ))
+                            .size(13.5)
+                            .color(pal.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        if crate::gui::theme::a11y_compact_button(
+                            ui,
+                            crate::gui::theme::tr(en, "Làm mới", "Refresh"),
+                            crate::gui::theme::tr(en, "Làm mới Nhật ký", "Refresh timeline"),
+                            crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_feed_timeline_load();
+                        }
+                    });
+                });
             return;
         }
 
@@ -1665,6 +2275,7 @@ impl ZaloGuiApp {
             self.image_viewer = Some(ImageViewerModal {
                 tex_key: tkey,
                 hd_tex_key: hd,
+                sr_tex_key: None,
                 full_url: full_u,
                 title,
                 sender,
@@ -1719,12 +2330,62 @@ impl ZaloGuiApp {
                         .clicked()
                     {
                         self.feed_loading_avatars = true;
+                        self.feed_avatars_error = None;
                         if let Some(tx) = WORKER_TX.get() {
                             let _ = tx.send(WorkerCmd::FetchMySocialAvatars { page: 1, count: 20 });
                         }
                     }
                 });
                 ui.add_space(10.0);
+                if self.feed_loading_avatars && self.feed_avatars.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(crate::gui::theme::tr(
+                                en,
+                                "Đang tải ảnh cá nhân…",
+                                "Loading personal photos…",
+                            ))
+                            .size(13.0)
+                            .color(pal.text_secondary),
+                        );
+                    });
+                } else if let Some(ref ava_err) = self.feed_avatars_error.clone() {
+                    ui.label(
+                        RichText::new(if en {
+                            format!("Failed to load photos: {ava_err}")
+                        } else {
+                            format!("Không tải được kho ảnh: {ava_err}")
+                        })
+                        .size(12.5)
+                        .color(pal.danger_text),
+                    );
+                    ui.add_space(8.0);
+                    if crate::gui::theme::a11y_compact_button(
+                        ui,
+                        crate::gui::theme::tr(en, "Thử lại", "Retry"),
+                        crate::gui::theme::tr(en, "Thử tải lại kho ảnh", "Retry loading photos"),
+                        crate::gui::theme::MIN_ACTION_HIT_WIDTH,
+                    )
+                    .clicked()
+                    {
+                        self.feed_loading_avatars = true;
+                        self.feed_avatars_error = None;
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::FetchMySocialAvatars { page: 1, count: 20 });
+                        }
+                    }
+                } else if self.feed_avatars.is_empty() {
+                    ui.label(
+                        RichText::new(crate::gui::theme::tr(
+                            en,
+                            "Chưa có ảnh cá nhân nào trong kho Nhật ký.",
+                            "No personal timeline photos found yet.",
+                        ))
+                        .size(13.0)
+                        .color(pal.text_muted),
+                    );
+                }
                 let avatars_snap = self.feed_avatars.clone();
                 ui.horizontal_wrapped(|ui| {
                     for item in &avatars_snap {
@@ -1767,6 +2428,7 @@ impl ZaloGuiApp {
                             self.image_viewer = Some(ImageViewerModal {
                                 tex_key: tkey,
                                 hd_tex_key: hd,
+                                sr_tex_key: None,
                                 full_url: item.url.clone(),
                                 title: if en {
                                     format!("Timeline photo ({})", item.photo_id)
@@ -1783,66 +2445,6 @@ impl ZaloGuiApp {
                         }
                     }
                 });
-            });
-    }
-
-    fn render_feed_packet_column(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, col_w: f32) {
-        let en = self.is_en();
-        egui::Frame::none()
-            .fill(pal.bg_elevated)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .rounding(Rounding::same(14.0))
-            .inner_margin(Margin::same(16.0))
-            .show(ui, |ui| {
-                ui.set_width(col_w - 32.0);
-                ui.horizontal(|ui| {
-                    ui.label("Owner UID:");
-                    ui.add_sized(
-                        [140.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.feed_pkt_owner_id),
-                    );
-                    ui.label("Viewer UID:");
-                    ui.add_sized(
-                        [140.0, 26.0],
-                        egui::TextEdit::singleline(&mut self.feed_pkt_viewer_id),
-                    );
-                });
-                ui.add_space(6.0);
-                let owner_u64 = self.feed_pkt_owner_id.trim().parse::<u64>().unwrap_or(0);
-                let viewer_u64 = self.feed_pkt_viewer_id.trim().parse::<u64>().unwrap_or(0);
-                let payload = crate::feed::packet::build_get_feed_payload(
-                    owner_u64,
-                    viewer_u64,
-                    self.feed_pkt_tab,
-                    self.feed_pkt_page,
-                    self.feed_pkt_count,
-                );
-                let req_pkt = crate::feed::packet::build_request_packet(
-                    crate::feed::packet::CMD_FEED_TIMELINE,
-                    crate::feed::packet::SUBCMD_GET_FEED,
-                    &payload,
-                );
-                let hex_str: String = req_pkt
-                    .iter()
-                    .map(|b| format!("{b:02X}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                ui.code(&hex_str);
-                if ui
-                    .button(format!(
-                        "{} {}",
-                        lucide::COPY,
-                        crate::gui::theme::tr(en, "Sao chép Hex Packet", "Copy Hex Packet")
-                    ))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(hex_str);
-                    self.show_toast(crate::gui::theme::tr(
-                        en,
-                        "Đã sao chép gói tin Command 50001 vào clipboard",
-                        "Copied Command 50001 packet to clipboard",
-                    ));
-                }
             });
     }
 }
@@ -1990,7 +2592,7 @@ fn resolve_feed_author_identity(
             .find(|t| !t.is_group && crate::feed::clean_feed_uid(&t.id) == clean_uid)
         {
             if best_name.is_empty()
-                && !t.name.contains("Cloud của tôi")
+                && !crate::chat::is_cloud_thread(t, "")
                 && !crate::feed::is_placeholder_author_name(&t.name, &clean_uid)
             {
                 best_name = t.name.trim().to_string();
@@ -2088,7 +2690,7 @@ fn collect_friend_shared_media_from_threads(
             || tid == "0"
             || (!clean_my_uin.is_empty() && tid == clean_my_uin)
             || looks_like_group
-            || t.name.contains("Cloud của tôi")
+            || crate::chat::is_cloud_thread(t, "")
         {
             continue;
         }

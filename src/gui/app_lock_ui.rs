@@ -673,6 +673,12 @@ fn render_settings_panel_error(
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         ui.add_space(6.0);
+        crate::gui::theme::a11y_live_region(
+            ui,
+            Id::new("app_lock_settings_error_live"),
+            &err,
+            true,
+        );
         ui.label(RichText::new(err).color(pal.danger_text).size(12.2));
     }
 }
@@ -1606,7 +1612,7 @@ impl ZaloGuiApp {
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                         let (x_r, x_resp) = ui.allocate_exact_size(
-                                            Vec2::splat(26.0),
+                                            Vec2::splat(28.0),
                                             Sense::click(),
                                         );
                                         if x_resp.hovered() {
@@ -1627,11 +1633,20 @@ impl ZaloGuiApp {
                                                 pal.text_secondary
                                             },
                                         );
-                                        if x_resp
+                                        let close_tip = tr(en, "Đóng (Esc)", "Close (Esc)");
+                                        let x_resp = x_resp
                                             .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(tr(en, "Đóng (Esc)", "Close (Esc)"))
-                                            .clicked()
-                                        {
+                                            .on_hover_text(close_tip);
+                                        let (_, x_act) = crate::gui::theme::a11y_button(
+                                            ui,
+                                            x_resp,
+                                            close_tip,
+                                            true,
+                                            pal,
+                                            Rounding::same(6.0),
+                                            false,
+                                        );
+                                        if x_act {
                                             close_modal = true;
                                         }
                                     });

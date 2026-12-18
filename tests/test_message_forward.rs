@@ -14,7 +14,8 @@ use std::thread;
 
 use zalo_rust::chat::{
     filter_forward_candidates, forward_content_for_message, forward_message_with_client_id,
-    send_link_message_with_client_id, ChatMessage, LinkMetadata, Thread,
+    send_link_message_with_client_id, send_link_message_with_mentions_client_id, ChatMessage,
+    LinkMetadata, MentionTarget, Thread,
 };
 use zalo_rust::message_model::MessageKind;
 use zalo_rust::session::{LoginInfo, Session};
@@ -791,5 +792,117 @@ async fn test_rich_link_forward_priority_over_photo_cdn() {
         path.contains("/api/group/sendlink"),
         "Expected sendlink endpoint, got: {}",
         path
+    );
+}
+
+#[tokio::test]
+async fn test_group_link_with_mentions_populates_mention_info() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind test listener");
+    let addr = listener.local_addr().expect("Failed to get local addr");
+    let host = format!("http://{}", addr);
+
+    let server_handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = vec![0u8; 32768];
+        let mut read_bytes = 0usize;
+        while let Ok(n) = stream.read(&mut buf[read_bytes..]) {
+            if n == 0 {
+                break;
+            }
+            read_bytes += n;
+            let s = String::from_utf8_lossy(&buf[..read_bytes]);
+            if let Some(h_end) = s.find("\r\n\r\n") {
+                let headers = &s[..h_end];
+                let cl = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("Content-Length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if read_bytes - (h_end + 4) >= cl {
+                    break;
+                }
+            }
+        }
+        let req_str = String::from_utf8_lossy(&buf[..read_bytes]);
+        let path = req_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_string();
+        let body = req_str
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        let response = r#"{"error_code":0,"data":{"msgId":"link_mention_1"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            response.len(),
+            response
+        )
+        .unwrap();
+        (path, body)
+    });
+
+    let mut session = Session::new(false, false, false).unwrap();
+    session.login = Some(LoginInfo {
+        uin: "test_user".into(),
+        display_name: "Test User".into(),
+        avatar: "".into(),
+        zpw_enk: "".into(),
+        zpw_sek: "1111222233334444".into(),
+        dkey: "".into(),
+        send2me_id: "".into(),
+        phone: "".into(),
+    });
+    session.imei = "test-imei".into();
+    session.secret_key = Some(b"1111222233334444".to_vec());
+    session.domains.chat = host.clone();
+    session.domains.group = host.clone();
+
+    let meta = LinkMetadata {
+        url: "https://example.com/report".into(),
+        title: "Báo cáo".into(),
+        desc: "Chi tiết".into(),
+        thumb: "".into(),
+        src: "example.com".into(),
+    };
+    let targets = vec![MentionTarget {
+        uid: "2001".into(),
+        name: "Lê Nguyên Khang".into(),
+    }];
+    send_link_message_with_mentions_client_id(
+        &session,
+        "group_888",
+        "@Lê Nguyên Khang xem https://example.com/report",
+        &meta,
+        true,
+        1700000003000,
+        &targets,
+    )
+    .await
+    .expect("Group link mention send failed");
+
+    let (path, body_str) = server_handle.join().expect("Mock server panicked");
+    assert!(path.contains("/api/group/sendlink"), "got: {path}");
+    let params_b64_vec = percent_decode(body_str.strip_prefix("params=").unwrap_or(&body_str));
+    let params_b64 = String::from_utf8(params_b64_vec).expect("valid utf-8");
+    let decrypted =
+        zalo_rust::crypto::decode_aes(session.session_key_bytes(), &params_b64).expect("decode");
+    let json_body: serde_json::Value = serde_json::from_str(&decrypted).expect("json");
+    let info_str = json_body
+        .get("mentionInfo")
+        .and_then(|v| v.as_str())
+        .expect("mentionInfo");
+    let parsed: serde_json::Value = serde_json::from_str(info_str).expect("mentionInfo json");
+    assert_eq!(
+        parsed,
+        serde_json::json!([{"pos": 0, "len": 16, "uid": "2001", "type": 0}])
     );
 }
