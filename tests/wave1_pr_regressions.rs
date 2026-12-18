@@ -396,7 +396,7 @@ fn sqlite_store_roundtrips_mentions_and_resolved_uids() {
         let mut store = MessageStore::open(db_str).expect("open db");
         store
             .upsert_thread(&StoredThread {
-                thread_id: "group_901".into(),
+                thread_id: "901".into(),
                 name: "Test Group".into(),
                 is_group: true,
                 last_ts: 1_795_000_123,
@@ -404,13 +404,13 @@ fn sqlite_store_roundtrips_mentions_and_resolved_uids() {
             })
             .expect("upsert thread");
         let mut stored = StoredMessage::from(&msg);
-        stored.thread_id = "group_901".into();
+        stored.thread_id = "901".into();
         store.upsert_message(&stored).expect("upsert msg");
     }
 
     let reopened = MessageStore::open_no_migrate(db_str).expect("reopen db");
     let mut thread = Thread {
-        id: "group_901".into(),
+        id: "901".into(),
         name: "Test Group".into(),
         is_group: true,
         ..Default::default()
@@ -421,7 +421,10 @@ fn sqlite_store_roundtrips_mentions_and_resolved_uids() {
     assert_eq!(loaded, 1);
     let restored = &thread.messages[0];
     assert_eq!(
-        restored.resolved_mention_uids.get("Lê Nguyên Khang").map(String::as_str),
+        restored
+            .resolved_mention_uids
+            .get("Lê Nguyên Khang")
+            .map(String::as_str),
         Some("2001")
     );
     assert!(restored.wire_ref.fields.get("mentions").is_some());

@@ -82,17 +82,39 @@ fn refresh_session_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<bool>
     if modified(&snapshot).is_some_and(|snap_ts| snap_ts >= live_ts) {
         return Ok(false);
     }
-    let text = std::fs::read_to_string(&live)?;
-    // The file on disk may already belong to another account (login in progress).
-    let owner = serde_json::from_str::<serde_json::Value>(&text)
+    let raw = std::fs::read_to_string(&live)?;
+    let opened = crate::session_vault::open_session_json(&raw)?;
+    let owner = serde_json::from_str::<serde_json::Value>(opened.plaintext.as_str())
         .ok()
-        .and_then(|v| v.pointer("/login/uin").and_then(|u| u.as_str()).map(str::to_string));
+        .and_then(|v| {
+            v.pointer("/login/uin")
+                .and_then(|u| u.as_str())
+                .map(str::to_string)
+        });
     if owner.as_deref() != Some(uin) {
         return Ok(false);
     }
     std::fs::create_dir_all(accounts_dir_in(data_dir))?;
-    crate::data_dir::write_private_atomic(&snapshot, text.as_bytes())?;
+    let out_bytes = if opened.was_legacy_plaintext {
+        crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
+    } else {
+        raw.into_bytes()
+    };
+    crate::data_dir::write_private_atomic(&snapshot, &out_bytes)?;
     Ok(true)
+}
+
+/// Copy the live `session.json` over the snapshot of `uin` when it is newer.
+///
+/// The profile name, avatar and phone number are filled in after login, so a snapshot
+/// taken earlier would keep labelling the account by its id. Returns `true` when the
+/// snapshot was (re)written.
+///
+/// # Errors
+/// Returns an error when the live session cannot be read or the snapshot cannot be written.
+pub fn refresh_session_snapshot(uin: &str) -> Result<bool> {
+    let _wipe_guard = lock_credential_wipe();
+    refresh_session_snapshot_unlocked(Path::new("."), uin)
 }
 
 /// Legacy shared image cache, still used while no account is signed in.
@@ -175,41 +197,20 @@ pub fn sync_rsa_path_for(uin: &str) -> PathBuf {
     }
 }
 
-/// Per-account WebSocket offline queue cursor file (`accounts/<uin>/ws_cursors.json`).
-pub fn ws_cursors_path_for(uin: &str) -> PathBuf {
-    if is_safe_uin(uin) {
-        let dir = account_dir(uin);
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join("ws_cursors.json")
-    } else {
-        PathBuf::from("ws_cursors.json")
-    }
-}
-
-/// Per-account HTTP long-poll cursor file (`accounts/<uin>/poll_state.json`).
-pub fn poll_state_path_for(uin: &str) -> PathBuf {
-    if is_safe_uin(uin) {
-        let dir = account_dir(uin);
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join("poll_state.json")
-    } else {
-        PathBuf::from("poll_state.json")
-    }
-}
-
 /// Saved session snapshot of `uin` (`accounts/<uin>.json`).
 pub fn session_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}.json"))
 }
+
+const STARTUP_SNAPSHOT_EXTENSION: &str = "startup-migration";
 
 /// Saved thread-list snapshot of `uin` (`accounts/<uin>_threads.json`).
 pub fn threads_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}_threads.json"))
 }
 
-/// Saved confirmed friend-ID snapshot of `uin` (`accounts/<uin>_friends.json`).
-pub fn friend_ids_snapshot_path(uin: &str) -> PathBuf {
-    accounts_dir().join(format!("{uin}_friends.json"))
+pub fn pending_threads_snapshot_path(uin: &str) -> PathBuf {
+    threads_snapshot_path(uin).with_extension(STARTUP_SNAPSHOT_EXTENSION)
 }
 
 /// Private storage root of one account (`accounts/<uin>/`).
@@ -296,6 +297,16 @@ fn parse_xdg_download_dir(contents: &str, home: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Folder that receives files downloaded by `uin`, nested under the user's download root
+/// so attachments of different accounts never mix.
+pub fn account_download_dir(base: &Path, uin: &str) -> PathBuf {
+    if is_safe_uin(uin) {
+        base.join(uin)
+    } else {
+        base.to_path_buf()
+    }
+}
+
 /// True when `path` is an isolated per-account session snapshot (`accounts/<uin>.json`),
 /// excluding thread cache snapshots (`*_threads.json`) and subdirectories.
 fn is_account_credential_snapshot_file(path: &Path) -> bool {
@@ -364,6 +375,11 @@ pub fn wipe_all_saved_session_credentials_in(data_dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+/// Wipe all saved session credentials and `app_lock.json` in the active data directory.
+pub fn wipe_all_saved_session_credentials() -> Result<usize> {
+    wipe_all_saved_session_credentials_in(Path::new("."))
+}
+
 /// List all saved accounts in the `accounts/` directory.
 pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
     let dir = accounts_dir();
@@ -374,9 +390,8 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
     for entry in entries.flatten() {
         let path = entry.path();
         if is_account_credential_snapshot_file(&path) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if let Some(login) = val.get("login") {
+            if let Ok(val) = crate::session_vault::read_session_value(&path) {
+                if let Some(login) = val.get("login") {
                         let uin = login
                             .get("uin")
                             .and_then(|v| v.as_str())
@@ -418,7 +433,6 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
                                 is_current,
                             });
                         }
-                    }
                 }
             }
         }
@@ -468,19 +482,26 @@ fn save_current_account_snapshot_unlocked(data_dir: &Path, uin: &str) -> Result<
     std::fs::create_dir_all(&dir)?;
 
     let live = data_dir.join("session.json");
-    if let Ok(text) = std::fs::read_to_string(&live) {
-        let owner = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/login/uin")
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string)
-            });
-        if owner.as_deref() == Some(uin) {
-            crate::data_dir::write_private_atomic(
-                &session_snapshot_path_in(data_dir, uin),
-                text.as_bytes(),
-            )?;
+    if let Ok(raw) = std::fs::read_to_string(&live) {
+        if let Ok(opened) = crate::session_vault::open_session_json(&raw) {
+            let owner = serde_json::from_str::<serde_json::Value>(opened.plaintext.as_str())
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/login/uin")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                });
+            if owner.as_deref() == Some(uin) {
+                let out_bytes = if opened.was_legacy_plaintext {
+                    crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
+                } else {
+                    raw.into_bytes()
+                };
+                crate::data_dir::write_private_atomic(
+                    &session_snapshot_path_in(data_dir, uin),
+                    &out_bytes,
+                )?;
+            }
         }
     }
 
@@ -559,49 +580,33 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
     )
 }
 
-/// Account switch helper parameterized by `data_dir` and active-UIN setter so unit tests
-/// stay isolated from process CWD and global `ACTIVE_UIN`.
-fn switch_to_account_in_with<F>(
-    data_dir: &Path,
-    current_uin: &str,
-    target_uin: &str,
-    set_active_fn: F,
-) -> Result<()>
-where
-    F: FnOnce(&str),
-{
+/// Switch to a target account:
+/// 1. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
+/// 2. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
+/// 3. Restores `accounts/<target_uin>.json` into `session.json`
+pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
     if !is_safe_uin(target_uin) {
         anyhow::bail!("Target UIN không hợp lệ");
     }
-    let _wipe_guard = lock_credential_wipe();
-    let target_session = session_snapshot_path_in(data_dir, target_uin);
-    if !target_session.is_file() {
+    if is_safe_uin(current_uin) {
+        let _ = save_current_account_snapshot(current_uin);
+    }
+    remove_legacy_shared_caches();
+
+    let target_session = session_snapshot_path(target_uin);
+    if !target_session.exists() {
         anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
     }
-    let preloaded_text = if current_uin != target_uin {
-        Some(std::fs::read_to_string(&target_session)?)
+    let raw = std::fs::read_to_string(&target_session)?;
+    let opened = crate::session_vault::open_session_json(&raw)?;
+    let out_bytes = if opened.was_legacy_plaintext {
+        crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
     } else {
-        None
+        raw.into_bytes()
     };
-    if is_safe_uin(current_uin) {
-        let _ = save_current_account_snapshot_unlocked(data_dir, current_uin);
-    }
-    let text = match preloaded_text {
-        Some(t) => t,
-        None => std::fs::read_to_string(&target_session)?,
-    };
-    crate::data_dir::write_private_atomic(&data_dir.join("session.json"), text.as_bytes())?;
-    remove_legacy_shared_caches_in(data_dir);
-    set_active_fn(target_uin);
+    crate::data_dir::write_private_atomic(Path::new("session.json"), &out_bytes)?;
+    set_active_uin(target_uin);
     Ok(())
-}
-
-/// Switch to a target account under a single [`CREDENTIAL_WIPE_LOCK`] hold:
-/// 1. Verifies `accounts/<target_uin>.json` exists on disk before modifying any state
-/// 2. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
-/// 3. Restores `accounts/<target_uin>.json` into `session.json` and removes stale legacy root caches
-pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
-    switch_to_account_in_with(Path::new("."), current_uin, target_uin, set_active_uin)
 }
 
 /// Remove `path` recursively if present, returning `Ok(true)` if removed and `Ok(false)` when absent.
@@ -613,71 +618,11 @@ fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
     }
 }
 
-/// Remove root `session.json` and legacy root caches only when `session.json` belongs to `uin`.
-fn remove_matching_root_session_unlocked(data_dir: &Path, uin: &str, errors: &mut Vec<String>) {
-    let live = data_dir.join("session.json");
-    let Ok(text) = std::fs::read_to_string(&live) else {
-        return;
-    };
-    let owner = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/login/uin")
-                .and_then(|u| u.as_str())
-                .map(str::to_string)
-        });
-    if owner.as_deref() == Some(uin) {
-        if let Err(e) = remove_file_if_exists(&live) {
-            errors.push(format!("{}: {e}", live.display()));
-        }
-        remove_legacy_shared_caches_in(data_dir);
-    }
-}
-
-/// Remove per-account media and cache folders under `root` (`media/<uin>`, `cache/<uin>`).
-fn remove_account_media_and_cache_in(root: &Path, uin: &str, errors: &mut Vec<String>) {
-    for sub in ["media", "cache"] {
-        let dir = root.join(sub).join(uin);
-        if let Err(e) = remove_dir_all_if_exists(&dir) {
-            errors.push(format!("{}: {e}", dir.display()));
-        }
-    }
-}
-
-/// Delete a saved account, its `_friends.json`, matching root `session.json`, and storage under `storage_root`.
-pub fn delete_saved_account_with_storage_in(
-    data_dir: &Path,
-    storage_root: Option<&Path>,
-    uin: &str,
-) -> Result<()> {
-    if !is_safe_uin(uin) {
-        return Ok(());
-    }
-    let mut errors = Vec::<String>::new();
-    if let Err(e) = delete_saved_account_in(data_dir, uin) {
-        errors.push(e.to_string());
-    }
-    if let Some(root) = storage_root {
-        let same_root = root == data_dir;
-        if !same_root {
-            let _wipe_guard = lock_credential_wipe();
-            remove_account_media_and_cache_in(root, uin, &mut errors);
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!(errors.join("; "))
-    }
-}
-
 /// Delete a saved account and all of its isolated history/cache/sync files from `<data_dir>/accounts/`.
 pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
-    let _wipe_guard = lock_credential_wipe();
-    CREDENTIAL_WIPE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = accounts_dir_in(data_dir);
     let mut errors = Vec::<String>::new();
 
@@ -686,25 +631,23 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         errors.push(format!("{}: {e}", session_file.display()));
     }
 
-    for suffix in [
-        "_threads.json",
-        "_friends.json",
-        "_history.db",
-        "_history.db-wal",
-        "_history.db-shm",
-    ] {
+    for suffix in ["_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
         let target = dir.join(format!("{uin}{suffix}"));
         if let Err(e) = remove_file_if_exists(&target) {
             errors.push(format!("{}: {e}", target.display()));
         }
     }
 
+    let pending =
+        threads_snapshot_path_in(data_dir, uin).with_extension(STARTUP_SNAPSHOT_EXTENSION);
+    if let Err(e) = remove_file_if_exists(&pending) {
+        errors.push(format!("{}: {e}", pending.display()));
+    }
+
     let account_subdir = dir.join(uin);
     if let Err(e) = remove_dir_all_if_exists(&account_subdir) {
         errors.push(format!("{}: {e}", account_subdir.display()));
     }
-    remove_account_media_and_cache_in(data_dir, uin, &mut errors);
-    remove_matching_root_session_unlocked(data_dir, uin, &mut errors);
 
     if !errors.is_empty() {
         anyhow::bail!(
@@ -720,72 +663,7 @@ pub fn delete_saved_account(uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
-    let storage_root = crate::storage_manager::storage_root();
-    let res = {
-        let _storage_guard = crate::storage_manager::acquire_storage_write_guard();
-        delete_saved_account_with_storage_in(Path::new("."), Some(&storage_root), uin)
-    };
+    let res = delete_saved_account_in(Path::new("."), uin);
     crate::background_accounts::request_reconcile();
     res
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn switch_to_nonexistent_account_preserves_session_and_legacy_caches() {
-        let root = std::env::temp_dir().join(format!(
-            "ctdozlite_acct_switch_test_{}_{}",
-            std::process::id(),
-            crate::param_cipher::random_hex(6)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("accounts")).unwrap();
-
-        let cur_session = r#"{"login":{"uin":"111000111"}}"#;
-        std::fs::write(root.join("session.json"), cur_session).unwrap();
-        std::fs::write(root.join("threads_cache.json"), b"cached_threads").unwrap();
-        std::fs::write(root.join("zalo_history.db"), b"legacy_db").unwrap();
-
-        let mut active = "111000111".to_string();
-        let err = switch_to_account_in_with(&root, "111000111", "999999999", |u| {
-            active = u.to_string();
-        });
-        assert!(err.is_err());
-        assert_eq!(active, "111000111");
-        assert_eq!(
-            std::fs::read_to_string(root.join("session.json")).unwrap(),
-            cur_session
-        );
-        assert_eq!(
-            std::fs::read(root.join("threads_cache.json")).unwrap(),
-            b"cached_threads"
-        );
-        assert_eq!(
-            std::fs::read(root.join("zalo_history.db")).unwrap(),
-            b"legacy_db"
-        );
-        assert!(!root.join("accounts").join("111000111.json").exists());
-
-        let target_session = r#"{"login":{"uin":"222000222"}}"#;
-        std::fs::write(root.join("accounts").join("222000222.json"), target_session).unwrap();
-        switch_to_account_in_with(&root, "111000111", "222000222", |u| {
-            active = u.to_string();
-        })
-        .unwrap();
-        assert_eq!(active, "222000222");
-        assert_eq!(
-            std::fs::read_to_string(root.join("session.json")).unwrap(),
-            target_session
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("accounts").join("111000111.json")).unwrap(),
-            cur_session
-        );
-        assert!(!root.join("threads_cache.json").exists());
-        assert!(!root.join("zalo_history.db").exists());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

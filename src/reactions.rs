@@ -619,7 +619,7 @@ pub fn parse_reaction_events(value: &Value) -> Vec<ReactionEvent> {
             if group_id.is_empty() {
                 continue;
             }
-            item["idTo"] = Value::String(format!("g{group_id}"));
+            item["idTo"] = Value::String(crate::chat::group_wire_id(&group_id));
             events.extend(parse_reaction_events(&item));
         }
         return events;
@@ -1042,5 +1042,28 @@ impl ReactionSnapshotProvenance {
             .max()
             .unwrap_or(0);
         latest_live == 0 || incoming.captured_at_ms >= latest_live
+    }
+}
+
+/// Persist unresolved events to avoid reporting complete reaction coverage after a missed lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReactionCoverage {
+    pub unresolved: Vec<ReactionEvent>,
+}
+impl ReactionCoverage {
+    pub fn record_unresolved(&mut self, event: &ReactionEvent) {
+        if !self.unresolved.iter().any(|old| {
+            old.thread_id == event.thread_id
+                && old.message_id == event.message_id
+                && old.client_message_id == event.client_message_id
+                && old.sender_id == event.sender_id
+                && same_event(old, event)
+        }) {
+            self.unresolved.push(event.clone());
+        }
+    }
+    pub fn is_complete(&self) -> bool {
+        self.unresolved.is_empty()
     }
 }

@@ -439,6 +439,33 @@ fn deferred_portable_unwind_restores_original() {
     assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
 }
 
+#[test]
+fn deferred_portable_rollback_failure_retains_backup() {
+    let sandbox = Sandbox::new();
+    let destination = sandbox.destination();
+    fs::write(&destination, b"old executable").unwrap();
+    let pending = stage_portable_release(b"new executable", &destination).unwrap();
+    let res = pending.launch_and_finish(|dest| {
+        fs::remove_file(dest).unwrap();
+        fs::create_dir(dest).unwrap();
+        fs::write(dest.join("blocker"), b"x").unwrap();
+        Err("injected launch failure".into())
+    });
+    assert!(res.is_err());
+    let backup_preserved = fs::read_dir(&sandbox.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                && fs::read(entry.path()).ok().as_deref() == Some(b"old executable")
+        });
+    assert!(
+        backup_preserved,
+        // (INV-rollback-failure-retains-backup)
+        "expected backup file with old executable bytes to survive failed rollback"
+    );
+}
+
 // POSIX paths are not absolute on Windows.
 #[cfg(unix)]
 #[test]
@@ -497,40 +524,4 @@ fn portable_target_rejects_root_appdir() {
         Some("/".into()),
     );
     assert_eq!(target, exe);
-}
-
-#[test]
-fn github_tags_fallback_reports_up_to_date_or_newer_tag_without_false_offline_error() {
-    let tags = serde_json::json!([
-        { "name": "v0.1.5" },
-        { "name": "v0.1.6" }
-    ]);
-    let same = zalo_rust::updater::parse_github_tags_fallback(
-        &tags,
-        "0.1.6",
-        "chaunguyenminh2007-hcmut/ctdozlite",
-    );
-    assert!(!same.has_update);
-    assert_eq!(same.latest_version, "0.1.6");
-    assert_eq!(
-        same.html_url,
-        "https://github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/tag/v0.1.6"
-    );
-    assert!(same.download_url.is_none());
-
-    let newer = zalo_rust::updater::parse_github_tags_fallback(
-        &serde_json::json!([{ "name": "v0.1.7" }, { "name": "v0.1.6" }]),
-        "0.1.6",
-        "chaunguyenminh2007-hcmut/ctdozlite",
-    );
-    assert!(newer.has_update);
-    assert_eq!(newer.latest_version, "0.1.7");
-
-    let empty = zalo_rust::updater::parse_github_tags_fallback(
-        &serde_json::json!([]),
-        "0.1.6",
-        "chaunguyenminh2007-hcmut/ctdozlite",
-    );
-    assert!(!empty.has_update);
-    assert_eq!(empty.latest_version, "0.1.6");
 }

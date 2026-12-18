@@ -16,193 +16,7 @@ use crate::crypto;
 
 pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
-pub const DPAPI_SECRET_PREFIX: &str = "dpapi:";
-
-#[cfg(windows)]
-mod dpapi {
-    use anyhow::{bail, Result};
-    use base64::Engine;
-
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-
-    #[repr(C)]
-    struct CryptDataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    struct LocalBlobGuard(CryptDataBlob);
-
-    impl Drop for LocalBlobGuard {
-        fn drop(&mut self) {
-            if !self.0.pb_data.is_null() {
-                /* SAFETY: `pb_data` was allocated by CryptProtectData or CryptUnprotectData and must be freed via LocalFree. */
-                unsafe {
-                    windows_sys::Win32::Foundation::LocalFree(self.0.pb_data.cast());
-                }
-            }
-        }
-    }
-
-    #[link(name = "crypt32")]
-    extern "system" {
-        fn CryptProtectData(
-            p_data_in: *const CryptDataBlob,
-            sz_data_descr: *const u16,
-            p_optional_entropy: *const CryptDataBlob,
-            pv_reserved: *const std::ffi::c_void,
-            p_prompt_struct: *const std::ffi::c_void,
-            dw_flags: u32,
-            p_data_out: *mut CryptDataBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            p_data_in: *const CryptDataBlob,
-            ppsz_data_descr: *mut *mut u16,
-            p_optional_entropy: *const CryptDataBlob,
-            pv_reserved: *const std::ffi::c_void,
-            p_prompt_struct: *const std::ffi::c_void,
-            dw_flags: u32,
-            p_data_out: *mut CryptDataBlob,
-        ) -> i32;
-    }
-
-    pub fn protect(plain: &str) -> Result<String> {
-        if plain.is_empty() || plain.starts_with(super::DPAPI_SECRET_PREFIX) {
-            return Ok(plain.to_string());
-        }
-        let cb_data = u32::try_from(plain.len())
-            .map_err(|_| anyhow::anyhow!("session secret too large for DPAPI"))?;
-        let mut in_buf = plain.as_bytes().to_vec();
-        let in_blob = CryptDataBlob {
-            cb_data,
-            pb_data: in_buf.as_mut_ptr(),
-        };
-        let mut out_blob = CryptDataBlob {
-            cb_data: 0,
-            pb_data: std::ptr::null_mut(),
-        };
-        /* SAFETY: `in_blob` points to `in_buf` for `cb_data` bytes, and `out_blob` receives a `LocalAlloc` ciphertext buffer. */
-        let ok = unsafe {
-            CryptProtectData(
-                &in_blob,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            )
-        };
-        let out_guard = LocalBlobGuard(out_blob);
-        if ok == 0 {
-            return Err(anyhow::Error::new(std::io::Error::last_os_error())
-                .context("CryptProtectData failed"));
-        }
-        if out_guard.0.pb_data.is_null() || out_guard.0.cb_data == 0 {
-            bail!("CryptProtectData returned an empty buffer");
-        }
-        /* SAFETY: `CryptProtectData` succeeded and `out_guard` keeps `pb_data` alive for `cb_data` bytes. */
-        let cipher = unsafe {
-            std::slice::from_raw_parts(out_guard.0.pb_data, out_guard.0.cb_data as usize)
-        };
-        Ok(format!(
-            "{}{}",
-            super::DPAPI_SECRET_PREFIX,
-            base64::engine::general_purpose::STANDARD.encode(cipher)
-        ))
-    }
-
-    pub fn unprotect(stored: &str) -> Result<String> {
-        let Some(b64) = stored.strip_prefix(super::DPAPI_SECRET_PREFIX) else {
-            return Ok(stored.to_string());
-        };
-        let mut cipher = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| anyhow::anyhow!("session DPAPI base64 không hợp lệ: {e}"))?;
-        if cipher.is_empty() {
-            bail!("session DPAPI payload rỗng");
-        }
-        let cb_data = u32::try_from(cipher.len())
-            .map_err(|_| anyhow::anyhow!("session DPAPI payload quá lớn"))?;
-        let in_blob = CryptDataBlob {
-            cb_data,
-            pb_data: cipher.as_mut_ptr(),
-        };
-        let mut out_blob = CryptDataBlob {
-            cb_data: 0,
-            pb_data: std::ptr::null_mut(),
-        };
-        /* SAFETY: `in_blob` points to `cipher` for `cb_data` bytes, and `out_blob` receives a `LocalAlloc` plaintext buffer. */
-        let ok = unsafe {
-            CryptUnprotectData(
-                &in_blob,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out_blob,
-            )
-        };
-        let out_guard = LocalBlobGuard(out_blob);
-        if ok == 0 {
-            return Err(anyhow::Error::new(std::io::Error::last_os_error())
-                .context("CryptUnprotectData failed"));
-        }
-        if out_guard.0.cb_data > 0 && out_guard.0.pb_data.is_null() {
-            bail!("CryptUnprotectData returned a null buffer");
-        }
-        let plain_bytes = if out_guard.0.cb_data == 0 {
-            Vec::new()
-        } else {
-            /* SAFETY: `CryptUnprotectData` succeeded and `out_guard` keeps `pb_data` alive for `cb_data` bytes. */
-            unsafe {
-                std::slice::from_raw_parts(out_guard.0.pb_data, out_guard.0.cb_data as usize)
-            }
-            .to_vec()
-        };
-        String::from_utf8(plain_bytes)
-            .map_err(|e| anyhow::anyhow!("session DPAPI giải mã không phải UTF-8 hợp lệ: {e}"))
-    }
-}
-
-/// Encrypt a session secret for the current Windows user with DPAPI, returning it unchanged
-/// when empty, already protected, or running on a non-Windows platform.
-///
-/// # Errors
-/// Returns an error if the secret exceeds DPAPI size bounds or `CryptProtectData` fails.
-pub fn protect_session_secret(plain: &str) -> Result<String> {
-    #[cfg(windows)]
-    {
-        dpapi::protect(plain)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(plain.to_string())
-    }
-}
-
-/// Decrypt a `dpapi:`-prefixed session secret, passing through legacy plaintext values unchanged.
-///
-/// # Errors
-/// Returns an error on malformed Base64, failed DPAPI decryption, invalid UTF-8, or when a
-/// `dpapi:`-encrypted session is loaded on a non-Windows platform.
-pub fn unprotect_session_secret(stored: &str) -> Result<String> {
-    #[cfg(windows)]
-    {
-        dpapi::unprotect(stored)
-    }
-    #[cfg(not(windows))]
-    {
-        if stored.starts_with(DPAPI_SECRET_PREFIX) {
-            bail!(
-                "session.json được mã hóa Windows DPAPI, không thể giải mã trên hệ điều hành khác"
-            );
-        }
-        Ok(stored.to_string())
-    }
-}
-
+pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 
 // ---------------------------------------------------------------------------
 // Client-Side Privacy Blocker (block outbound typing / delivered / seen)
@@ -213,21 +27,6 @@ static PRIVACY_BLOCK_DELIVERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static PRIVACY_BLOCK_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static REMEMBER_LOGIN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-/// Control whether authenticated sessions are persisted to `session.json` across launches.
-pub fn set_remember_login(enabled: bool) {
-    REMEMBER_LOGIN.store(enabled, std::sync::atomic::Ordering::SeqCst);
-    if !enabled {
-        let _ = std::fs::remove_file("session.json");
-    }
-}
-
-/// Return whether persisting the active session to `session.json` is enabled.
-pub fn remember_login_enabled() -> bool {
-    REMEMBER_LOGIN.load(std::sync::atomic::Ordering::SeqCst)
-}
 
 /// Update the active client-side privacy blocker switches (`block_typing`, `block_delivered`, `block_seen`).
 pub fn set_privacy_blocker(block_typing: bool, block_delivered: bool, block_seen: bool) {
@@ -320,6 +119,15 @@ pub struct Domains {
     /// `zpw_service_map_v3.sticker[0]` — `/api/message/sticker/*` catalog & search endpoints.
     #[serde(default = "default_sticker")]
     pub sticker: String,
+    /// `zpw_service_map_v3.label[0]` — `/api/archivedchat/*` and label endpoints.
+    #[serde(default = "default_label")]
+    pub label: String,
+    /// `zwid.api.zalo.me` — `/api/znoise` (`cmd 12390`) ID resolution for Sync V2.
+    #[serde(default = "default_zwid")]
+    pub zwid: String,
+    /// `zpw_service_map_v3.sync_action[0]` — `/api/sync_action/media` (`cmd 16213`).
+    #[serde(default = "default_sync_action")]
+    pub sync_action: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -361,6 +169,24 @@ fn default_sticker() -> String {
         .into()
 }
 
+fn default_label() -> String {
+    crate::endpoints::service("label")
+        .unwrap_or_default()
+        .into()
+}
+
+fn default_zwid() -> String {
+    crate::endpoints::service("zwid")
+        .unwrap_or(crate::endpoints::ZWID)
+        .into()
+}
+
+fn default_sync_action() -> String {
+    crate::endpoints::service("sync_action")
+        .unwrap_or(crate::endpoints::SYNC_ACTION)
+        .into()
+}
+
 /// [O] `re-notes/02_chat_data.md`: `zpw_ws` = `wss://ws{1..8}-msg.chat.zalo.me`.
 fn default_ws() -> Vec<String> {
     (1..=8)
@@ -388,6 +214,9 @@ impl Default for Domains {
             cloud_msg: default_cloud_msg(),
             voice_call: default_voice_call(),
             sticker: default_sticker(),
+            label: default_label(),
+            zwid: default_zwid(),
+            sync_action: default_sync_action(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -430,6 +259,32 @@ fn push_unique_host(out: &mut Vec<String>, candidate: &str) {
     }
 }
 
+/// Return whether `raw` is a safe `https://` Zalo service origin for the `label` endpoint.
+pub fn is_valid_label_host(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    (host.ends_with(".chat.zalo.me") && host.len() > ".chat.zalo.me".len())
+        || (host.ends_with(".zaloapp.com") && host.len() > ".zaloapp.com".len())
+}
+
 impl Domains {
     /// Restore every endpoint that has a **verified** entry in
     /// [`crate::endpoints::SERVICE_MAP_V3`], overriding whatever a previous run
@@ -459,14 +314,22 @@ impl Domains {
             ("file", &mut self.file),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
         ] {
             if let Some(v) = service(key) {
                 let prev = slot.trim_end_matches('/').to_string();
-                if !prev.is_empty() {
+                let allow_saved = !prev.is_empty()
+                    && (key != "label" || is_valid_label_host(&prev))
+                    && (key != "zwid" || crate::endpoints::is_trusted_zalo_cookie_host(&prev));
+                if allow_saved {
                     self.saved_candidates.insert(key.into(), prev);
                 }
                 *slot = v.into();
             }
+        }
+        if !crate::endpoints::is_trusted_zalo_cookie_host(&self.sync_action) {
+            self.sync_action = default_sync_action();
         }
     }
 
@@ -483,8 +346,16 @@ impl Domains {
             ("group_cloud_message", &mut self.cloud_msg),
             ("voice_call", &mut self.voice_call),
             ("sticker", &mut self.sticker),
+            ("label", &mut self.label),
+            ("zwid", &mut self.zwid),
+            ("sync_action", &mut self.sync_action),
         ] {
-            let urls = map.get(key).map(all_urls).unwrap_or_default();
+            let mut urls = map.get(key).map(all_urls).unwrap_or_default();
+            if key == "label" {
+                urls.retain(|u| is_valid_label_host(u));
+            } else if matches!(key, "zwid" | "sync_action") {
+                urls.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+            }
             if !urls.is_empty() {
                 self.service_map_candidates.insert(key.into(), urls.clone());
             }
@@ -492,7 +363,12 @@ impl Domains {
                 continue;
             };
             let verified = crate::endpoints::service(key).is_some();
-            if !verified || slot.is_empty() {
+            if !verified
+                || slot.is_empty()
+                || key == "sync_action"
+                || (key == "label" && !is_valid_label_host(slot))
+                || (key == "zwid" && !crate::endpoints::is_trusted_zalo_cookie_host(slot))
+            {
                 *slot = v;
             }
         }
@@ -521,6 +397,9 @@ impl Domains {
             "group_cloud_message" | "cloud_msg" => &self.cloud_msg,
             "voice_call" => &self.voice_call,
             "sticker" => &self.sticker,
+            "label" => &self.label,
+            "zwid" => &self.zwid,
+            "sync_action" => &self.sync_action,
             "auth" => &self.auth,
             "wpa_chat" => &self.wpa_chat,
             _ => "",
@@ -571,6 +450,28 @@ impl Domains {
         if canonical == "group_poll" {
             push_unique_host(&mut list, &self.group);
         }
+        if canonical == "auth" {
+            push_unique_host(&mut list, crate::endpoints::AUTH);
+            push_unique_host(&mut list, &self.wpa_chat);
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "zwid" {
+            push_unique_host(&mut list, &self.profile);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
+        if canonical == "sync_action" {
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
+        if canonical == "wpa_chat" {
+            push_unique_host(&mut list, crate::endpoints::WPA_CHAT);
+        }
+        if canonical == "voice_call" {
+            push_unique_host(&mut list, crate::endpoints::VOICE_CALL_FALLBACK);
+            list.retain(|u| crate::endpoints::is_trusted_zalo_cookie_host(u));
+        }
+        if canonical == "label" {
+            list.retain(|u| is_valid_label_host(u));
+        }
         list
     }
 
@@ -584,6 +485,14 @@ impl Domains {
             endpoint
         };
         let trimmed = host.trim().trim_end_matches('/');
+        if canonical == "label" && !is_valid_label_host(trimmed) {
+            return;
+        }
+        if matches!(canonical, "zwid" | "sync_action")
+            && !crate::endpoints::is_trusted_zalo_cookie_host(trimmed)
+        {
+            return;
+        }
         if !trimmed.is_empty() {
             if let Ok(mut pref) = self.preferred_host.lock() {
                 pref.insert(canonical.to_string(), trimmed.to_string());
@@ -705,9 +614,6 @@ pub struct LoginInfo {
     pub zpw_enk: String,
     /// `zpw_sek` — session encryption/cookie token for authenticated endpoints.
     pub zpw_sek: String,
-    /// `dkey` — account database key from `getLoginInfo` (Zalo PC SQLCipher/message key).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub dkey: String,
     pub display_name: String,
     pub send2me_id: String,
     #[serde(default)]
@@ -741,6 +647,7 @@ pub struct SavedSession {
 #[derive(Clone)]
 pub struct Session {
     pub http: Client,
+    download_http: Client,
     pub jar: Arc<Jar>,
     pub domains: Domains,
     pub imei: String,
@@ -810,173 +717,30 @@ pub fn redact_proxy_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Default redirect hop ceiling enforced on outbound HTTP clients.
-pub const DEFAULT_SAFE_REDIRECT_HOPS: usize = 5;
-
-/// Maximum text body size accepted for Zalo API and QR responses (16 MiB).
-const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-
-const TRUSTED_ZALO_APEX_DOMAINS: &[&str] = &[
-    "zalo.me",
-    "zaloapp.com",
-    "zdn.vn",
-    "zadn.vn",
-    "dlfl.vn",
-];
-
-fn is_trusted_zalo_url_with_scheme(url: &str, expected_scheme: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\\')
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return false;
-    }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    if parsed.scheme() != expected_scheme {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let Some(raw_host) = parsed.host_str() else {
-        return false;
-    };
-    let host = raw_host.to_ascii_lowercase();
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return false;
-    }
-    TRUSTED_ZALO_APEX_DOMAINS.iter().any(|&domain| {
-        host.strip_suffix(domain)
-            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-    })
-}
-
-/// Return `true` only when `url` is a clean `https://` URL on an allowlisted Zalo apex domain
-/// (no userinfo, backslashes, control characters, trailing dots, or suffix lookalikes).
-pub fn is_trusted_zalo_https_url(url: &str) -> bool {
-    is_trusted_zalo_url_with_scheme(url, "https")
-}
-
-/// Return `true` only when `url` is a clean `wss://` URL on an allowlisted Zalo apex domain.
-pub fn is_trusted_zalo_wss_url(url: &str) -> bool {
-    is_trusted_zalo_url_with_scheme(url, "wss")
-}
-
-/// Return `true` when redirect destination `next` stays on a safe public HTTP(S) target
-/// and does not downgrade an HTTPS request chain back to plaintext HTTP.
-pub fn is_safe_redirect_target(next: &reqwest::Url, previous: &[reqwest::Url]) -> bool {
-    if !crate::chat::is_safe_external_url(next.as_str()) {
-        return false;
-    }
-    if previous
-        .iter()
-        .any(|u| u.scheme().eq_ignore_ascii_case("https"))
-        && !next.scheme().eq_ignore_ascii_case("https")
-    {
-        return false;
-    }
-    true
-}
-
-/// Build a `reqwest` redirect policy that caps redirect hops and fails closed on
-/// non-HTTP(S), private/loopback/link-local/metadata, userinfo, or HTTPS-downgrade targets.
-pub fn safe_external_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > max_hops {
-            return attempt.error("too many redirects");
-        }
-        if !is_safe_redirect_target(attempt.url(), attempt.previous()) {
-            return attempt.error("blocked unsafe redirect target");
-        }
-        attempt.follow()
-    })
-}
-
-/// Verify that a resolved socket address list is non-empty and contains only public IPs.
-pub fn validate_resolved_public_addrs(
-    host: &str,
-    addrs: Vec<std::net::SocketAddr>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    if addrs.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("DNS lookup returned no addresses for {host}"),
-        ));
-    }
-    if addrs
-        .iter()
-        .any(|addr| !crate::chat::is_public_ip(addr.ip()))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("blocked non-public DNS resolution for {host}"),
-        ));
-    }
-    Ok(addrs)
-}
-
-/// Connect-time DNS resolver rejecting hostnames that resolve to any non-public IP address,
-/// preventing DNS rebinding TOCTOU bypasses on `reqwest::Client` connections.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PublicDnsResolver;
-
-impl reqwest::dns::Resolve for PublicDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let resolved: Vec<std::net::SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let safe = validate_resolved_public_addrs(&host, resolved)?;
-            let addrs: reqwest::dns::Addrs = Box::new(safe.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
-/// Stream an HTTP response body into memory while enforcing a hard `max_bytes` ceiling.
-pub async fn read_response_bytes_limited(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        bail!("response body exceeds limit of {max_bytes} bytes");
-    }
-    let cap = resp
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map(|len| len.min(max_bytes).min(1024 * 1024))
-        .unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("response body exceeds limit of {max_bytes} bytes");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
 fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_with_redirect(jar, proxy_url, reqwest::redirect::Policy::default())
+}
+
+fn build_http_client_with_redirect(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
     default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
     let mut builder = Client::builder()
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
+        .redirect(redirect)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(35))
-        .redirect(safe_external_redirect_policy(DEFAULT_SAFE_REDIRECT_HOPS))
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
         );
-    let mut has_proxy = false;
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(norm) = normalize_proxy_url(raw_proxy)? {
             let mut proxy = reqwest::Proxy::all(&norm)?;
@@ -988,11 +752,7 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
                 }
             }
             builder = builder.proxy(proxy);
-            has_proxy = true;
         }
-    }
-    if !has_proxy {
-        builder = builder.dns_resolver(Arc::new(PublicDnsResolver));
     }
     Ok(builder.build()?)
 }
@@ -1025,6 +785,11 @@ impl SessionError {
     pub fn at(mut self, url: impl Into<String>) -> Self {
         self.url = url.into();
         self
+    }
+
+    /// The server rejected the credentials, not the request.
+    pub fn is_auth(&self) -> bool {
+        AUTH_ERROR_CODES.contains(&self.code)
     }
 }
 
@@ -1076,6 +841,10 @@ impl SessionStatus {
             None => Self::Unreachable,
         }
     }
+
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::Valid)
+    }
 }
 
 impl Session {
@@ -1086,8 +855,14 @@ impl Session {
             .ok()
             .and_then(|v| normalize_proxy_url(&v).ok().flatten());
         let http = build_http_client(&jar, env_proxy.as_deref())?;
+        let download_http = build_http_client_with_redirect(
+            &jar,
+            env_proxy.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         Ok(Self {
             http,
+            download_http,
             jar,
             domains: Domains::default(),
             imei: random_imei(),
@@ -1112,6 +887,11 @@ impl Session {
             None => None,
         };
         self.http = build_http_client(&self.jar, norm.as_deref())?;
+        self.download_http = build_http_client_with_redirect(
+            &self.jar,
+            norm.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        )?;
         self.proxy_url = norm.clone();
         if let Some(sek) = self.effective_zpw_sek() {
             self.set_zpw_sek(sek);
@@ -1186,11 +966,11 @@ impl Session {
         for (base_url, domain) in domain_seeds {
             if let Ok(url) = reqwest::Url::parse(base_url) {
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain={domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain={domain}; Path=/; Secure"),
                     &url,
                 );
                 self.jar.add_cookie_str(
-                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/"),
+                    &format!("zpw_sek={v}; Domain=.{domain}; Path=/; Secure"),
                     &url,
                 );
             }
@@ -1217,6 +997,7 @@ impl Session {
             "https://tt-sticker-wpa.chat.zalo.me",
             "https://tt-sticker-wpa.zaloapp.com",
             "https://sticker-wpa.chat.zalo.me",
+            crate::endpoints::VOICE_CALL_FALLBACK,
             &self.domains.auth,
             &self.domains.chat,
             &self.domains.conversation,
@@ -1232,16 +1013,28 @@ impl Session {
             &self.domains.sticker,
         ];
         for host in hosts {
-            if is_trusted_zalo_https_url(host) {
+            if let Ok(url) = reqwest::Url::parse(host) {
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        if is_valid_label_host(&self.domains.label) {
+            if let Ok(url) = reqwest::Url::parse(&self.domains.label) {
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
+                self.jar.add_cookie_str(&cookie, &url);
+            }
+        }
+        for host in [&self.domains.zwid, &self.domains.sync_action] {
+            if crate::endpoints::is_trusted_zalo_cookie_host(host) {
                 if let Ok(url) = reqwest::Url::parse(host) {
-                    let cookie = format!("zpw_sek={v}; Path=/");
+                    let cookie = format!("zpw_sek={v}; Path=/; Secure");
                     self.jar.add_cookie_str(&cookie, &url);
                 }
             }
         }
         for (_, host) in crate::endpoints::SERVICE_MAP_V3 {
             if let Ok(url) = reqwest::Url::parse(host) {
-                let cookie = format!("zpw_sek={v}; Path=/");
+                let cookie = format!("zpw_sek={v}; Path=/; Secure");
                 self.jar.add_cookie_str(&cookie, &url);
             }
         }
@@ -1395,51 +1188,35 @@ impl Session {
         if let Ok(c) = build_http_client(&self.jar, self.proxy_url.as_deref()) {
             self.http = c;
         }
+        if let Ok(c) = build_http_client_with_redirect(
+            &self.jar,
+            self.proxy_url.as_deref(),
+            crate::endpoints::trusted_zalo_redirect_policy(),
+        ) {
+            self.download_http = c;
+        }
     }
 
     /// Save the authenticated session to disk so subsequent runs can restore it without re-authenticating.
     pub fn save_to_file(&self, path: &str) -> Result<()> {
-        if std::path::Path::new(path) == std::path::Path::new("session.json")
-            && !remember_login_enabled()
-        {
-            let _ = std::fs::remove_file(path);
-            return Ok(());
-        }
         use base64::Engine;
-        let secret_key_b64 = match self.secret_key.as_ref() {
-            Some(k) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(k);
-                Some(protect_session_secret(&b64)?)
-            }
-            None => None,
-        };
-        let session_key = match self.session_key.as_deref() {
-            Some(s) => Some(protect_session_secret(s)?),
-            None => None,
-        };
-        let zpw_sek = match self.zpw_sek.as_deref() {
-            Some(s) => Some(protect_session_secret(s)?),
-            None => None,
-        };
-        let mut login = self.login.clone();
-        if let Some(ref mut l) = login {
-            l.zpw_enk = protect_session_secret(&l.zpw_enk)?;
-            l.zpw_sek = protect_session_secret(&l.zpw_sek)?;
-            l.dkey = protect_session_secret(&l.dkey)?;
-        }
         let saved = SavedSession {
             imei: self.imei.clone(),
             computer_name: self.computer_name.clone(),
-            secret_key_b64,
-            session_key,
-            zpw_sek,
-            login,
+            secret_key_b64: self
+                .secret_key
+                .as_ref()
+                .map(|k| base64::engine::general_purpose::STANDARD.encode(k)),
+            session_key: self.session_key.clone(),
+            zpw_sek: self.zpw_sek.clone(),
+            login: self.login.clone(),
             domains: self.domains.clone(),
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
         };
-        let text = serde_json::to_string_pretty(&saved)?;
-        crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_vec(&saved)?);
+        let sealed = crate::session_vault::seal_session_json(&plain)?;
+        crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed)?;
         Ok(())
     }
 
@@ -1465,23 +1242,15 @@ impl Session {
     /// Load a previously saved session from disk and restore cookies, keys, and endpoints.
     pub fn load_from_file(&mut self, path: &str) -> Result<()> {
         use base64::Engine;
-        let text = std::fs::read_to_string(path)?;
-        let mut saved: SavedSession = serde_json::from_str(&text)?;
-        if let Some(ref mut b64) = saved.secret_key_b64 {
-            *b64 = unprotect_session_secret(b64)?;
+        let raw = std::fs::read_to_string(path)?;
+        let opened = crate::session_vault::open_session_json(&raw)?;
+        let saved: SavedSession = serde_json::from_str(opened.plaintext.as_str())?;
+        if opened.was_legacy_plaintext {
+            if let Ok(sealed) = crate::session_vault::seal_session_json(opened.plaintext.as_bytes())
+            {
+                let _ = crate::data_dir::write_private_atomic(std::path::Path::new(path), &sealed);
+            }
         }
-        if let Some(ref mut sk) = saved.session_key {
-            *sk = unprotect_session_secret(sk)?;
-        }
-        if let Some(ref mut sek) = saved.zpw_sek {
-            *sek = unprotect_session_secret(sek)?;
-        }
-        if let Some(ref mut l) = saved.login {
-            l.zpw_enk = unprotect_session_secret(&l.zpw_enk)?;
-            l.zpw_sek = unprotect_session_secret(&l.zpw_sek)?;
-            l.dkey = unprotect_session_secret(&l.dkey)?;
-        }
-
         if self.proxy_url.is_none() {
             if let Some(ref p) = saved.proxy_url {
                 let _ = self.set_proxy(Some(p));
@@ -1494,11 +1263,12 @@ impl Session {
         };
         // Session cũ lưu "DESKTOP" cứng (macOS không có COMPUTERNAME) — thay bằng
         // hostname thật để phone hiển thị/match đúng tên máy khi sync.
-        self.computer_name = if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
-            Self::real_computer_name()
-        } else {
-            saved.computer_name
-        };
+        self.computer_name =
+            if saved.computer_name.trim().is_empty() || saved.computer_name == "DESKTOP" {
+                Self::real_computer_name()
+            } else {
+                saved.computer_name
+            };
         self.domains = saved.domains;
         // Older sessions stored the long-polling hosts in `chat` / `conversation`
         // when `zpw_chts_new` / `zpw_ctrs_new` overwrote the REST domains. Rescind
@@ -1636,7 +1406,7 @@ impl Session {
                 .iter()
                 .filter_map(|x| x.as_str())
                 .map(|s| s.trim_end_matches('/').to_string())
-                .filter(|s| is_trusted_zalo_wss_url(s))
+                .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
                 .collect();
             if !list.is_empty() {
                 self.domains.ws = list;
@@ -1667,20 +1437,15 @@ impl Session {
         if err.downcast_ref::<SessionError>().is_some() {
             return false;
         }
-        if err.downcast_ref::<reqwest::Error>().is_some() {
+        if err
+            .chain()
+            .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
+        {
             return true;
         }
         let msg = err.to_string();
         msg.starts_with("HTTP 404")
             || msg.contains("HTTP 404 ")
-            || msg.starts_with("HTTP 500")
-            || msg.contains("HTTP 500 ")
-            || msg.starts_with("HTTP 502")
-            || msg.contains("HTTP 502 ")
-            || msg.starts_with("HTTP 503")
-            || msg.contains("HTTP 503 ")
-            || msg.starts_with("HTTP 504")
-            || msg.contains("HTTP 504 ")
             || msg.contains("connection refused")
             || msg.contains("timed out")
             || msg.contains("dns error")
@@ -1729,6 +1494,33 @@ impl Session {
         }
         Err(last_err
             .unwrap_or_else(|| anyhow::anyhow!("no host candidates for endpoint {endpoint}")))
+    }
+
+    /// Ordered candidate hosts for `endpoint` with failover.
+    pub fn candidates(&self, endpoint: &str) -> Vec<String> {
+        self.domains.candidates(endpoint)
+    }
+
+    /// Shared HTTP client configured with [`crate::endpoints::trusted_zalo_redirect_policy`]
+    /// so 30x redirects cannot leak `zpw_sek` / `zpw_uin` cookies to non-Zalo hosts.
+    pub fn trusted_download_client(&self) -> &Client {
+        &self.download_http
+    }
+
+    /// Build a `GET` request for a trusted Zalo download URL (`msgUrl`, `BackupReady.url`, etc.)
+    /// using the redirect-safe download client and an explicit request `timeout`.
+    ///
+    /// Rejects any URL that fails [`crate::endpoints::is_trusted_zalo_download_url`] before
+    /// attaching session cookies.
+    pub fn build_trusted_download_request(
+        &self,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<reqwest::RequestBuilder> {
+        if !crate::endpoints::is_trusted_zalo_download_url(url) {
+            bail!("untrusted download URL rejected by Zalo host allowlist");
+        }
+        Ok(self.download_http.get(url).timeout(timeout))
     }
 
     /// Perform a `GET` request against `endpoint` with multi-candidate host failover (#27).
@@ -1787,21 +1579,17 @@ impl Session {
                 format!("multipart/form-data; boundary={boundary}"),
             );
         if let Some(sek) = self.effective_zpw_sek() {
-            if is_trusted_zalo_https_url(url) {
-                self.seed_zpw_sek_cookies(&sek);
-                rb = rb
-                    .header("Cookie", format!("zpw_sek={sek}; _zlang=vi"))
-                    .header("zpw_sek", &sek)
-                    .header("Origin", "https://chat.zalo.me")
-                    .header("Referer", "https://chat.zalo.me/");
-            }
+            self.seed_zpw_sek_cookies(&sek);
+            rb = rb
+                .header("Cookie", format!("zpw_sek={sek}; _zlang=vi"))
+                .header("zpw_sek", &sek)
+                .header("Origin", "https://chat.zalo.me")
+                .header("Referer", "https://chat.zalo.me/");
         }
         let resp = rb.body(body).send().await?;
         let latency_ms = start.elapsed().as_millis();
         let status = resp.status();
-        let raw = read_response_bytes_limited(resp, MAX_API_RESPONSE_BYTES).await?;
-        let text = String::from_utf8(raw)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let text = resp.text().await?;
         crate::logger::log_request(
             "POST(multipart)",
             url,
@@ -1860,27 +1648,49 @@ impl Session {
             }
         }
         let method = m.as_str().to_string();
-        let mut rb = self.http.request(m, url);
-        if let Some(sek) = self.effective_zpw_sek() {
-            if is_trusted_zalo_https_url(url) {
+        let build_request = || {
+            let mut rb = self.http.request(m.clone(), url);
+            if let Some(sek) = self.effective_zpw_sek() {
                 self.seed_zpw_sek_cookies(&sek);
-                rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
-                rb = rb.header("zpw_sek", &sek);
-                rb = rb.header("Origin", "https://chat.zalo.me");
-                rb = rb.header("Referer", "https://chat.zalo.me/");
+                let is_zalo_host = reqwest::Url::parse(url)
+                    .map(|u| {
+                        u.host_str()
+                            .map(|h| {
+                                h == "zalo.me"
+                                    || h.ends_with(".zalo.me")
+                                    || h == "zaloapp.com"
+                                    || h.ends_with(".zaloapp.com")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or_else(|_| url.contains("zalo.me") || url.contains("zaloapp.com"));
+                if is_zalo_host {
+                    rb = rb.header("Cookie", format!("zpw_sek={sek}; _zlang=vi"));
+                    rb = rb.header("zpw_sek", &sek);
+                    rb = rb.header("Origin", "https://chat.zalo.me");
+                    rb = rb.header("Referer", "https://chat.zalo.me/");
+                }
+            }
+            if let Some(b) = &body {
+                rb = rb
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(b.clone());
+            }
+            rb
+        };
+        let mut resp_result = build_request().send().await;
+        if let Err(ref e) = resp_result {
+            if m == Method::GET && !e.is_timeout() && !e.is_redirect() && !e.is_status() {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                resp_result = build_request().send().await;
             }
         }
-        if let Some(b) = &body {
-            rb = rb
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(b.clone());
-        }
-        let resp_result = rb.send().await;
         let latency_ms = start.elapsed().as_millis();
 
         let resp = match resp_result {
             Ok(r) => r,
             Err(e) => {
+                let err_chain = format_reqwest_error_chain(&e);
                 crate::logger::log_request(
                     &method,
                     url,
@@ -1888,16 +1698,14 @@ impl Session {
                     latency_ms,
                     body.as_deref().unwrap_or(""),
                     None,
-                    Some(&e.to_string()),
+                    Some(&err_chain),
                 );
-                return Err(e.into());
+                return Err(anyhow::Error::new(e).context(err_chain));
             }
         };
 
         let status = resp.status();
-        let raw = read_response_bytes_limited(resp, MAX_API_RESPONSE_BYTES).await?;
-        let text = String::from_utf8(raw)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let text = resp.text().await?;
         if self.verbose {
             eprintln!("← {status} {}", truncate(&text, 400));
         }
@@ -1998,6 +1806,61 @@ impl Session {
             }
         }
     }
+
+    /// Bail if the session has not completed login yet.
+    pub fn ensure_logged_in(&self) -> Result<()> {
+        if self.login.is_none() {
+            bail!("chưa đăng nhập");
+        }
+        Ok(())
+    }
+
+    /// Convert a non-zero `error_code` payload into [`SessionError`].
+    pub fn check_api_error(resp: Value) -> Result<Value> {
+        if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = resp
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                return Err(SessionError::new(code, msg).into());
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Decrypt an encrypted response envelope using the current session key.
+    pub async fn decrypt_session(&self, resp: Value) -> Value {
+        self.maybe_decrypt(resp, self.session_key_bytes()).await
+    }
+
+    /// Encode `body` with the session cipher, `POST` form `params=...` to `url`, and decrypt.
+    pub async fn post_encoded(&self, url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let resp = self.post_form(url, format!("params={params}")).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::post_encoded`] and fails on any non-zero `error_code`.
+    pub async fn post_encoded_checked(&self, url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.post_encoded(url, body).await?)
+    }
+
+    /// Encode `body`, append `common_params()` + `params=...` to `base_url`, `GET`, and decrypt.
+    pub async fn get_encoded(&self, base_url: &str, body: &Value) -> Result<Value> {
+        self.ensure_logged_in()?;
+        let params = self.encoded_params(body)?;
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}{}&params={params}", self.common_params());
+        let resp = self.get(&url).await?;
+        Ok(self.decrypt_session(resp).await)
+    }
+
+    /// Same as [`Self::get_encoded`] and fails on any non-zero `error_code`.
+    pub async fn get_encoded_checked(&self, base_url: &str, body: &Value) -> Result<Value> {
+        Self::check_api_error(self.get_encoded(base_url, body).await?)
+    }
 }
 
 /// Build `{a:1,b:"x"}` maps tersely.
@@ -2012,7 +1875,16 @@ pub fn obj(pairs: &[(&str, Value)]) -> Value {
 /// Strip anything that could be a credential before a URL lands in a dump file.
 pub fn redact_url(url: &str) -> String {
     const SENSITIVE: &[&str] = &[
-        "password", "passw", "zpw_sek", "zpw_enk", "dkey", "cookie", "token", "signkey", "params", "imei",
+        "password",
+        "passw",
+        "zpw_sek",
+        "zpw_enk",
+        "cookie",
+        "token",
+        "signkey",
+        "params",
+        "imei",
+        "computer_name",
     ];
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
@@ -2059,463 +1931,58 @@ pub fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Format the root cause chain of a `reqwest::Error` with URL query credentials redacted.
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = cur {
+        let piece = redact_urls_in_text(&source.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+        cur = source.source();
+    }
+    if parts.is_empty() {
+        return redact_urls_in_text(&err.to_string());
+    }
+    parts.join(": ")
+}
+
+/// Redact any `http://` or `https://` URLs inside free-form error text using [`redact_url`].
+pub fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | ',' | ';'))
+            .unwrap_or(after.len());
+        out.push_str(&redact_url(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format an `anyhow::Error` concisely with its cause chain and URL query credentials redacted.
+pub fn format_transport_error(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let piece = redact_urls_in_text(&cause.to_string());
+        if !piece.is_empty() && !parts.iter().any(|p| p == &piece) {
+            parts.push(piece);
+        }
+    }
+    if parts.is_empty() {
+        redact_urls_in_text(&err.to_string())
+    } else {
+        parts.join(": ")
+    }
+}
+
 /// Client-generated device id. Persisted only in memory for now — regenerate per run.
 fn random_imei() -> String {
     crate::call::official_imei()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "ctdozlite-session-test-{prefix}-{}-{}",
-                std::process::id(),
-                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn dpapi_helpers_handle_passthrough_and_fail_closed() {
-        assert_eq!(protect_session_secret("").unwrap(), "");
-        assert_eq!(
-            protect_session_secret("dpapi:already").unwrap(),
-            "dpapi:already"
-        );
-        assert_eq!(
-            unprotect_session_secret("legacy_plain_secret").unwrap(),
-            "legacy_plain_secret"
-        );
-        assert!(unprotect_session_secret("dpapi:").is_err());
-        assert!(unprotect_session_secret("dpapi:not!valid!base64").is_err());
-        assert!(unprotect_session_secret("dpapi:YWJj").is_err());
-
-        #[cfg(windows)]
-        {
-            let plain = "secret_session_value_123";
-            let protected = protect_session_secret(plain).unwrap();
-            assert!(protected.starts_with(DPAPI_SECRET_PREFIX));
-            assert_ne!(protected, plain);
-            assert_eq!(unprotect_session_secret(&protected).unwrap(), plain);
-        }
-    }
-
-    #[test]
-    fn session_save_and_load_roundtrip_protects_secrets_but_keeps_account_metadata() {
-        let dir = TempDirGuard::new("roundtrip");
-        let path = dir.0.join("session.json");
-        let path_str = path.to_str().unwrap();
-
-        let mut session = Session::new(false, false, false).unwrap();
-        let raw_key = vec![0x42u8; 32];
-        session.secret_key = Some(raw_key.clone());
-        session.session_key = Some("plain-session-key".to_string());
-        session.zpw_sek = Some("plain-zpw-sek".to_string());
-        session.login = Some(LoginInfo {
-            uin: "123456789".to_string(),
-            zpw_enk: "plain-login-enk".to_string(),
-            zpw_sek: "plain-zpw-sek".to_string(),
-            dkey: "plain-login-dkey".to_string(),
-            display_name: "Alice".to_string(),
-            send2me_id: "s2m-1".to_string(),
-            avatar: "https://example.invalid/a.jpg".to_string(),
-            phone: "0901234567".to_string(),
-        });
-
-        session.save_to_file(path_str).unwrap();
-        let disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(disk["login"]["uin"], "123456789");
-        assert_eq!(disk["login"]["display_name"], "Alice");
-        assert_eq!(disk["login"]["phone"], "0901234567");
-        assert_eq!(disk["login"]["avatar"], "https://example.invalid/a.jpg");
-        assert_eq!(disk["login"]["send2me_id"], "s2m-1");
-
-        #[cfg(windows)]
-        {
-            assert!(disk["secret_key_b64"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-            assert!(disk["session_key"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-            assert!(disk["zpw_sek"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-            assert!(disk["login"]["zpw_enk"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-            assert!(disk["login"]["zpw_sek"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-            assert!(disk["login"]["dkey"]
-                .as_str()
-                .unwrap()
-                .starts_with(DPAPI_SECRET_PREFIX));
-        }
-
-        let mut loaded = Session::new(false, false, false).unwrap();
-        loaded.load_from_file(path_str).unwrap();
-        assert_eq!(loaded.secret_key.as_deref(), Some(raw_key.as_slice()));
-        assert_eq!(loaded.session_key.as_deref(), Some("plain-session-key"));
-        assert_eq!(loaded.zpw_sek.as_deref(), Some("plain-zpw-sek"));
-        let loaded_login = loaded.login.as_ref().unwrap();
-        assert_eq!(loaded_login.uin, "123456789");
-        assert_eq!(loaded_login.zpw_enk, "plain-login-enk");
-        assert_eq!(loaded_login.zpw_sek, "plain-zpw-sek");
-        assert_eq!(loaded_login.dkey, "plain-login-dkey");
-
-        let legacy_path = dir.0.join("legacy_session.json");
-        let legacy_json = serde_json::json!({
-            "imei": session.imei,
-            "computer_name": "LEGACY-PC",
-            "secret_key_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw_key),
-            "session_key": "legacy-session-key",
-            "zpw_sek": "legacy-zpw-sek",
-            "login": {
-                "uin": "999",
-                "zpw_enk": "legacy-enk",
-                "zpw_sek": "legacy-zpw-sek",
-                "display_name": "Legacy",
-                "send2me_id": "s2m-legacy"
-            },
-            "domains": session.domains
-        });
-        std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
-        let mut loaded_legacy = Session::new(false, false, false).unwrap();
-        loaded_legacy
-            .load_from_file(legacy_path.to_str().unwrap())
-            .unwrap();
-        assert_eq!(loaded_legacy.secret_key.as_deref(), Some(raw_key.as_slice()));
-        assert_eq!(
-            loaded_legacy.session_key.as_deref(),
-            Some("legacy-session-key")
-        );
-        assert_eq!(loaded_legacy.zpw_sek.as_deref(), Some("legacy-zpw-sek"));
-        assert_eq!(
-            loaded_legacy.login.as_ref().unwrap().zpw_enk,
-            "legacy-enk"
-        );
-    }
-
-    #[test]
-    fn safe_redirect_target_blocks_private_schemes_userinfo_and_https_downgrade() {
-        let https_prev = [reqwest::Url::parse("https://cdn.example.com/start").unwrap()];
-        let http_prev = [reqwest::Url::parse("http://cdn.example.com/start").unwrap()];
-
-        for bad in [
-            "http://127.0.0.1:17890/api/v1/threads",
-            "https://127.0.0.1/secret",
-            "http://169.254.169.254/latest/meta-data/",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://10.0.0.1/internal",
-            "https://[::1]:8080/admin",
-            "https://[::ffff:127.0.0.1]/admin",
-            "https://localhost/admin",
-            "https://metadata.google.internal/computeMetadata/v1/",
-            "file:///etc/passwd",
-            "ftp://example.com/file",
-            "https://user:pass@cdn.example.com/file",
-            "http://cdn.example.com/downgrade",
-        ] {
-            let next = reqwest::Url::parse(bad).unwrap();
-            assert!(
-                !is_safe_redirect_target(&next, &https_prev),
-                "expected redirect rejection for {bad}"
-            );
-        }
-
-        let https_next = reqwest::Url::parse("https://f42-zpg-r.zdn.vn/photo.jpg?sig=1").unwrap();
-        assert!(is_safe_redirect_target(&https_next, &https_prev));
-        assert!(is_safe_redirect_target(&https_next, &http_prev));
-
-        let http_loopback = reqwest::Url::parse("http://127.0.0.1:8080/admin").unwrap();
-        assert!(!is_safe_redirect_target(&http_loopback, &http_prev));
-    }
-
-    #[test]
-    fn validate_resolved_public_addrs_rejects_empty_and_mixed_private_ips() {
-        let empty = validate_resolved_public_addrs("example.invalid", vec![]);
-        assert_eq!(empty.unwrap_err().kind(), std::io::ErrorKind::NotFound);
-
-        let mixed = vec![
-            "1.1.1.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-        ];
-        assert_eq!(
-            validate_resolved_public_addrs("rebind.example", mixed)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-
-        let metadata = vec!["169.254.169.254:0".parse().unwrap()];
-        assert_eq!(
-            validate_resolved_public_addrs("meta.example", metadata)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
-
-        let public_only = vec![
-            "1.1.1.1:0".parse().unwrap(),
-            "[2606:4700:4700::1111]:0".parse().unwrap(),
-        ];
-        assert_eq!(
-            validate_resolved_public_addrs("public.example", public_only.clone()).unwrap(),
-            public_only
-        );
-    }
-
-    #[tokio::test]
-    async fn public_dns_resolver_rejects_localhost() {
-        use reqwest::dns::Resolve;
-        let name: reqwest::dns::Name = "localhost".parse().unwrap();
-        let err = PublicDnsResolver
-            .resolve(name)
-            .await
-            .err()
-            .expect("localhost must be rejected");
-        if tokio::net::lookup_host(("localhost", 0)).await.is_ok() {
-            let io_err = err
-                .downcast_ref::<std::io::Error>()
-                .expect("expected io::Error");
-            assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
-        }
-    }
-
-    #[tokio::test]
-    async fn session_http_client_blocks_redirects_to_unsafe_targets() {
-        use std::sync::atomic::AtomicBool;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let secret_hit = Arc::new(AtomicBool::new(false));
-        let secret_hit_srv = Arc::clone(&secret_hit);
-
-        let server = tokio::spawn(async move {
-            for target in [
-                format!("http://{addr}/secret"),
-                "http://169.254.169.254/latest/meta-data/".to_string(),
-                "http://10.0.0.1/internal".to_string(),
-                "file:///etc/passwd".to_string(),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 1024];
-                let n = socket.read(&mut req_buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                if req.starts_with("GET /secret ") {
-                    secret_hit_srv.store(true, Ordering::SeqCst);
-                }
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-
-        let session = Session::new(false, false, false).unwrap();
-        for idx in 0..3 {
-            let res = session
-                .http
-                .get(format!("http://{addr}/redirect-{idx}"))
-                .send()
-                .await;
-            assert!(res.is_err(), "redirect case {idx} must be blocked");
-        }
-        let file_req_url = format!("http://{addr}/redirect-file");
-        if let Ok(resp) = session.http.get(&file_req_url).send().await {
-            assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
-            assert_eq!(resp.url().as_str(), file_req_url);
-        }
-        server.await.unwrap();
-        assert!(!secret_hit.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn read_response_bytes_limited_enforces_exact_header_and_stream_caps() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let responses = [
-                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!",
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello!",
-            ];
-            for raw in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 1024];
-                let _ = socket.read(&mut req_buf).await;
-                let _ = socket.write_all(raw.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        let r1 = client.get(format!("http://{addr}/exact")).send().await.unwrap();
-        assert_eq!(read_response_bytes_limited(r1, 5).await.unwrap(), b"hello");
-
-        let r2 = client.get(format!("http://{addr}/header-over")).send().await.unwrap();
-        assert!(read_response_bytes_limited(r2, 5).await.is_err());
-
-        let r3 = client.get(format!("http://{addr}/stream-over")).send().await.unwrap();
-        assert!(read_response_bytes_limited(r3, 5).await.is_err());
-
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn trusted_zalo_url_helpers_enforce_scheme_host_and_syntax() {
-        for ok in [
-            "https://zalo.me",
-            "https://chat.zalo.me/api/login",
-            "https://tt-files-wpa.chat.zalo.me/api/message/photo_original/upload",
-            "https://zaloapp.com/ping",
-            "https://wpa.zaloapp.com/api/login/getServerInfo",
-            "https://zdn.vn/a",
-            "https://f42-zpg-r.zdn.vn/photo.jpg",
-            "https://zadn.vn/b",
-            "https://zalo-api.zadn.vn/v1",
-            "https://dlfl.vn/c",
-            "https://f42.dlfl.vn/sync.bin",
-            "HTTPS://CHAT.ZALO.ME/api",
-        ] {
-            assert!(is_trusted_zalo_https_url(ok), "expected trusted https: {ok}");
-            assert!(!is_trusted_zalo_wss_url(ok), "expected https rejected for wss: {ok}");
-        }
-
-        for bad in [
-            "",
-            "http://chat.zalo.me/api",
-            "http://wpa.zaloapp.com/api",
-            "wss://ws1-msg.chat.zalo.me/",
-            "https://evilzalo.me/api",
-            "https://zalo.me.evil.example/api",
-            "https://evilzaloapp.com/api",
-            "https://evilzdn.vn/a",
-            "https://evilzadn.vn/a",
-            "https://evildlfl.vn/a",
-            "https://user:pass@chat.zalo.me/api",
-            "https://chat.zalo.me@evil.example/api",
-            "https://evil.example\\@chat.zalo.me/api",
-            "https://chat.zalo.me/api\r\nX-Injected: 1",
-            "https://chat.zalo.me./api",
-            "https://foo..zdn.vn/a",
-            "https://127.0.0.1/zalo.me",
-            "not a url zalo.me",
-        ] {
-            assert!(!is_trusted_zalo_https_url(bad), "expected rejected https: {bad}");
-        }
-
-        assert!(is_trusted_zalo_wss_url("wss://ws1-msg.chat.zalo.me/"));
-        assert!(is_trusted_zalo_wss_url("wss://ws.zaloapp.com/socket"));
-        assert!(!is_trusted_zalo_wss_url("ws://ws1-msg.chat.zalo.me/"));
-        assert!(!is_trusted_zalo_wss_url("wss://evil.example/socket"));
-        assert!(!is_trusted_zalo_wss_url("wss://user:pass@ws1-msg.chat.zalo.me/"));
-    }
-
-    #[test]
-    fn apply_server_info_rejects_plaintext_and_untrusted_ws_endpoints() {
-        let mut session = Session::new(false, false, false).unwrap();
-        let initial_ws = session.domains.ws.clone();
-
-        session.apply_server_info(&serde_json::json!({
-            "zpw_ws": [
-                "ws://ws1-msg.chat.zalo.me",
-                "wss://evil.example/ws",
-                "wss://evilzalo.me/ws",
-                "wss://user:pass@ws1-msg.chat.zalo.me"
-            ]
-        }));
-        assert_eq!(session.domains.ws, initial_ws);
-
-        session.apply_server_info(&serde_json::json!({
-            "zpw_ws": [
-                "ws://ws1-msg.chat.zalo.me/",
-                "wss://evil.example/",
-                "wss://ws2-msg.chat.zalo.me/"
-            ]
-        }));
-        assert_eq!(session.domains.ws, vec!["wss://ws2-msg.chat.zalo.me".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn session_send_and_post_multipart_omit_zpw_sek_on_untrusted_hosts() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let mut captured = Vec::new();
-            let body = r#"{"error_code":0,"data":{}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 4096];
-                let n = socket.read(&mut req_buf).await.unwrap_or(0);
-                captured.push(String::from_utf8_lossy(&req_buf[..n]).into_owned());
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-            captured
-        });
-
-        let mut session = Session::new(false, false, false).unwrap();
-        session.domains.chat = format!("http://{addr}");
-        session.domains.file = format!("http://{addr}");
-        session.set_zpw_sek("super_secret_zpw_sek_value".into());
-
-        let get_url = format!("http://{addr}/probe?ref=zalo.me");
-        session.get(&get_url).await.unwrap();
-
-        let upload_url = format!("http://{addr}/upload?ref=zalo.me");
-        session
-            .post_multipart(&upload_url, "chunkContent", "a.bin", "application/octet-stream", b"abc")
-            .await
-            .unwrap();
-
-        let captured = server.await.unwrap();
-        assert_eq!(captured.len(), 2);
-        for req in captured {
-            let lower = req.to_ascii_lowercase();
-            assert!(!req.contains("super_secret_zpw_sek_value"), "leaked token: {req}");
-            assert!(!lower.contains("zpw_sek"), "leaked zpw_sek header: {req}");
-            assert!(!lower.contains("\ncookie:"), "leaked cookie header: {req}");
-        }
-    }
 }

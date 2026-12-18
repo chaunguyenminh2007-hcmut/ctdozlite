@@ -8,8 +8,7 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{
-            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_ALLCHILDREN, RDW_ERASE,
-            RDW_FRAME, RDW_INTERNALPAINT, RDW_INVALIDATE,
+            CreateRectRgn, DeleteObject, RedrawWindow, SetWindowRgn, RDW_INTERNALPAINT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
@@ -55,7 +54,7 @@ struct ParkedWindow {
 }
 
 impl ParkedWindow {
-    fn capture_with_style(hwnd: HWND, style_override: Option<isize>) -> io::Result<Self> {
+    fn capture(hwnd: HWND) -> io::Result<Self> {
         let mut placement = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
@@ -65,10 +64,9 @@ impl ParkedWindow {
             if GetWindowPlacement(hwnd, &mut placement) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let style = style_override.unwrap_or_else(|| GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
             Ok(Self {
                 hwnd,
-                style,
+                style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
                 placement,
             })
         }
@@ -114,62 +112,22 @@ impl ParkedWindow {
 
     fn restore(&self) {
         let mut placement = self.placement;
-        placement.showCmd = normalized_restore_show_cmd(placement.showCmd, placement.flags);
-        super::win32_frameless::set_window_cloaked(self.hwnd as usize, false);
+        if placement.showCmd == SW_SHOWMINIMIZED as u32 {
+            placement.showCmd = if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
+                SW_SHOWMAXIMIZED as u32
+            } else {
+                SW_SHOWNORMAL as u32
+            };
+        }
         // SAFETY: The app still owns hwnd and placement was read from this window.
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
-            SetWindowRgn(self.hwnd, null_mut(), 1);
+            SetWindowRgn(self.hwnd, null_mut(), 0);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.style);
-            let _ = SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
             if SetWindowPlacement(self.hwnd, &placement) == 0 {
                 ShowWindow(self.hwnd, SW_RESTORE);
             }
-            if IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 {
-                ShowWindow(self.hwnd, placement.showCmd as i32);
-            }
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            );
-            let _ = BringWindowToTop(self.hwnd);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = RedrawWindow(
-                self.hwnd,
-                std::ptr::null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-            );
         }
-    }
-}
-
-/// Normalizes any hidden, inactive, or minimized saved `WINDOWPLACEMENT.showCmd` to a visible active command.
-fn normalized_restore_show_cmd(show_cmd: u32, flags: u32) -> u32 {
-    if matches!(
-        show_cmd as i32,
-        SW_HIDE | SW_SHOWNOACTIVATE | SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE
-    ) {
-        if flags & WPF_RESTORETOMAXIMIZED != 0 {
-            SW_SHOWMAXIMIZED as u32
-        } else {
-            SW_SHOWNORMAL as u32
-        }
-    } else {
-        show_cmd
     }
 }
 
@@ -179,19 +137,7 @@ impl Tray {
     /// # Errors
     /// Returns an error if the callback window or shell icon cannot be created.
     pub(super) fn new(ctx: &egui::Context, hwnd: usize) -> io::Result<Self> {
-        Self::new_with_ex_style(ctx, hwnd, None)
-    }
-
-    /// Install the tray icon while preserving an explicit pre-stealth `GWL_EXSTYLE` for restore.
-    ///
-    /// # Errors
-    /// Returns an error if the callback window or shell icon cannot be created.
-    pub(super) fn new_with_ex_style(
-        ctx: &egui::Context,
-        hwnd: usize,
-        orig_ex_style: Option<isize>,
-    ) -> io::Result<Self> {
-        let parked_window = ParkedWindow::capture_with_style(hwnd as HWND, orig_ex_style)?;
+        let parked_window = ParkedWindow::capture(hwnd as HWND)?;
         // SAFETY: The GUI thread owns the class and keeps callbacks alive until DestroyWindow.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
@@ -297,7 +243,6 @@ impl Tray {
             tip_data.uFlags = NIF_TIP | NIF_SHOWTIP;
             tip_data.szTip = wide_text("ctdozlite");
             let _ = Shell_NotifyIconW(NIM_MODIFY, &tip_data);
-            crate::os_notify::register_windows_tray_hwnd(self.hwnd as usize);
             true
         }
     }
@@ -307,11 +252,16 @@ impl Tray {
         self.callbacks.action.take()
     }
 
-    /// Ask Windows to show a private message alert under the tray icon.
-    pub(super) fn notify(&self, body: &str) -> bool {
+    /// Ask Windows to show a message alert under the tray icon with explicit title and body.
+    pub(super) fn notify_with_title(&self, title: &str, body: &str) -> bool {
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_INFO;
-        data.szInfoTitle = wide_text("ctdozlite");
+        let effective_title = if title.trim().is_empty() {
+            "ctdozlite"
+        } else {
+            title
+        };
+        data.szInfoTitle = wide_text(effective_title);
         data.szInfo = wide_text(body);
         data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
         // SAFETY: The window still owns this icon and data lives through the call.
@@ -330,7 +280,6 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        crate::os_notify::unregister_windows_tray_hwnd(self.hwnd as usize);
         // SAFETY: The GUI thread still owns the window, class, and callbacks.
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd));
@@ -413,26 +362,22 @@ fn queue_action(callbacks: &Callbacks, action: Action) {
     }
 }
 
-fn tray_menu_labels(en: bool) -> (windows_sys::core::PCWSTR, windows_sys::core::PCWSTR) {
-    if en {
-        (w!("Open ctdozlite"), w!("Quit ctdozlite"))
-    } else {
-        (w!("Mở ctdozlite"), w!("Thoát hoàn toàn"))
-    }
-}
-
 fn tray_menu(hwnd: HWND, anchor: WPARAM) -> Option<Action> {
     let x = (anchor as u16 as i16) as i32;
     let y = ((anchor >> 16) as u16 as i16) as i32;
-    let (open_label, quit_label) = tray_menu_labels(crate::i18n::is_english());
     // SAFETY: hwnd is the live callback window and the popup is local to this call.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return None;
         }
-        let result = if AppendMenuW(menu, MF_STRING, OPEN_COMMAND as usize, open_label) != 0
-            && AppendMenuW(menu, MF_STRING, QUIT_COMMAND as usize, quit_label) != 0
+        let result = if AppendMenuW(menu, MF_STRING, OPEN_COMMAND as usize, w!("Mở ctdozlite")) != 0
+            && AppendMenuW(
+                menu,
+                MF_STRING,
+                QUIT_COMMAND as usize,
+                w!("Thoát hoàn toàn"),
+            ) != 0
         {
             SetForegroundWindow(hwnd);
             let selected = TrackPopupMenu(
@@ -458,59 +403,5 @@ fn tray_menu(hwnd: HWND, anchor: WPARAM) -> Option<Action> {
         };
         DestroyMenu(menu);
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    unsafe fn pcwstr_to_string(ptr: windows_sys::core::PCWSTR) -> String {
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    }
-
-    #[test]
-    fn tray_menu_labels_localize_for_vietnamese_and_english() {
-        let (vi_open, vi_quit) = tray_menu_labels(false);
-        let (en_open, en_quit) = tray_menu_labels(true);
-        // SAFETY: `w!(...)` produces static null-terminated UTF-16 slices.
-        unsafe {
-            assert_eq!(pcwstr_to_string(vi_open), "Mở ctdozlite");
-            assert_eq!(pcwstr_to_string(vi_quit), "Thoát hoàn toàn");
-            assert_eq!(pcwstr_to_string(en_open), "Open ctdozlite");
-            assert_eq!(pcwstr_to_string(en_quit), "Quit ctdozlite");
-        }
-    }
-
-    #[test]
-    fn normalized_restore_show_cmd_restores_all_hidden_and_minimized_states() {
-        for hidden_or_min in [
-            SW_HIDE as u32,
-            SW_SHOWNOACTIVATE as u32,
-            SW_SHOWMINIMIZED as u32,
-            SW_MINIMIZE as u32,
-            SW_SHOWMINNOACTIVE as u32,
-        ] {
-            assert_eq!(
-                normalized_restore_show_cmd(hidden_or_min, 0),
-                SW_SHOWNORMAL as u32
-            );
-            assert_eq!(
-                normalized_restore_show_cmd(hidden_or_min, WPF_RESTORETOMAXIMIZED),
-                SW_SHOWMAXIMIZED as u32
-            );
-        }
-        assert_eq!(
-            normalized_restore_show_cmd(SW_SHOWNORMAL as u32, 0),
-            SW_SHOWNORMAL as u32
-        );
-        assert_eq!(
-            normalized_restore_show_cmd(SW_SHOWMAXIMIZED as u32, 0),
-            SW_SHOWMAXIMIZED as u32
-        );
     }
 }

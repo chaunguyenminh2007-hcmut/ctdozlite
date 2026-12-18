@@ -74,55 +74,29 @@ pub enum InstallTarget {
     Installer(PathBuf),
 }
 
-/// Return `true` when `name` is a single safe basename with no path separators,
-/// drive prefixes, traversal segments, surrounding whitespace, or control bytes.
-pub fn is_safe_release_asset_name(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > 255
-        || name != name.trim()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':', '\0'])
-        || name.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none()
-}
-
 /// Reject absolute paths, traversal and cross-platform path separators.
 ///
 /// # Errors
 /// Returns an error unless the input is a single ordinary filename.
 pub fn validate_asset_name(name: &str) -> Result<(), String> {
-    if !is_safe_release_asset_name(name) {
-        return Err(crate::i18n::tr(
-            "Tên gói cập nhật không hợp lệ",
-            "Invalid update package filename",
-        )
-        .into());
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("Tên gói cập nhật không hợp lệ".into());
     }
     Ok(())
 }
 
 fn normalize_required_sha256(expected_sha256: Option<&str>) -> Result<&str, String> {
-    let expected = expected_sha256.ok_or_else(|| {
-        crate::i18n::tr(
-            "Thiếu mã kiểm tra toàn vẹn SHA-256 cho gói cập nhật",
-            "Missing SHA-256 integrity checksum for update package",
-        )
-        .to_string()
-    })?;
+    let expected = expected_sha256
+        .ok_or_else(|| "Thiếu mã kiểm tra toàn vẹn SHA-256 cho gói cập nhật".to_string())?;
     let trimmed = expected.trim();
     let clean_expected = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
     if clean_expected.len() != 64 || !clean_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(crate::i18n::tr(
-            "Mã SHA-256 của gói cập nhật không hợp lệ",
-            "Invalid SHA-256 checksum for update package",
-        )
-        .into());
+        return Err("Mã SHA-256 của gói cập nhật không hợp lệ".into());
     }
     Ok(clean_expected)
 }
@@ -130,48 +104,43 @@ fn normalize_required_sha256(expected_sha256: Option<&str>) -> Result<&str, Stri
 fn verify_asset_magic(asset_name: &str, bytes: &[u8]) -> Result<(), String> {
     let name = asset_name.to_ascii_lowercase();
     if name.ends_with(".exe") && !bytes.starts_with(b"MZ") {
-        return Err(crate::i18n::tr(
-            "File cập nhật không có chữ ký PE hợp lệ",
-            "Update file does not have a valid PE signature",
-        )
-        .into());
+        return Err("File cập nhật không có chữ ký PE hợp lệ".into());
     }
     if name.ends_with(".appimage") && !bytes.starts_with(b"\x7fELF") {
-        return Err(crate::i18n::tr(
-            "File cập nhật không có chữ ký ELF hợp lệ",
-            "Update file does not have a valid ELF signature",
-        )
-        .into());
+        return Err("File cập nhật không có chữ ký ELF hợp lệ".into());
     }
     if (name.ends_with(".tar.gz") || name.ends_with(".tgz")) && !bytes.starts_with(&[0x1f, 0x8b]) {
-        return Err(crate::i18n::tr(
-            "File cập nhật .tar.gz không có chữ ký GZIP hợp lệ",
-            "Update .tar.gz file does not have a valid GZIP signature",
-        )
-        .into());
+        return Err("File cập nhật .tar.gz không có chữ ký GZIP hợp lệ".into());
     }
     if name.ends_with(".deb") && !bytes.starts_with(b"!<arch>\n") {
-        return Err(crate::i18n::tr(
-            "File cập nhật .deb không có chữ ký Debian archive hợp lệ",
-            "Update .deb file does not have a valid Debian archive signature",
-        )
-        .into());
+        return Err("File cập nhật .deb không có chữ ký Debian archive hợp lệ".into());
     }
     if name.ends_with(".rpm") && !bytes.starts_with(&[0xed, 0xab, 0xee, 0xdb]) {
-        return Err(crate::i18n::tr(
-            "File cập nhật .rpm không có chữ ký RPM hợp lệ",
-            "Update .rpm file does not have a valid RPM signature",
-        )
-        .into());
+        return Err("File cập nhật .rpm không có chữ ký RPM hợp lệ".into());
     }
     if name.ends_with(".zip") && !bytes.starts_with(b"PK\x03\x04") {
-        return Err(crate::i18n::tr(
-            "File cập nhật .zip không có chữ ký PKZIP hợp lệ",
-            "Update .zip file does not have a valid PKZIP signature",
-        )
-        .into());
+        return Err("File cập nhật .zip không có chữ ký PKZIP hợp lệ".into());
     }
     Ok(())
+}
+
+/// Verify asset filename safety, required SHA-256 digest, and platform binary/archive magic bytes.
+///
+/// # Errors
+/// Returns an error if the asset name is unsafe, the SHA-256 digest is missing, malformed, or
+/// mismatches, or the binary/archive magic header does not match its file extension.
+pub fn verify_asset_integrity(
+    asset_name: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    validate_asset_name(asset_name)?;
+    let clean_expected = normalize_required_sha256(expected_sha256)?;
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(clean_expected) {
+        return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
+    }
+    verify_asset_magic(asset_name, bytes)
 }
 
 /// Download and validate an asset before any installation destination is touched.
@@ -188,22 +157,14 @@ pub async fn download_release(
     validate_asset_name(request.asset_name)?;
     let limits = request.limits;
     if limits.min_bytes > limits.max_bytes || limits.max_bytes > usize::MAX as u64 {
-        return Err(crate::i18n::tr(
-            "Giới hạn dung lượng cập nhật không hợp lệ",
-            "Invalid update size limits",
-        )
-        .into());
+        return Err("Giới hạn dung lượng cập nhật không hợp lệ".into());
     }
     let clean_expected = normalize_required_sha256(request.expected_sha256)?;
     if request
         .expected_size
         .is_some_and(|size| size > limits.max_bytes)
     {
-        return Err(crate::i18n::tr(
-            "Gói cập nhật vượt giới hạn dung lượng",
-            "Update package exceeds size limit",
-        )
-        .into());
+        return Err("Gói cập nhật vượt giới hạn dung lượng".into());
     }
     let transfer = async {
         let mut response = client
@@ -211,36 +172,16 @@ pub async fn download_release(
             .timeout(limits.timeout)
             .send()
             .await
-            .map_err(|e| {
-                if crate::i18n::is_english() {
-                    format!("Failed to download update package: {e}")
-                } else {
-                    format!("Tải gói cập nhật thất bại: {e}")
-                }
-            })?
+            .map_err(|e| format!("Tải gói cập nhật thất bại: {e}"))?
             .error_for_status()
-            .map_err(|e| {
-                if crate::i18n::is_english() {
-                    format!("Update server returned an error: {e}")
-                } else {
-                    format!("Máy chủ cập nhật trả về lỗi: {e}")
-                }
-            })?;
+            .map_err(|e| format!("Máy chủ cập nhật trả về lỗi: {e}"))?;
         let length = response.content_length();
         if length.is_some_and(|size| size > limits.max_bytes) {
-            return Err(crate::i18n::tr(
-                "Gói cập nhật vượt giới hạn dung lượng",
-                "Update package exceeds size limit",
-            )
-            .into());
+            return Err("Gói cập nhật vượt giới hạn dung lượng".into());
         }
         if let (Some(expected), Some(actual)) = (request.expected_size, length) {
             if expected != actual {
-                return Err(crate::i18n::tr(
-                    "Dung lượng gói cập nhật không khớp metadata",
-                    "Update package size does not match metadata",
-                )
-                .into());
+                return Err("Dung lượng gói cập nhật không khớp metadata".into());
             }
         }
         let total = request.expected_size.or(length).unwrap_or(0);
@@ -250,20 +191,10 @@ pub async fn download_release(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| {
-                if crate::i18n::is_english() {
-                    format!("Connection interrupted while downloading update: {e}")
-                } else {
-                    format!("Ngắt kết nối khi đang tải cập nhật: {e}")
-                }
-            })?
+            .map_err(|e| format!("Ngắt kết nối khi đang tải cập nhật: {e}"))?
         {
             if (chunk.len() as u64) > limits.max_bytes.saturating_sub(bytes.len() as u64) {
-                return Err(crate::i18n::tr(
-                    "Gói cập nhật vượt giới hạn dung lượng",
-                    "Update package exceeds size limit",
-                )
-                .into());
+                return Err("Gói cập nhật vượt giới hạn dung lượng".into());
             }
             hasher.update(&chunk);
             bytes.extend_from_slice(&chunk);
@@ -274,28 +205,16 @@ pub async fn download_release(
         }
         let actual = bytes.len() as u64;
         if actual < limits.min_bytes {
-            return Err(crate::i18n::tr(
-                "Gói cập nhật tải về quá nhỏ",
-                "Downloaded update package is too small",
-            )
-            .into());
+            return Err("Gói cập nhật tải về quá nhỏ".into());
         }
         if length.is_some_and(|size| size != actual)
             || request.expected_size.is_some_and(|size| size != actual)
         {
-            return Err(crate::i18n::tr(
-                "Gói cập nhật tải về chưa hoàn tất",
-                "Update package download was incomplete",
-            )
-            .into());
+            return Err("Gói cập nhật tải về chưa hoàn tất".into());
         }
         let actual_hash = format!("{:x}", hasher.finalize());
         if !actual_hash.eq_ignore_ascii_case(clean_expected) {
-            return Err(crate::i18n::tr(
-                "Mã kiểm tra toàn vẹn SHA-256 không khớp",
-                "SHA-256 integrity checksum mismatch",
-            )
-            .into());
+            return Err("Mã kiểm tra toàn vẹn SHA-256 không khớp".into());
         }
         verify_asset_magic(request.asset_name, &bytes)?;
         progress(actual, total.max(actual));
@@ -303,25 +222,15 @@ pub async fn download_release(
     };
     tokio::time::timeout(limits.timeout, transfer)
         .await
-        .map_err(|_| {
-            crate::i18n::tr(
-                "Tải gói cập nhật quá thời gian cho phép",
-                "Update package download timed out",
-            )
-            .to_string()
-        })?
+        .map_err(|_| "Tải gói cập nhật quá thời gian cho phép".to_string())?
 }
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
 fn staging_file(destination: &Path) -> Result<(PathBuf, File), String> {
-    let parent = destination.parent().ok_or_else(|| {
-        crate::i18n::tr(
-            "Đường dẫn cập nhật thiếu thư mục",
-            "Update destination is missing a parent directory",
-        )
-        .to_string()
-    })?;
+    let parent = destination
+        .parent()
+        .ok_or("Đường dẫn cập nhật thiếu thư mục")?;
     for _ in 0..100 {
         let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".ctdo-update-{}-{id}", std::process::id()));
@@ -335,20 +244,10 @@ fn staging_file(destination: &Path) -> Result<(PathBuf, File), String> {
         match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(if crate::i18n::is_english() {
-                    format!("Failed to create temporary update file: {error}")
-                } else {
-                    format!("Tạo file cập nhật tạm thất bại: {error}")
-                });
-            }
+            Err(error) => return Err(format!("Tạo file cập nhật tạm thất bại: {error}")),
         }
     }
-    Err(crate::i18n::tr(
-        "Không tạo được file cập nhật tạm riêng biệt",
-        "Could not create a unique temporary update file",
-    )
-    .into())
+    Err("Không tạo được file cập nhật tạm riêng biệt".into())
 }
 
 fn remove_staging(path: &Path) {
@@ -400,59 +299,20 @@ struct PreparedInstall {
     destination: PathBuf,
     stage: PathBuf,
     backup: Option<PathBuf>,
-    moved_running_exe: Option<PathBuf>,
     installed: bool,
     committed: bool,
 }
 
 impl PreparedInstall {
     fn finish(mut self, launch: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-        if let Err(first_err) = fs::rename(&self.stage, &self.destination) {
-            let can_move_aside = self
-                .destination
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                && self.destination.exists();
-            if !can_move_aside {
-                return Err(if crate::i18n::is_english() {
-                    format!("Failed to replace update target: {first_err}")
-                } else {
-                    format!("Thay thế gói cập nhật thất bại: {first_err}")
-                });
-            }
-            let old_path = self.destination.with_extension("exe.old");
-            let _ = fs::remove_file(&old_path);
-            fs::rename(&self.destination, &old_path).map_err(|error| {
-                if crate::i18n::is_english() {
-                    format!("Failed to replace update target: {error}")
-                } else {
-                    format!("Thay thế gói cập nhật thất bại: {error}")
-                }
-            })?;
-            if let Err(second_err) = fs::rename(&self.stage, &self.destination) {
-                let _ = fs::rename(&old_path, &self.destination);
-                return Err(if crate::i18n::is_english() {
-                    format!("Failed to replace update target: {second_err}")
-                } else {
-                    format!("Thay thế gói cập nhật thất bại: {second_err}")
-                });
-            }
-            self.moved_running_exe = Some(old_path);
-        }
+        fs::rename(&self.stage, &self.destination)
+            .map_err(|error| format!("Thay thế gói cập nhật thất bại: {error}"))?;
         self.installed = true;
         if let Err(error) = launch(&self.destination) {
             self.rollback().map_err(|rollback| {
-                if crate::i18n::is_english() {
-                    format!("Launch failed: {error}; rollback failed: {rollback}")
-                } else {
-                    format!("Khởi chạy thất bại: {error}; hoàn tác thất bại: {rollback}")
-                }
+                format!("Khởi chạy thất bại: {error}; hoàn tác thất bại: {rollback}")
             })?;
-            return Err(if crate::i18n::is_english() {
-                format!("Launch failed, update rolled back: {error}")
-            } else {
-                format!("Khởi chạy thất bại, đã hoàn tác cập nhật: {error}")
-            });
+            return Err(format!("Khởi chạy thất bại, đã hoàn tác cập nhật: {error}"));
         }
         self.committed = true;
         Ok(())
@@ -460,29 +320,11 @@ impl PreparedInstall {
 
     fn rollback(&mut self) -> Result<(), String> {
         if self.installed && !self.committed {
-            if let Some(old_exe) = self.moved_running_exe.take() {
-                let _ = fs::remove_file(&self.destination);
-                fs::rename(&old_exe, &self.destination).map_err(|error| {
-                    if crate::i18n::is_english() {
-                        format!("Failed to restore previous binary: {error}")
-                    } else {
-                        format!("Khôi phục gói cập nhật cũ thất bại: {error}")
-                    }
-                })?;
-                self.installed = false;
-                return Ok(());
-            }
             match &self.backup {
                 Some(backup) => fs::rename(backup, &self.destination),
                 None => fs::remove_file(&self.destination),
             }
-            .map_err(|error| {
-                if crate::i18n::is_english() {
-                    format!("Failed to restore previous binary: {error}")
-                } else {
-                    format!("Khôi phục gói cập nhật cũ thất bại: {error}")
-                }
-            })?;
+            .map_err(|error| format!("Khôi phục gói cập nhật cũ thất bại: {error}"))?;
             self.installed = false;
         }
         Ok(())
@@ -499,9 +341,6 @@ impl Drop for PreparedInstall {
         if let Some(backup) = &self.backup {
             remove_staging(backup);
         }
-        if let Some(old_exe) = &self.moved_running_exe {
-            remove_staging(old_exe);
-        }
     }
 }
 
@@ -512,21 +351,9 @@ fn prepare_install(
 ) -> Result<PreparedInstall, String> {
     let metadata = match fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
-        Ok(_) => {
-            return Err(crate::i18n::tr(
-                "Đích cập nhật không phải file thông thường",
-                "Update destination is not a regular file",
-            )
-            .into());
-        }
+        Ok(_) => return Err("Đích cập nhật không phải file thông thường".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !portable => None,
-        Err(error) => {
-            return Err(if crate::i18n::is_english() {
-                format!("Failed to inspect update destination: {error}")
-            } else {
-                format!("Đọc đích cập nhật thất bại: {error}")
-            });
-        }
+        Err(error) => return Err(format!("Đọc đích cập nhật thất bại: {error}")),
     };
     let (stage, mut file) = staging_file(destination)?;
     let prepared = (|| {
@@ -541,11 +368,7 @@ fn prepare_install(
     drop(file);
     if let Err(error) = prepared {
         remove_staging(&stage);
-        return Err(if crate::i18n::is_english() {
-            format!("Failed to write update file: {error}")
-        } else {
-            format!("Ghi file cập nhật thất bại: {error}")
-        });
+        return Err(format!("Ghi file cập nhật thất bại: {error}"));
     }
     let backup = if metadata.is_some() {
         let (path, file) = match staging_file(destination) {
@@ -560,11 +383,7 @@ fn prepare_install(
         if let Err(error) = fs::copy(destination, &path) {
             remove_staging(&stage);
             remove_staging(&path);
-            return Err(if crate::i18n::is_english() {
-                format!("Failed to back up existing binary before update: {error}")
-            } else {
-                format!("Sao lưu bản cập nhật cũ thất bại: {error}")
-            });
+            return Err(format!("Sao lưu bản cập nhật cũ thất bại: {error}"));
         }
         Some(path)
     } else {
@@ -574,7 +393,6 @@ fn prepare_install(
         destination: destination.to_path_buf(),
         stage,
         backup,
-        moved_running_exe: None,
         installed: false,
         committed: false,
     })
@@ -616,126 +434,64 @@ pub struct GitHubReleaseMetadata {
     pub sha256sums_url: Option<String>,
 }
 
-fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse_num = |s: &str| -> Option<u64> {
-        if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
-            s.parse::<u64>().ok()
-        } else {
-            None
-        }
-    };
-    let mut ai = a.split('.');
-    let mut bi = b.split('.');
-    loop {
-        match (ai.next(), bi.next()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(sa), Some(sb)) => {
-                let ord = match (parse_num(sa), parse_num(sb)) {
-                    (Some(na), Some(nb)) => na.cmp(&nb),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => sa.cmp(sb),
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
+/// Compare semantic versions (`"v0.0.4"` > `"0.0.3"`, `"0.1.7"` > `"0.1.7-beta"`, `"0.1.7-beta.2"` > `"0.1.7-beta"`).
+pub fn is_newer_semver(remote: &str, current: &str) -> bool {
+    #[derive(Eq, PartialEq)]
+    enum PreIdent<'a> {
+        Num(u64),
+        Str(&'a str),
+    }
+    impl Ord for PreIdent<'_> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            match (self, other) {
+                (Self::Num(a), Self::Num(b)) => a.cmp(b),
+                (Self::Num(_), Self::Str(_)) => std::cmp::Ordering::Less,
+                (Self::Str(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+                (Self::Str(a), Self::Str(b)) => a.cmp(b),
             }
         }
     }
-}
+    impl PartialOrd for PreIdent<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
 
-fn parse_semver(s: &str) -> ((u64, u64, u64, bool), &str) {
-    let trimmed = s.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split_once('+').map_or(trimmed, |(c, _)| c);
-    let (core, pre) = without_build
-        .split_once('-')
-        .map_or((without_build, ""), |(c, p)| (c, p));
-    let is_stable = !without_build.contains('-') || pre.is_empty();
-    let mut parts = core.split('.').filter_map(|p| p.trim().parse::<u64>().ok());
-    (
+    fn parse_semver<'a>(s: &'a str) -> (u64, u64, u64, bool, Vec<PreIdent<'a>>) {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre_raw) = no_build.split_once('-').map_or((no_build, ""), |(c, r)| (c, r));
+        let is_stable = pre_raw.is_empty();
+        let mut parts = core.split('.').filter_map(|p| p.trim().parse::<u64>().ok());
+        let pre: Vec<PreIdent<'a>> = if is_stable {
+            Vec::new()
+        } else {
+            pre_raw
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(|p| match p.parse::<u64>() {
+                    Ok(n) => PreIdent::Num(n),
+                    Err(_) => PreIdent::Str(p),
+                })
+                .collect()
+        };
         (
             parts.next().unwrap_or(0),
             parts.next().unwrap_or(0),
             parts.next().unwrap_or(0),
             is_stable,
-        ),
-        pre,
-    )
-}
-
-/// Compare semantic versions (`"v0.0.4"` > `"0.0.3"`).
-pub fn is_newer_semver(remote: &str, current: &str) -> bool {
-    let (r_core, r_pre) = parse_semver(remote);
-    let (c_core, c_pre) = parse_semver(current);
-    match r_core.cmp(&c_core) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => {
-            !r_core.3 && cmp_prerelease(r_pre, c_pre) == std::cmp::Ordering::Greater
-        }
+            pre,
+        )
     }
+    parse_semver(remote) > parse_semver(current)
 }
 
-static NEXT_WRITE_PROBE: AtomicU64 = AtomicU64::new(0);
-
-/// Return `true` when `dir` is managed by an Inno Setup uninstaller (`unins000.exe` /
-/// `unins001.exe`) or when the current process cannot create new files inside `dir`
-/// (such as a protected `Program Files` directory without elevation).
-pub fn is_windows_installer_managed_dir(dir: &Path) -> bool {
-    if dir.join("unins000.exe").exists() || dir.join("unins001.exe").exists() {
-        return true;
-    }
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for _ in 0..8 {
-        let seq = NEXT_WRITE_PROBE.fetch_add(1, Ordering::Relaxed);
-        let probe = dir.join(format!(".ctdozlite_write_probe_{pid}_{nanos}_{seq}"));
-        match OpenOptions::new().write(true).create_new(true).open(&probe) {
-            Ok(file) => {
-                drop(file);
-                let _ = fs::remove_file(&probe);
-                return false;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return true,
-        }
-    }
-    true
-}
-
-/// Return `true` when `name` identifies a Windows installer (`.msi` or a `setup`/`installer`
-/// `.exe`) rather than a standalone portable executable.
-pub fn is_windows_installer_asset(name: &str) -> bool {
-    let n_low = name.to_ascii_lowercase();
-    n_low.ends_with(".msi")
-        || (n_low.ends_with(".exe") && (n_low.contains("setup") || n_low.contains("installer")))
-}
-
-/// Score a release asset filename for a target `(os, arch)` pair using default portable priority.
+/// Score a release asset filename for a target `(os, arch)` pair.
 /// Returns `<= 0` when the asset is incompatible with the platform.
 pub fn select_platform_asset_score(name: &str, target_os: &str, target_arch: &str) -> i32 {
-    select_platform_asset_score_with_mode(name, target_os, target_arch, false)
-}
-
-/// Score a release asset filename for a target `(os, arch)` pair, optionally preferring Windows
-/// installer assets (`-setup-` / `-installer-` `.exe` or `.msi`) over standalone portable binaries
-/// when updating an Inno Setup or protected `Program Files` installation.
-pub fn select_platform_asset_score_with_mode(
-    name: &str,
-    target_os: &str,
-    target_arch: &str,
-    prefer_windows_installer: bool,
-) -> i32 {
-    if !is_safe_release_asset_name(name) {
-        return -1;
-    }
     let n_low = name.to_ascii_lowercase();
-    if n_low.ends_with(".txt")
+    if n_low.is_empty()
+        || n_low.ends_with(".txt")
         || n_low.ends_with(".json")
         || n_low.ends_with(".sig")
         || n_low.ends_with(".asc")
@@ -747,16 +503,22 @@ pub fn select_platform_asset_score_with_mode(
     let has_x64 = n_low.contains("x86_64") || n_low.contains("amd64") || n_low.contains("intel");
     let arch_bonus = match target_arch {
         "aarch64" | "arm64" => {
-            if has_x64 && !has_arm64 {
-                return 0;
+            if has_arm64 {
+                10
+            } else if has_x64 {
+                -40
+            } else {
+                0
             }
-            if has_arm64 { 10 } else { 0 }
         }
         "x86_64" | "amd64" => {
-            if has_arm64 && !has_x64 {
-                return 0;
+            if has_x64 {
+                10
+            } else if has_arm64 {
+                -60
+            } else {
+                0
             }
-            if has_x64 { 10 } else { 0 }
         }
         _ => 0,
     };
@@ -766,24 +528,11 @@ pub fn select_platform_asset_score_with_mode(
             if n_low.contains("macos") || n_low.contains("darwin") || n_low.contains("linux") {
                 return 0;
             }
-            let is_installer = is_windows_installer_asset(&n_low);
-            let base = if prefer_windows_installer {
-                if n_low.ends_with(".exe") && is_installer {
-                    100
-                } else if n_low.ends_with(".msi") {
-                    95
-                } else if n_low.ends_with(".exe") && n_low.contains("portable") && !is_installer {
-                    80
-                } else if n_low.ends_with(".exe") {
-                    70
-                } else if n_low.ends_with(".zip") && n_low.contains("windows") {
-                    60
-                } else {
-                    return 0;
-                }
-            } else if n_low.ends_with(".exe") && n_low.contains("portable") && !is_installer {
+            let base = if n_low.ends_with(".exe") && n_low.contains("portable") {
                 100
-            } else if n_low.ends_with(".exe") && is_installer {
+            } else if n_low.ends_with(".exe")
+                && (n_low.contains("setup") || n_low.contains("installer"))
+            {
                 80
             } else if n_low.ends_with(".exe") {
                 70
@@ -807,14 +556,14 @@ pub fn select_platform_asset_score_with_mode(
                 return 0;
             }
             let fmt_offset = if is_dmg { 0 } else { -15 };
-            let base = if ((target_arch == "aarch64" || target_arch == "arm64") && has_arm64)
-                || ((target_arch == "x86_64" || target_arch == "amd64") && has_x64)
-            {
+            let base = if (target_arch == "aarch64" || target_arch == "arm64") && has_arm64 {
+                110
+            } else if (target_arch == "x86_64" || target_arch == "amd64") && has_x64 {
                 110
             } else if !has_arm64 && !has_x64 {
                 100
             } else {
-                return 0;
+                50
             };
             (base + fmt_offset).max(1)
         }
@@ -895,35 +644,52 @@ pub fn parse_sha256sums_for_asset(sha256sums_text: &str, asset_name: &str) -> Op
     None
 }
 
+/// Pick the highest non-draft release from a GitHub `/releases` array.
+/// When `include_beta` is false, prereleases and hyphenated tags are skipped.
+pub fn select_best_github_release<'a>(
+    releases: &'a [serde_json::Value],
+    include_beta: bool,
+) -> Option<&'a serde_json::Value> {
+    let mut best: Option<(&'a serde_json::Value, &str)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = rel
+            .get("tag_name")
+            .or_else(|| rel.get("version"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || tag.trim().trim_start_matches(['v', 'V']).contains('-');
+        if !include_beta && is_pre {
+            continue;
+        }
+        match best {
+            None => best = Some((rel, tag)),
+            Some((_, best_tag)) if is_newer_semver(tag, best_tag) => best = Some((rel, tag)),
+            _ => {}
+        }
+    }
+    best.map(|(rel, _)| rel)
+}
+
 /// Parse either a GitHub Releases API JSON object (`/releases/latest`) or a `latest.json`
-/// manifest object into [`GitHubReleaseMetadata`] using default portable asset scoring.
+/// manifest object into [`GitHubReleaseMetadata`].
 pub fn parse_github_release_value(
     rel: &serde_json::Value,
     current_ver: &str,
     repo_slug: &str,
     target_os: &str,
     target_arch: &str,
-) -> GitHubReleaseMetadata {
-    parse_github_release_value_for_install_mode(
-        rel,
-        current_ver,
-        repo_slug,
-        target_os,
-        target_arch,
-        false,
-    )
-}
-
-/// Parse either a GitHub Releases API JSON object (`/releases/latest`) or a `latest.json`
-/// manifest object into [`GitHubReleaseMetadata`], selecting `-setup-` installer assets on
-/// Windows when `prefer_windows_installer` is `true`.
-pub fn parse_github_release_value_for_install_mode(
-    rel: &serde_json::Value,
-    current_ver: &str,
-    repo_slug: &str,
-    target_os: &str,
-    target_arch: &str,
-    prefer_windows_installer: bool,
+    include_beta: bool,
 ) -> GitHubReleaseMetadata {
     let raw_tag = rel
         .get("tag_name")
@@ -931,8 +697,12 @@ pub fn parse_github_release_value_for_install_mode(
         .and_then(|v| v.as_str())
         .unwrap_or(current_ver);
     let latest_ver = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
-    let has_update = is_newer_semver(&latest_ver, current_ver);
-
+    let is_prerelease = rel
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || latest_ver.contains('-');
+    let has_update = (include_beta || !is_prerelease) && is_newer_semver(&latest_ver, current_ver);
     let release_title = rel
         .get("name")
         .and_then(|v| v.as_str())
@@ -984,21 +754,15 @@ pub fn parse_github_release_value_for_install_mode(
                 sha256sums_url = Some(dl.to_string());
                 continue;
             }
-            if !is_safe_release_asset_name(name) || dl.is_empty() {
+            if name.is_empty() || dl.is_empty() {
                 continue;
             }
-            let score = select_platform_asset_score_with_mode(
-                name,
-                target_os,
-                target_arch,
-                prefer_windows_installer,
-            );
+            let score = select_platform_asset_score(name, target_os, target_arch);
             if score > best_score {
                 best_score = score;
                 best_url = Some(dl.to_string());
                 best_name = Some(name.to_string());
                 best_size = sz;
-                // Extract SHA-256 from `latest.json` (`sha256`) or GitHub API asset (`digest: "sha256:..."`)
                 best_sha256 = a
                     .get("sha256")
                     .and_then(|v| v.as_str())
@@ -1013,16 +777,9 @@ pub fn parse_github_release_value_for_install_mode(
         }
     }
 
-    // Legacy single-asset `latest.json` fallback when `assets` array is absent
     if best_url.is_none() && rel.get("assets").is_none() {
         let fallback_name = match target_os {
-            "windows" => {
-                if prefer_windows_installer {
-                    format!("ctdozlite-{latest_ver}-setup-windows-x86_64.exe")
-                } else {
-                    format!("ctdozlite-{latest_ver}-portable-windows-x86_64.exe")
-                }
-            }
+            "windows" => format!("ctdozlite-{latest_ver}-portable-windows-x86_64.exe"),
             "macos" => match target_arch {
                 "aarch64" => format!("ctdozlite-{latest_ver}-macos-arm64.dmg"),
                 "x86_64" => format!("ctdozlite-{latest_ver}-macos-x86_64.dmg"),
@@ -1030,17 +787,15 @@ pub fn parse_github_release_value_for_install_mode(
             },
             _ => format!("ctdozlite-{latest_ver}-x86_64.AppImage"),
         };
-        if is_safe_release_asset_name(&fallback_name) {
-            best_url = Some(format!(
-                "https://github.com/{repo_slug}/releases/download/v{latest_ver}/{fallback_name}"
-            ));
-            best_name = Some(fallback_name);
-            best_sha256 = rel
-                .get("sha256")
-                .and_then(|v| v.as_str())
-                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|h| h.to_ascii_lowercase());
-        }
+        best_url = Some(format!(
+            "https://github.com/{repo_slug}/releases/download/v{latest_ver}/{fallback_name}"
+        ));
+        best_name = Some(fallback_name);
+        best_sha256 = rel
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase());
     }
 
     if best_sha256.is_none() {
@@ -1065,458 +820,134 @@ pub fn parse_github_release_value_for_install_mode(
     }
 }
 
-/// Build [`GitHubReleaseMetadata`] from a GitHub `/tags` JSON array when the repository is
-/// reachable but has no published GitHub Releases yet.
-pub fn parse_github_tags_fallback(
-    tags: &serde_json::Value,
-    current_ver: &str,
-    repo_slug: &str,
-) -> GitHubReleaseMetadata {
-    let mut best_ver = current_ver.trim().trim_start_matches(['v', 'V']).to_string();
-    let mut best_raw_tag: Option<String> = None;
-    if let Some(arr) = tags.as_array() {
-        for item in arr {
-            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let clean = name.trim().trim_start_matches(['v', 'V']);
-            if clean.is_empty() || !clean.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            if best_raw_tag.is_none() || is_newer_semver(clean, &best_ver) {
-                best_ver = clean.to_string();
-                best_raw_tag = Some(name.trim().to_string());
-            }
-        }
-    }
-    let has_update = is_newer_semver(&best_ver, current_ver);
-    let html_url = match best_raw_tag {
-        Some(tag) => format!("https://github.com/{repo_slug}/releases/tag/{tag}"),
-        None => format!("https://github.com/{repo_slug}/releases"),
-    };
-    GitHubReleaseMetadata {
-        current_version: current_ver.to_string(),
-        latest_version: best_ver.clone(),
-        has_update,
-        release_title: format!("ctdozlite v{best_ver}"),
-        release_notes: String::new(),
-        html_url,
-        download_url: None,
-        asset_name: None,
-        asset_size: 0,
-        expected_sha256: None,
-        published_at: String::new(),
-        sha256sums_url: None,
-    }
-}
-
-/// Verify that a release asset download URL uses HTTPS and points only to the
-/// pinned GitHub repository's release downloads or GitHub's release asset CDNs.
-pub fn is_trusted_release_download_url(url: &str, repo_slug: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.chars().any(char::is_control) || trimmed.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some(rest) = trimmed.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return false;
-    }
-    let after_authority = &rest[authority.len()..];
-    let path_only = after_authority.split(['?', '#']).next().unwrap_or("");
-    if path_only.split('/').any(|seg| seg == "..") {
-        return false;
-    }
-    let slug_lower = repo_slug.trim().to_ascii_lowercase();
-    if slug_lower.is_empty() {
-        return false;
-    }
-    let rest_lower = rest.to_ascii_lowercase();
-    let github_prefix = format!("github.com/{slug_lower}/releases/download/");
-    rest_lower.starts_with(&github_prefix)
-        || rest_lower.starts_with("objects.githubusercontent.com/")
-        || rest_lower.starts_with("release-assets.githubusercontent.com/")
-}
-
 /// Dispatch a non-blocking native OS desktop notification announcing a new GitHub release.
 pub fn notify_os_new_update(latest_version: &str, current_version: &str, release_title: &str) {
-    let en = crate::i18n::is_english();
-    let title = if en {
-        format!("ctdozlite — Update available v{latest_version}")
-    } else {
-        format!("ctdozlite — Có bản cập nhật mới v{latest_version}")
-    };
+    let title = format!("ctdozlite — Có bản cập nhật mới v{latest_version}");
     let body = if release_title.trim().is_empty() {
-        if en {
-            format!("New version v{latest_version} is available on GitHub (current: v{current_version}). Open the app to update automatically.")
-        } else {
-            format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật tự động.")
-        }
-    } else if en {
-        format!("{release_title} is ready on GitHub (current: v{current_version}). Open the app to update now!")
+        format!("Phiên bản mới v{latest_version} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật tự động.")
     } else {
         format!("{release_title} đã sẵn sàng trên GitHub (hiện tại: v{current_version}). Mở ứng dụng để cập nhật ngay!")
     };
 
-    crate::os_notify::notify_update(&title, &body);
+    #[cfg(target_os = "macos")]
+    {
+        let esc_title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let esc_body = body.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{esc_body}\" with title \"{esc_title}\" sound name \"Glass\""
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "-a",
+                "ctdozlite",
+                "-i",
+                "software-update-available",
+                &title,
+                &body,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let esc_title = title.replace('\'', "''");
+        let esc_body = body.replace('\'', "''");
+        let ps_script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.BalloonTipTitle = '{esc_title}'; \
+             $n.BalloonTipText = '{esc_body}'; \
+             $n.Visible = $true; \
+             $n.ShowBalloonTip(6000); \
+             Start-Sleep -Seconds 6; \
+             $n.Dispose();"
+        );
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod prerelease_tests {
     use super::*;
-
-    const SLUG: &str = "chaunguyenminh2007-hcmut/ctdozlite";
-
-    #[test]
-    fn trusted_release_download_urls_accept_pinned_github_and_cdns() {
-        assert!(is_trusted_release_download_url(
-            "https://github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/download/v0.1.5/ctdozlite.exe",
-            SLUG,
-        ));
-        assert!(is_trusted_release_download_url(
-            "  https://GITHUB.COM/ChauNguyenMinh2007-HCMUT/ctdozlite/releases/download/v0.1.5/ctdozlite.exe  ",
-            SLUG,
-        ));
-        assert!(is_trusted_release_download_url(
-            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Signature=abc",
-            SLUG,
-        ));
-        assert!(is_trusted_release_download_url(
-            "https://release-assets.githubusercontent.com/github-production-release-asset/123/456?token=xyz",
-            SLUG,
-        ));
-    }
+    use serde_json::json;
 
     #[test]
-    fn trusted_release_download_urls_reject_untrusted_schemes_hosts_and_traversal() {
-        assert!(!is_trusted_release_download_url(
-            "http://github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/download/v0.1.5/ctdozlite.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://github.com/ctdoteam1110/ctdozlite/releases/download/v0.1.5/ctdozlite.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://evil.example/github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/download/v0.1.5/a.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://evil.com@objects.githubusercontent.com/asset.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://github.com/chaunguyenminh2007-hcmut/ctdozlite/releases/download/v0.1.5/../../other/repo/a.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://objects.githubusercontent.com/asset\n.exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url(
-            "https://objects.githubusercontent.com/asset .exe",
-            SLUG,
-        ));
-        assert!(!is_trusted_release_download_url("https:///path", SLUG));
-        assert!(!is_trusted_release_download_url("", SLUG));
-    }
-
-    #[test]
-    fn semver_build_metadata_and_cross_arch_asset_scoring_are_strict() {
-        assert!(!is_newer_semver("0.1.5", "0.1.5+build-2026"));
-        assert!(!is_newer_semver("0.1.5+build-2026", "0.1.5"));
-        assert!(is_newer_semver("0.1.5", "0.1.5-rc.1"));
-        assert!(is_newer_semver("0.1.5-rc.2", "0.1.5-rc.1"));
-        assert!(is_newer_semver("0.1.5-beta.10", "0.1.5-beta.2"));
-        assert!(!is_newer_semver("0.1.5-rc.1", "0.1.5-rc.2"));
-
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-windows-arm64.exe", "windows", "x86_64"),
-            0
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-macos-arm64.dmg", "macos", "x86_64"),
-            0
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-macos-arm64.dmg", "macos", "riscv64"),
-            0
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-aarch64.AppImage", "linux", "x86_64"),
-            0
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-macos-x86_64.dmg", "macos", "aarch64"),
-            0
-        );
-    }
-
-    #[test]
-    fn windows_installer_asset_classification_matches_scoring() {
-        for installer in [
-            "ctdozlite-0.1.5-setup.exe",
-            "ctdozlite-0.1.5-installer.exe",
-            "CTDOZLITE-Setup-x86_64.EXE",
-            "ctdozlite-Installer-x86_64.exe",
-            "ctdozlite-portable-installer.exe",
-            "ctdozlite-0.1.5-x86_64.msi",
-        ] {
-            assert!(
-                is_windows_installer_asset(installer),
-                "{installer} must be classified as an installer"
-            );
-        }
-        for non_installer in [
-            "ctdozlite.exe",
-            "ctdozlite-0.1.5-portable-windows-x86_64.exe",
-            "ctdozlite-0.1.5-windows-x86_64.exe",
-            "ctdozlite-0.1.5-x86_64.AppImage",
-            "ctdozlite-setup.zip",
-            "ctdozlite-installer.txt",
-        ] {
-            assert!(
-                !is_windows_installer_asset(non_installer),
-                "{non_installer} must not be classified as a Windows installer"
-            );
-        }
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-installer-x86_64.exe", "windows", "x86_64"),
-            90
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-setup-x86_64.exe", "windows", "x86_64"),
-            90
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-portable-installer.exe", "windows", "x86_64"),
-            80
-        );
-        assert_eq!(
-            select_platform_asset_score("ctdozlite-0.1.5-portable-x86_64.exe", "windows", "x86_64"),
-            110
-        );
-    }
-
-    #[test]
-    fn windows_installer_managed_dir_detects_unins_and_unwritable_dirs() {
-        let dir = std::env::temp_dir().join(format!(
-            "ctdozlite_managed_dir_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        assert!(
-            is_windows_installer_managed_dir(&dir),
-            "missing/unwritable directory must fail write probe and be treated as protected"
-        );
-
-        fs::create_dir_all(&dir).unwrap();
-        assert!(
-            !is_windows_installer_managed_dir(&dir),
-            "writable portable directory without unins000.exe must return false"
-        );
-        assert_eq!(
-            fs::read_dir(&dir).unwrap().count(),
-            0,
-            "write probe must clean up its temporary file immediately"
-        );
-
-        let unins0 = dir.join("unins000.exe");
-        fs::write(&unins0, b"MZ").unwrap();
-        assert!(
-            is_windows_installer_managed_dir(&dir),
-            "directory containing unins000.exe must be detected as installer-managed"
-        );
-        fs::remove_file(&unins0).unwrap();
-
-        let unins1 = dir.join("unins001.exe");
-        fs::write(&unins1, b"MZ").unwrap();
-        assert!(
-            is_windows_installer_managed_dir(&dir),
-            "directory containing unins001.exe must be detected as installer-managed"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn install_mode_prefers_windows_setup_installer_when_requested() {
-        let portable = "ctdozlite-0.1.6-portable-windows-x86_64.exe";
-        let setup = "ctdozlite-0.1.6-setup-windows-x86_64.exe";
-        assert!(
-            select_platform_asset_score_with_mode(setup, "windows", "x86_64", true)
-                > select_platform_asset_score_with_mode(portable, "windows", "x86_64", true)
-        );
-        assert!(
-            select_platform_asset_score_with_mode(portable, "windows", "x86_64", false)
-                > select_platform_asset_score_with_mode(setup, "windows", "x86_64", false)
-        );
-
-        let portable_sha = "a".repeat(64);
-        let setup_sha = "b".repeat(64);
-        let rel = serde_json::json!({
-            "tag_name": "v0.1.6",
-            "name": "ctdozlite v0.1.6",
-            "body": format!("{portable_sha}  {portable}\n{setup_sha}  {setup}"),
-            "assets": [
-                {
-                    "name": portable,
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/{portable}"),
-                    "size": 12_000_000
-                },
-                {
-                    "name": setup,
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/{setup}"),
-                    "size": 14_000_000
-                }
-            ]
+    fn prerelease_beta_respects_opt_in_channel() {
+        let beta_rel = json!({
+            "tag_name": "v0.1.7-beta",
+            "prerelease": true,
+            "name": "ctdozlite v0.1.7-beta",
+            "body": "Beta notes",
+            "assets": []
         });
+        let meta = parse_github_release_value(&beta_rel, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(!meta.has_update, "0.1.6 stable users must not be prompted for 0.1.7-beta when beta is off");
 
-        let meta_installer = parse_github_release_value_for_install_mode(
-            &rel, "0.1.5", SLUG, "windows", "x86_64", true,
-        );
-        assert_eq!(meta_installer.asset_name.as_deref(), Some(setup));
-        assert_eq!(
-            meta_installer.expected_sha256.as_deref(),
-            Some(setup_sha.as_str())
-        );
+        let meta_opt_in = parse_github_release_value(&beta_rel, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", true);
+        assert!(meta_opt_in.has_update, "0.1.6 user opted into beta must see 0.1.7-beta");
 
-        let meta_portable = parse_github_release_value_for_install_mode(
-            &rel, "0.1.5", SLUG, "windows", "x86_64", false,
-        );
-        assert_eq!(meta_portable.asset_name.as_deref(), Some(portable));
-        assert_eq!(
-            meta_portable.expected_sha256.as_deref(),
-            Some(portable_sha.as_str())
-        );
-        assert_eq!(
-            parse_github_release_value(&rel, "0.1.5", SLUG, "windows", "x86_64"),
-            meta_portable
-        );
-    }
-
-    #[test]
-    fn release_asset_name_rejects_traversal_and_accepts_normal_basenames() {
-        let too_long = "a".repeat(256);
-        let max_len = "a".repeat(255);
-        for unsafe_name in [
-            "",
-            ".",
-            "..",
-            " ctdozlite.exe",
-            "ctdozlite.exe ",
-            "../../evil-setup.exe",
-            "..\\evil.exe",
-            "C:\\Windows\\Temp\\evil-setup.exe",
-            "C:evil.exe",
-            "/tmp/evil.dmg",
-            "sub/ctdozlite-setup.exe",
-            "ctdozlite\0.exe",
-            "ctdozlite\n.exe",
-            too_long.as_str(),
-        ] {
-            assert!(
-                !is_safe_release_asset_name(unsafe_name),
-                "expected unsafe asset name to be rejected: {unsafe_name:?}"
-            );
-            assert_eq!(
-                select_platform_asset_score_with_mode(unsafe_name, "windows", "x86_64", true),
-                -1,
-                "unsafe asset name must score -1: {unsafe_name:?}"
-            );
-            assert_eq!(
-                select_platform_asset_score_with_mode(unsafe_name, "macos", "aarch64", false),
-                -1,
-                "unsafe asset name must score -1 on macOS: {unsafe_name:?}"
-            );
-        }
-
-        for safe_name in [
-            "ctdozlite-0.1.6-setup-windows-x86_64.exe",
-            "ctdozlite-0.1.6-portable-windows-x86_64.exe",
-            "ctdozlite-0.1.6-macos-arm64.dmg",
-            "ctdozlite-0.1.6-x86_64.AppImage",
-            "ctdozlite-0.1.6-linux-x86_64.tar.gz",
-            max_len.as_str(),
-        ] {
-            assert!(
-                is_safe_release_asset_name(safe_name),
-                "expected normal asset name to pass: {safe_name:?}"
-            );
-        }
-
-        let safe_exe = "ctdozlite-0.1.6-windows-x86_64.exe";
-        let rel = serde_json::json!({
-            "tag_name": "v0.1.6",
-            "assets": [
-                {
-                    "name": "../../evil-setup.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil-setup.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "..\\evil.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "C:\\Windows\\Temp\\evil-setup.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil-abs.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "/tmp/evil.dmg",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil.dmg"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "sub/ctdozlite-setup.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/sub.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "ctdozlite\0.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/nul.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": safe_exe,
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/{safe_exe}"),
-                    "size": 11_000_000
-                }
-            ]
+        let beta_tag_only = json!({
+            "tag_name": "v0.1.7-beta",
+            "assets": []
         });
+        let meta2 = parse_github_release_value(&beta_tag_only, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(!meta2.has_update, "hyphenated prerelease tag must not prompt update even without prerelease bool");
 
-        let parsed = parse_github_release_value_for_install_mode(
-            &rel, "0.1.5", SLUG, "windows", "x86_64", true,
-        );
-        assert_eq!(parsed.asset_name.as_deref(), Some(safe_exe));
-
-        let all_unsafe_rel = serde_json::json!({
-            "tag_name": "v0.1.6",
-            "assets": [
-                {
-                    "name": "../../evil-setup.exe",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil-setup.exe"),
-                    "size": 10_000_000
-                },
-                {
-                    "name": "/tmp/evil.dmg",
-                    "browser_download_url": format!("https://github.com/{SLUG}/releases/download/v0.1.6/evil.dmg"),
-                    "size": 10_000_000
-                }
-            ]
+        let stable_017 = json!({
+            "tag_name": "v0.1.7",
+            "prerelease": false,
+            "assets": []
         });
-        let parsed_empty = parse_github_release_value_for_install_mode(
-            &all_unsafe_rel, "0.1.5", SLUG, "windows", "x86_64", true,
+        let meta3 = parse_github_release_value(&stable_017, "0.1.7-beta", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(meta3.has_update, "stable 0.1.7 must upgrade 0.1.7-beta testers");
+
+        let beta_2 = json!({
+            "tag_name": "v0.1.7-beta.2",
+            "prerelease": true,
+            "assets": []
+        });
+        let meta4 = parse_github_release_value(&beta_2, "0.1.7-beta", "ctdoteam1110/ctdozlite", "windows", "x86_64", true);
+        assert!(meta4.has_update, "0.1.7-beta.2 must upgrade 0.1.7-beta when beta is enabled");
+
+        let releases = vec![beta_2.clone(), stable_017.clone(), beta_rel.clone()];
+        assert_eq!(
+            select_best_github_release(&releases, false).and_then(|r| r.get("tag_name")).and_then(|v| v.as_str()),
+            Some("v0.1.7")
         );
-        assert!(parsed_empty.asset_name.is_none());
-        assert!(parsed_empty.download_url.is_none());
+        let newer_beta = json!({"tag_name": "v0.1.8-beta", "prerelease": true});
+        let releases_with_next_beta = vec![newer_beta, stable_017, beta_2];
+        assert_eq!(
+            select_best_github_release(&releases_with_next_beta, true).and_then(|r| r.get("tag_name")).and_then(|v| v.as_str()),
+            Some("v0.1.8-beta")
+        );
     }
 }

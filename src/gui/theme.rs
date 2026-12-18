@@ -1,54 +1,44 @@
 use super::*;
 
-/// Return `true` when the configured UI language selects English.
-pub(crate) fn is_english(lang: &str) -> bool {
-    lang.eq_ignore_ascii_case("english") || lang.eq_ignore_ascii_case("en")
-}
-
-/// Select `en_text` when `en` is true, otherwise `vi`.
-pub(crate) fn tr<'a>(en: bool, vi: &'a str, en_text: &'a str) -> &'a str {
-    if en { en_text } else { vi }
-}
-
 // ---------------------------------------------------------------------------
 // Semantic Design System Tokens (UI/UX Pro Max — Minimalism & Swiss Style)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub struct ThemePalette {
-    pub is_dark: bool,
-    pub bg_app: Color32,
-    pub bg_sidebar: Color32,
-    pub bg_chat_canvas: Color32,
-    pub bg_elevated: Color32,
-    pub bg_hover: Color32,
-    pub bg_selected: Color32,
-    pub bg_input: Color32,
-    pub bg_input_track: Color32,
-    pub border: Color32,
-    pub text_primary: Color32,
-    pub text_secondary: Color32,
-    pub text_muted: Color32,
-    pub primary: Color32,
-    pub primary_hover: Color32,
-    pub accent_online: Color32,
-    pub danger: Color32,
-    pub danger_text: Color32,
-    pub warning: Color32,
-    pub reaction_star: Color32,
-    pub code_bg: Color32,
-    pub link_text: Color32,
-    pub primary_fg: Color32,
-    pub bubble_out_bg: Color32,
-    pub bubble_out_text: Color32,
-    pub bubble_out_meta: Color32,
-    pub bubble_in_bg: Color32,
-    pub bubble_in_border: Color32,
-    pub bubble_in_text: Color32,
-    pub bubble_in_meta: Color32,
+pub(super) struct ThemePalette {
+    pub(super) is_dark: bool,
+    pub(super) bg_app: Color32,
+    pub(super) bg_sidebar: Color32,
+    pub(super) bg_chat_canvas: Color32,
+    pub(super) bg_elevated: Color32,
+    pub(super) bg_hover: Color32,
+    pub(super) bg_selected: Color32,
+    pub(super) bg_input: Color32,
+    pub(super) bg_input_track: Color32,
+    pub(super) border: Color32,
+    pub(super) text_primary: Color32,
+    pub(super) text_secondary: Color32,
+    pub(super) text_muted: Color32,
+    pub(super) primary: Color32,
+    pub(super) primary_hover: Color32,
+    pub(super) accent_online: Color32,
+    pub(super) danger: Color32,
+    pub(super) danger_text: Color32,
+    pub(super) warning: Color32,
+    pub(super) reaction_star: Color32,
+    pub(super) code_bg: Color32,
+    pub(super) link_text: Color32,
+    pub(super) primary_fg: Color32,
+    pub(super) bubble_out_bg: Color32,
+    pub(super) bubble_out_text: Color32,
+    pub(super) bubble_out_meta: Color32,
+    pub(super) bubble_in_bg: Color32,
+    pub(super) bubble_in_border: Color32,
+    pub(super) bubble_in_text: Color32,
+    pub(super) bubble_in_meta: Color32,
 }
 
-pub fn relative_luminance(c: Color32) -> f32 {
+pub(crate) fn relative_luminance(c: Color32) -> f32 {
     let srgb_to_linear = |v: u8| -> f32 {
         let vf = v as f32 / 255.0;
         if vf <= 0.04045 {
@@ -60,250 +50,22 @@ pub fn relative_luminance(c: Color32) -> f32 {
     0.2126 * srgb_to_linear(c.r()) + 0.7152 * srgb_to_linear(c.g()) + 0.0722 * srgb_to_linear(c.b())
 }
 
-pub fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
+pub(crate) fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
     let l1 = relative_luminance(c1);
     let l2 = relative_luminance(c2);
     (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
 }
 
-pub const MIN_HIT_TARGET: f32 = 28.0;
-pub const MIN_ACTION_HIT_WIDTH: f32 = 44.0;
-
-/// Returns a keyboard focus ring color with >= 3:1 contrast in the active theme.
-pub fn focus_ring_color(pal: &ThemePalette, on_primary_fill: bool) -> Color32 {
-    if on_primary_fill {
-        if pal.is_dark {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(15, 23, 42)
-        }
-    } else if pal.is_dark {
-        Color32::from_rgb(147, 197, 253)
-    } else {
-        Color32::from_rgb(0, 85, 212)
-    }
-}
-
-/// Draws a high-contrast 2px focus ring around `rect`.
-pub fn draw_focus_ring(
-    painter: &egui::Painter,
-    rect: Rect,
-    rounding: Rounding,
-    pal: &ThemePalette,
-    on_primary_fill: bool,
-) {
-    let col = focus_ring_color(pal, on_primary_fill);
-    painter.rect_stroke(rect.expand(1.5), rounding, Stroke::new(2.0_f32, col));
-}
-
-/// Attaches button AccessKit semantics, draws keyboard focus ring, and handles Enter/Space activation.
-pub fn a11y_button(
-    ui: &egui::Ui,
-    resp: egui::Response,
-    label: &str,
-    enabled: bool,
-    pal: &ThemePalette,
-    rounding: Rounding,
-    on_primary_fill: bool,
-) -> (egui::Response, bool) {
-    let lbl = label.to_string();
-    resp.widget_info({
-        let lbl = lbl.clone();
-        move || egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, lbl.clone())
-    });
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(egui::accesskit::Role::Button);
-        b.set_name(lbl.clone());
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    if resp.has_focus() {
-        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, on_primary_fill);
-    }
-    let activated = enabled
-        && (resp.clicked()
-            || (resp.has_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
-    (resp, activated)
-}
-
-/// Attaches toggle button AccessKit semantics (`Toggled::True/False`), focus ring, and key activation.
-pub fn a11y_toggle(
-    ui: &egui::Ui,
-    resp: egui::Response,
-    label: &str,
-    toggled: bool,
-    enabled: bool,
-    pal: &ThemePalette,
-    rounding: Rounding,
-    on_primary_fill: bool,
-) -> (egui::Response, bool) {
-    let lbl = label.to_string();
-    resp.widget_info({
-        let lbl = lbl.clone();
-        move || egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, toggled, lbl.clone())
-    });
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(egui::accesskit::Role::Button);
-        b.set_name(lbl.clone());
-        b.set_toggled(if toggled {
-            egui::accesskit::Toggled::True
-        } else {
-            egui::accesskit::Toggled::False
-        });
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    if resp.has_focus() {
-        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, on_primary_fill);
-    }
-    let activated = enabled
-        && (resp.clicked()
-            || (resp.has_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
-    (resp, activated)
-}
-
-/// Attaches Tab AccessKit semantics (`Role::Tab` + `selected`), focus ring, and key activation.
-pub fn a11y_tab(
-    ui: &egui::Ui,
-    resp: egui::Response,
-    label: &str,
-    selected: bool,
-    enabled: bool,
-    pal: &ThemePalette,
-    rounding: Rounding,
-) -> (egui::Response, bool) {
-    let lbl = label.to_string();
-    resp.widget_info({
-        let lbl = lbl.clone();
-        move || {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                enabled,
-                selected,
-                lbl.clone(),
-            )
-        }
-    });
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(egui::accesskit::Role::Tab);
-        b.set_name(lbl.clone());
-        b.set_selected(selected);
-        if !enabled {
-            b.set_disabled();
-        }
-    });
-    if resp.has_focus() {
-        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, false);
-    }
-    let activated = enabled
-        && (resp.clicked()
-            || (resp.has_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
-    (resp, activated)
-}
-
-/// Attaches ListBoxOption AccessKit semantics (`Role::ListBoxOption` + `selected`), focus ring, and activation.
-pub fn a11y_list_option(
-    ui: &egui::Ui,
-    resp: egui::Response,
-    label: &str,
-    selected: bool,
-    pal: &ThemePalette,
-    rounding: Rounding,
-) -> (egui::Response, bool) {
-    let lbl = label.to_string();
-    resp.widget_info({
-        let lbl = lbl.clone();
-        move || {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                true,
-                selected,
-                lbl.clone(),
-            )
-        }
-    });
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(egui::accesskit::Role::ListBoxOption);
-        b.set_name(lbl.clone());
-        b.set_selected(selected);
-    });
-    if resp.has_focus() {
-        draw_focus_ring(ui.painter(), resp.rect, rounding, pal, false);
-    }
-    let activated = resp.clicked()
-        || (resp.has_focus()
-            && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
-    (resp, activated)
-}
-
-/// Emits a Polite or Assertive AccessKit live-region node for dynamic status, validation errors, or toasts.
-pub fn a11y_live_region(ui: &egui::Ui, id: Id, text: &str, assertive: bool) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let msg = trimmed.to_string();
-    ui.ctx().accesskit_node_builder(id, |b| {
-        b.set_role(egui::accesskit::Role::Status);
-        b.set_live(if assertive {
-            egui::accesskit::Live::Assertive
-        } else {
-            egui::accesskit::Live::Polite
-        });
-        b.set_name(msg);
-    });
-}
-
-/// Returns `true` when focused widget receives `Shift+F10` keyboard context menu trigger.
-pub fn a11y_context_menu_shortcut(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    resp.has_focus() && ui.input(|i| i.modifiers.shift && i.key_pressed(Key::F10))
-}
-
-/// Compact accessible button guaranteeing minimum `>= 28px` touch/click height and explicit AccessKit label.
-pub fn a11y_compact_button(
-    ui: &mut egui::Ui,
-    text: impl Into<egui::WidgetText>,
-    a11y_label: &str,
-    min_w: f32,
-) -> egui::Response {
-    let resp = ui
-        .add(
-            egui::Button::new(text)
-                .min_size(Vec2::new(min_w.max(MIN_HIT_TARGET), MIN_HIT_TARGET)),
-        )
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let lbl = a11y_label.to_string();
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(egui::accesskit::Role::Button);
-        b.set_name(lbl.clone());
-    });
-    resp.widget_info(move || egui::WidgetInfo::labeled(egui::WidgetType::Button, true, lbl.clone()));
-    if resp.has_focus() {
-        let pal = if ui.visuals().dark_mode {
-            ThemePalette::dark()
-        } else {
-            ThemePalette::light()
-        };
-        draw_focus_ring(ui.painter(), resp.rect, Rounding::same(6.0), &pal, false);
-    }
-    resp
-}
-
 impl ThemePalette {
-    pub fn soft_tint(&self, accent: Color32) -> Color32 {
+    pub(super) fn soft_tint(&self, accent: Color32) -> Color32 {
         accent.gamma_multiply(if self.is_dark { 0.14 } else { 0.08 })
     }
 
-    pub fn soft_stroke(&self, accent: Color32) -> Color32 {
+    pub(super) fn soft_stroke(&self, accent: Color32) -> Color32 {
         accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
     }
 
-    pub fn stranger_fg(&self) -> Color32 {
+    pub(super) fn stranger_fg(&self) -> Color32 {
         if self.is_dark {
             Color32::from_rgb(251, 146, 60)
         } else {
@@ -311,7 +73,7 @@ impl ThemePalette {
         }
     }
 
-    pub fn dark() -> Self {
+    pub(super) fn dark() -> Self {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
             is_dark: true,
@@ -347,7 +109,7 @@ impl ThemePalette {
         }
     }
 
-    pub fn light() -> Self {
+    pub(super) fn light() -> Self {
         // Zalo PC Light + layered surface depth + WCAG 2.1 AA contrast (>= 4.5:1)
         Self {
             is_dark: false,
@@ -409,42 +171,37 @@ impl ThemePalette {
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
         visuals.selection.bg_fill = self.bg_selected;
-        visuals.selection.stroke = Stroke::new(2.0_f32, focus_ring_color(self, false));
+        visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = Rounding::same(8.0);
         visuals.widgets.noninteractive.bg_fill = self.bg_app;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.noninteractive.rounding = r;
-        visuals.widgets.noninteractive.expansion = 0.0;
 
         visuals.widgets.inactive.bg_fill = self.bg_elevated;
         visuals.widgets.inactive.weak_bg_fill = self.bg_elevated;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
         visuals.widgets.inactive.rounding = r;
-        visuals.widgets.inactive.expansion = 0.0;
 
         visuals.widgets.hovered.bg_fill = self.bg_hover;
         visuals.widgets.hovered.weak_bg_fill = self.bg_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.primary);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, self.primary);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
         visuals.widgets.hovered.rounding = r;
-        visuals.widgets.hovered.expansion = 0.0;
 
         visuals.widgets.active.bg_fill = self.bg_selected;
         visuals.widgets.active.weak_bg_fill = self.bg_selected;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.primary);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
         visuals.widgets.active.rounding = r;
-        visuals.widgets.active.expansion = 0.0;
 
         visuals.widgets.open.bg_fill = self.bg_hover;
         visuals.widgets.open.weak_bg_fill = self.bg_hover;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, self.primary);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.primary);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
         visuals.widgets.open.rounding = r;
-        visuals.widgets.open.expansion = 0.0;
 
         visuals.menu_rounding = Rounding::same(10.0);
         visuals.window_stroke = Stroke::new(1.0_f32, self.border);
@@ -822,7 +579,7 @@ pub(super) fn avatar_initials(name: &str) -> String {
 
 /// Fold Vietnamese text to lowercase ASCII for diacritic-insensitive search
 /// (e.g. `"Nguyễn Văn An"` -> `"nguyen van an"`).
-pub fn fold_vn_search(s: &str) -> String {
+pub(super) fn fold_vn_search(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for raw in s.chars() {
         for c in raw.to_lowercase() {
@@ -849,7 +606,7 @@ pub fn fold_vn_search(s: &str) -> String {
 }
 
 /// Check whether `haystack` matches `query_lower` (or `query_folded` without Vietnamese accents).
-pub fn matches_vn_query(haystack: &str, query_lower: &str, query_folded: &str) -> bool {
+pub(super) fn matches_vn_query(haystack: &str, query_lower: &str, query_folded: &str) -> bool {
     if query_lower.is_empty() {
         return true;
     }
@@ -886,32 +643,6 @@ fn paint_circular_image(
     )));
 }
 
-fn unit_circle_table(n_pts: u32) -> &'static [(f32, f32)] {
-    use std::sync::OnceLock;
-    static T32: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-    static T48: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-    static T64: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-    static T96: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-    static T128: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
-
-    fn build_table(count: u32) -> Vec<(f32, f32)> {
-        (0..=count)
-            .map(|i| {
-                let angle = (i as f32) / (count as f32) * std::f32::consts::TAU;
-                angle.sin_cos()
-            })
-            .collect()
-    }
-
-    match n_pts {
-        32 => T32.get_or_init(|| build_table(32)).as_slice(),
-        48 => T48.get_or_init(|| build_table(48)).as_slice(),
-        64 => T64.get_or_init(|| build_table(64)).as_slice(),
-        96 => T96.get_or_init(|| build_table(96)).as_slice(),
-        _ => T128.get_or_init(|| build_table(128)).as_slice(),
-    }
-}
-
 /// Textured disc with a one-physical-pixel feathered rim. egui anti-aliases its own shapes
 /// but not textured meshes, so without the rim the edge of every avatar is jagged.
 fn circular_image_mesh(
@@ -925,29 +656,18 @@ fn circular_image_mesh(
     let feather = 1.0 / pixels_per_point.max(0.5);
     let inner_r = (radius - feather * 0.5).max(0.0);
     let outer_r = radius + feather * 0.5;
-    let raw_pts = ((radius * pixels_per_point) as u32).clamp(32, 128);
-    let n_pts = if raw_pts <= 32 {
-        32
-    } else if raw_pts <= 48 {
-        48
-    } else if raw_pts <= 64 {
-        64
-    } else if raw_pts <= 96 {
-        96
-    } else {
-        128
-    };
-    let trig = unit_circle_table(n_pts);
+    // Enough segments that the polygon stays round on large profile avatars.
+    let n_pts = ((radius * pixels_per_point) as u32).clamp(32, 128);
 
     let mut mesh = egui::Mesh::with_texture(texture);
-    mesh.vertices.reserve(1 + 2 * (n_pts as usize + 1));
-    mesh.indices.reserve(9 * (n_pts as usize));
     mesh.vertices.push(egui::epaint::Vertex {
         pos: center,
         uv: Pos2::new((uv_min.x + uv_max.x) * 0.5, (uv_min.y + uv_max.y) * 0.5),
         color: Color32::WHITE,
     });
-    for &(sin_a, cos_a) in trig {
+    for i in 0..=n_pts {
+        let angle = (i as f32) / (n_pts as f32) * std::f32::consts::TAU;
+        let (sin_a, cos_a) = angle.sin_cos();
         let uv = Pos2::new(
             uv_min.x + (cos_a * 0.5 + 0.5) * (uv_max.x - uv_min.x),
             uv_min.y + (sin_a * 0.5 + 0.5) * (uv_max.y - uv_min.y),
@@ -960,6 +680,7 @@ fn circular_image_mesh(
             });
         }
     }
+    // Vertex layout: 0 = centre, then (inner_i, outer_i) pairs at 1 + 2i and 2 + 2i.
     for i in 0..n_pts {
         let inner = 1 + 2 * i;
         let outer = inner + 1;
@@ -983,44 +704,34 @@ fn paint_single_circle_avatar(
     textures: &HashMap<String, TextureHandle>,
     loading: &mut HashSet<String>,
 ) {
-    if let Some(url) = avatar_url.map(str::trim).filter(|u| {
-        !u.is_empty()
-            && !u.ends_with("/default")
-            && !u.contains("default_avatar")
-            && !u.contains("avatar_default")
-            && (u.starts_with("http://") || u.starts_with("https://"))
-    }) {
-        let file_or_base = crate::chat::avatar_file_key(Some(url))
-            .unwrap_or_else(|| url.split('?').next().unwrap_or(url).to_string());
-        let hash = crate::crypto::md5_hex(&file_or_base);
-        // Issue #131: Use `avt_` key prefix so `worker.rs` decodes the full uncropped square
-        // avatar instead of applying the legacy `ava_` 160x160 center cutout crop (which zoomed
-        // 240x240 / 480x480 Zalo avatars by 1.5x–3x).
-        let key = format!("avt_{hash}");
-        if let Some(tex) = textures.get(&key) {
-            crate::gui::mark_texture_used(&key);
-            paint_circular_image(painter, center, radius, tex);
-            painter.circle_stroke(
-                center,
-                radius,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-            );
-            return;
-        }
-        if loading.insert(key.clone()) {
-            if let Some(tx) = WORKER_TX.get() {
-                let cache_dir = crate::account_manager::media_cache_dir();
-                let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
-                let new_cache = cache_dir.join(format!("avt_{hash}.png"));
-                let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
-                    format!("local://{}", legacy_cache.display())
-                } else {
-                    url.to_string()
-                };
-                let _ = tx.send(WorkerCmd::FetchStickerImage {
-                    key,
-                    url: fetch_url,
-                });
+    if let Some(url) = avatar_url.map(str::trim) {
+        if let Some(key) = crate::gui::avatar_cache_key(url) {
+            if let Some(tex) = textures.get(&key) {
+                crate::gui::mark_texture_used(&key);
+                paint_circular_image(painter, center, radius, tex);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                );
+                return;
+            }
+            if loading.insert(key.clone()) {
+                if let Some(tx) = WORKER_TX.get() {
+                    let hash = key.strip_prefix("avt_").unwrap_or(&key);
+                    let cache_dir = crate::account_manager::media_cache_dir();
+                    let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));
+                    let new_cache = cache_dir.join(format!("avt_{hash}.png"));
+                    let fetch_url = if !new_cache.is_file() && legacy_cache.is_file() {
+                        format!("local://{}", legacy_cache.display())
+                    } else {
+                        url.to_string()
+                    };
+                    let _ = tx.send(WorkerCmd::FetchStickerImage {
+                        key,
+                        url: fetch_url,
+                    });
+                }
             }
         }
     }
@@ -1050,47 +761,6 @@ fn paint_single_circle_avatar(
 /// - For 1-1 contacts or groups with a custom uploaded group photo (`http(s)://...`), renders the circular image.
 /// - For groups without a single custom photo (`multi:...` or `None`), renders Zalo PC's `zavatar-multi`
 ///   composite layout (3-member triangle or 2x2 member grid with optional member count badge).
-/// Draw the unified circular My Cloud emblem using the exact same cloud vector glyph as the rail.
-pub(super) fn paint_cloud_avatar(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    pal: &ThemePalette,
-) {
-    painter.circle_filled(center, radius, pal.primary);
-    draw_icon_cloud(painter, center, radius * 0.96, pal.primary_fg);
-}
-
-/// Draw either the unified My Cloud emblem or a contact/group avatar cleanly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_thread_or_cloud_avatar(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    name: &str,
-    is_group: bool,
-    is_cloud: bool,
-    avatar_url: Option<&str>,
-    pal: &ThemePalette,
-    textures: &HashMap<String, TextureHandle>,
-    loading: &mut HashSet<String>,
-) {
-    if is_cloud {
-        paint_cloud_avatar(painter, center, radius, pal);
-    } else {
-        paint_user_avatar(
-            painter,
-            center,
-            radius,
-            name,
-            is_group,
-            avatar_url,
-            textures,
-            loading,
-        );
-    }
-}
-
 pub(super) fn paint_user_avatar(
     painter: &egui::Painter,
     center: Pos2,
@@ -1269,6 +939,7 @@ pub mod lucide {
     pub const IMAGE: &str = "\u{e0f6}";
     pub const PAPERCLIP: &str = "\u{e12d}";
     pub const CHECK: &str = "\u{e06c}";
+    pub const CHECK_CHECK: &str = "\u{e38e}";
     pub const MESSAGE_SQUARE: &str = "\u{e117}";
     pub const USERS: &str = "\u{e1a4}";
     pub const USER_PLUS: &str = "\u{e1a2}";
@@ -1279,6 +950,7 @@ pub mod lucide {
     pub const COPY: &str = "\u{e09e}";
     pub const STAR: &str = "\u{e176}";
     pub const GLOBE: &str = "\u{e0e8}";
+    pub const LINK: &str = "\u{e102}";
     pub const EXTERNAL_LINK: &str = "\u{e0b9}";
     pub const X: &str = "\u{e1b2}";
     pub const PLUS: &str = "\u{e13d}";
@@ -1302,13 +974,23 @@ pub mod lucide {
     pub const CHEVRON_LEFT: &str = "\u{e06e}";
     pub const CHEVRON_RIGHT: &str = "\u{e06f}";
     pub const CHEVRON_DOWN: &str = "\u{e06d}";
+    /// Upward chevron glyph used by collapse controls.
+    pub const CHEVRON_UP: &str = "\u{e070}";
     pub const USER: &str = "\u{e19f}";
     pub const NEWSPAPER: &str = "\u{e124}";
     pub const QUOTE: &str = "\u{e239}";
     pub const FORWARD: &str = "\u{e229}";
+    pub const SHARE_2: &str = "\u{e156}";
     pub const TRASH_2: &str = "\u{e18e}";
     pub const INFO: &str = "\u{e0f9}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
+    pub const PRINTER: &str = "\u{e141}";
+    pub const ROTATE_CCW: &str = "\u{e148}";
+    pub const ROTATE_CW: &str = "\u{e149}";
+    pub const FLIP_HORIZONTAL: &str = "\u{e35e}";
+    pub const FLIP_VERTICAL: &str = "\u{e360}";
+    pub const UNDO_2: &str = "\u{e2a1}";
+    pub const FRAME: &str = "\u{e291}";
 }
 
 pub(super) fn draw_lucide_icon(
@@ -1388,7 +1070,37 @@ pub(super) fn draw_icon_settings(painter: &egui::Painter, center: Pos2, size: f3
     draw_lucide_icon(painter, center, lucide::SETTINGS, size, color);
 }
 pub(super) fn draw_icon_feed(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    draw_lucide_icon(painter, center, lucide::NEWSPAPER, size, color);
+    let w = (size * 0.78).max(10.0);
+    let h = (size * 0.82).max(10.0);
+    let sw = (size * 0.085).clamp(1.3, 1.8);
+    let card = Rect::from_center_size(center, Vec2::new(w, h));
+    painter.rect_stroke(card, Rounding::same(3.0), Stroke::new(sw, color));
+    let pad_x = w * 0.20;
+    let left = card.left() + pad_x;
+    let right = card.right() - pad_x;
+    let y1 = card.top() + h * 0.30;
+    let y2 = card.top() + h * 0.52;
+    let y3 = card.top() + h * 0.74;
+    painter.line_segment([Pos2::new(left, y1), Pos2::new(right, y1)], Stroke::new(sw, color));
+    painter.line_segment([Pos2::new(left, y2), Pos2::new(right, y2)], Stroke::new(sw, color));
+    painter.line_segment(
+        [Pos2::new(left, y3), Pos2::new(left + (right - left) * 0.62, y3)],
+        Stroke::new(sw, color),
+    );
+}
+
+pub(super) fn draw_icon_hourglass(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = (size * 0.32).max(4.0);
+    let hh = (size * 0.42).max(5.5);
+    let sw = (size * 0.095).clamp(1.3, 1.8);
+    let top_l = Pos2::new(center.x - hw, center.y - hh);
+    let top_r = Pos2::new(center.x + hw, center.y - hh);
+    let bot_l = Pos2::new(center.x - hw, center.y + hh);
+    let bot_r = Pos2::new(center.x + hw, center.y + hh);
+    painter.line_segment([top_l, top_r], Stroke::new(sw, color));
+    painter.line_segment([bot_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_r, bot_l], Stroke::new(sw, color));
 }
 
 pub(super) fn draw_icon_drawer(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
@@ -1446,6 +1158,22 @@ pub(super) fn draw_icon_play(
         Pos2::new(center.x - r * 0.55, center.y + r * 0.85),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Draw a crisp vector pause icon (two vertical bars).
+pub(super) fn draw_icon_pause(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    let bar_w = (size * 0.18).clamp(2.0, 4.0);
+    let bar_h = (size * 0.65).max(6.0);
+    let gap = (size * 0.22).max(3.0);
+    let b1 = Rect::from_center_size(Pos2::new(center.x - gap, center.y), Vec2::new(bar_w, bar_h));
+    let b2 = Rect::from_center_size(Pos2::new(center.x + gap, center.y), Vec2::new(bar_w, bar_h));
+    painter.rect_filled(b1, Rounding::same(1.0), color);
+    painter.rect_filled(b2, Rounding::same(1.0), color);
 }
 
 /// Draw a crisp vector clock icon (avoids missing `🕒` glyph boxes).
@@ -1719,38 +1447,32 @@ pub(super) fn render_toggle_switch(
     value: &mut bool,
     pal: &ThemePalette,
 ) -> egui::Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
     }
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-    let anim_t = ui.ctx().style().animation_time;
-    let t = if anim_t > 0.0 {
-        ui.ctx()
-            .animate_bool_with_time(resp.id, *value, anim_t.min(0.14))
-    } else if *value {
-        1.0
+    let bg = if *value {
+        if resp.hovered() {
+            pal.primary_hover
+        } else {
+            pal.primary
+        }
+    } else if resp.hovered() {
+        pal.text_muted.gamma_multiply(0.65)
     } else {
-        0.0
+        pal.border
     };
-
-    let off_bg = if pal.is_dark {
-        Color32::from_rgb(58, 63, 75)
-    } else {
-        Color32::from_rgb(203, 213, 225)
-    };
-    let lerp_u8 = |a: u8, b: u8| egui::lerp((a as f32)..=(b as f32), t).round() as u8;
-    let bg = Color32::from_rgb(
-        lerp_u8(off_bg.r(), pal.primary.r()),
-        lerp_u8(off_bg.g(), pal.primary.g()),
-        lerp_u8(off_bg.b(), pal.primary.b()),
-    );
     ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
 
-    let knob_radius = 7.5_f32;
-    let knob_x = egui::lerp((rect.left() + 10.0)..=(rect.right() - 10.0), t);
+    let knob_radius = 7.0_f32;
+    let knob_x = if *value {
+        rect.right() - 10.0
+    } else {
+        rect.left() + 10.0
+    };
     ui.painter().circle_filled(
         Pos2::new(knob_x, rect.center().y),
         knob_radius,
@@ -1789,11 +1511,6 @@ pub(super) fn setup_custom_fonts_with_choice(ctx: &egui::Context, font_choice: &
     }
     let with_cjk = CJK_LOADED.load(std::sync::atomic::Ordering::Relaxed);
     build_fonts(ctx, font_choice, with_cjk);
-}
-
-#[cfg(test)]
-pub(super) fn setup_custom_fonts(ctx: &egui::Context) {
-    setup_custom_fonts_with_choice(ctx, "default");
 }
 
 pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool) {
@@ -1956,11 +1673,6 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
 
     // If a custom or system font is selected, place it at index 0.
     // Index 1 (or 0 for default) is bundled_sans, guaranteeing full Vietnamese diacritic coverage.
-    let default_prop_tail = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
     let prop = fonts
         .families
         .entry(egui::FontFamily::Proportional)
@@ -2009,11 +1721,6 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
         semibold.push("cjk_font".to_owned());
     }
     semibold.push("lucide_font".to_owned());
-    for fallback in default_prop_tail {
-        if !semibold.contains(&fallback) {
-            semibold.push(fallback);
-        }
-    }
 
     ctx.set_fonts(fonts);
 }
@@ -2109,7 +1816,6 @@ pub(super) fn context_menu_item(
         FontId::proportional(12.5),
         text_col,
     );
-    let (resp, _) = a11y_button(ui, resp, label, true, pal, Rounding::same(6.0), false);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -2121,7 +1827,7 @@ pub(super) fn context_menu_color_dot_item(
     pal: &ThemePalette,
 ) -> egui::Response {
     let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     if checked || resp.hovered() {
         let fill = if checked { pal.bg_selected } else { pal.bg_hover };
         ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
@@ -2144,7 +1850,6 @@ pub(super) fn context_menu_color_dot_item(
             pal.primary,
         );
     }
-    let (resp, _) = a11y_toggle(ui, resp, label, checked, true, pal, Rounding::same(6.0), false);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -2158,20 +1863,44 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn i18n_helpers_detect_english_and_select_translation() {
-        assert!(is_english("English"));
-        assert!(is_english("english"));
-        assert!(is_english("EN"));
-        assert!(is_english("en"));
-        assert!(!is_english("Tiếng Việt"));
-        assert!(!is_english("vi"));
-        assert!(!is_english(""));
-        assert_eq!(tr(false, "Cài đặt", "Settings"), "Cài đặt");
-        assert_eq!(tr(true, "Cài đặt", "Settings"), "Settings");
+/// Full-width clickable row with text selection disabled so child labels never steal hover/clicks with an I-beam cursor.
+pub fn clickable_row_with_bg(
+    ui: &mut egui::Ui,
+    hover_fill: Color32,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = ui
+        .scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(min_height);
+                add_contents(ui);
+            })
+            .response
+        })
+        .inner
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(
+                resp.rect.expand2(Vec2::new(6.0, 2.0)),
+                Rounding::same(6.0),
+                hover_fill,
+            ),
+        );
     }
+    resp
+}
+
+pub(super) fn clickable_full_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
 }

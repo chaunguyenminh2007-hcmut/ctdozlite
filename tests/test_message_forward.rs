@@ -332,7 +332,6 @@ async fn test_rich_link_forward_fallback_preserves_url() {
         avatar: "".into(),
         zpw_enk: "".into(),
         zpw_sek: "1111222233334444".into(),
-        dkey: "".into(),
         send2me_id: "".into(),
         phone: "".into(),
     });
@@ -481,7 +480,6 @@ async fn test_outbound_forward_dispatch_direct_and_group() {
         avatar: "".into(),
         zpw_enk: "".into(),
         zpw_sek: "1111222233334444".into(),
-        dkey: "".into(),
         send2me_id: "".into(),
         phone: "".into(),
     });
@@ -763,7 +761,6 @@ async fn test_rich_link_forward_priority_over_photo_cdn() {
         avatar: "".into(),
         zpw_enk: "".into(),
         zpw_sek: "1111222233334444".into(),
-        dkey: "".into(),
         send2me_id: "".into(),
         phone: "".into(),
     });
@@ -857,7 +854,6 @@ async fn test_group_link_with_mentions_populates_mention_info() {
         avatar: "".into(),
         zpw_enk: "".into(),
         zpw_sek: "1111222233334444".into(),
-        dkey: "".into(),
         send2me_id: "".into(),
         phone: "".into(),
     });

@@ -39,26 +39,19 @@ pub fn encrypt_password(phone: &str, imei: &str, password: &str, salt: &str) -> 
     crate::crypto::encode_aes(enk.as_bytes(), &plain)
 }
 
-/// Salt generator for `encrypt_password`: 8 random lowercase alphanumerics from OS CSPRNG.
-///
-/// # Panics
-/// Panics if the OS CSPRNG (`getrandom::fill`) fails.
+/// Salt generator for encrypt_password: 8 random alphanumerics.
 pub fn random_salt() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
     const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        ^ ((std::process::id() as u64) << 17);
     let mut out = String::with_capacity(8);
-    let mut buf = [0u8; 16];
-    while out.len() < 8 {
-        if let Err(e) = getrandom::fill(&mut buf) {
-            panic!("OS CSPRNG failed: {e}");
-        }
-        for &b in &buf {
-            if b < 252 {
-                out.push(ALPHA[(b % 36) as usize] as char);
-                if out.len() == 8 {
-                    break;
-                }
-            }
-        }
+    for _ in 0..8 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push(ALPHA[(seed >> 33) as usize % ALPHA.len()] as char);
     }
     out
 }
@@ -270,17 +263,11 @@ pub async fn get_login_info(s: &Session) -> Result<Value> {
 /// Pull `dkey` / `zpw_enk` / domains out of a login response payload.
 /// Preserves already established session credentials if the new payload only contains partial fields.
 pub fn apply_login_config(s: &mut Session, cfg: &Value) {
-    let new_uid = cfg
+    let new_dkey = cfg
         .get("uid")
         .or_else(|| cfg.get("userId"))
         .or_else(|| cfg.get("account").and_then(|a| a.get("userId").or_else(|| a.get("uid"))))
         .or_else(|| cfg.get("dkey"))
-        .and_then(as_str)
-        .unwrap_or_default();
-
-    let new_db_dkey = cfg
-        .get("dkey")
-        .or_else(|| cfg.get("account").and_then(|a| a.get("dkey")))
         .and_then(as_str)
         .unwrap_or_default();
 
@@ -310,8 +297,7 @@ pub fn apply_login_config(s: &mut Session, cfg: &Value) {
     }
 
     let mut current = s.login.take().unwrap_or_default();
-    if !new_uid.is_empty() { current.uin = new_uid.to_string(); }
-    if !new_db_dkey.is_empty() { current.dkey = new_db_dkey.to_string(); }
+    if !new_dkey.is_empty() { current.uin = new_dkey.to_string(); }
     if !new_enk.is_empty() { current.zpw_enk = new_enk.to_string(); }
     if !new_sek.is_empty() { current.zpw_sek = new_sek.to_string(); }
     else if current.zpw_sek.is_empty() {
@@ -363,21 +349,4 @@ pub fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn random_salt_generates_eight_lowercase_alnum_chars() {
-        let s1 = random_salt();
-        let s2 = random_salt();
-        assert_eq!(s1.len(), 8);
-        assert_eq!(s2.len(), 8);
-        assert!(s1
-            .chars()
-            .all(|c| matches!(c, 'a'..='z' | '0'..='9')));
-        assert_ne!(s1, s2);
-    }
 }

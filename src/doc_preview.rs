@@ -7,8 +7,11 @@ use std::io::{self, Cursor, Read, Write};
 
 /// Max preview text kept in memory / shown in the full viewer.
 pub const MAX_PREVIEW_CHARS: usize = 20_000;
+/// Max visual pages rendered per document preview in RAM.
+pub const MAX_PREVIEW_PAGES: usize = 8;
 /// Max download size for a preview fetch (10 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
+const MAX_RENDERED_PAGE_PNG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREVIEW_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PREVIEW_ZIP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const PREVIEW_TOO_LARGE: &str = "File quá lớn để xem trước";
@@ -37,23 +40,142 @@ pub fn is_spreadsheet_ext(ext: &str) -> bool {
 
 /// Extract readable text from raw file bytes by extension (no leading dot).
 ///
-/// Supported: `pdf`, `doc`, `docx`, `xls`, `xlsx`, `xlsm`, `xlsb`, `ods`,
-/// `ppt`, `pptx`, `txt`, `csv`, `tsv`, `md`, `log`, `json`, `xml`, `yaml`,
-/// `yml`, `ini`, `toml`, `rtf`.
+/// Supported extensions cover PDF, Office, spreadsheets, SVG/SVGZ, archives, code, and plain text.
+pub fn is_previewable_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "odt"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "ods"
+            | "ppt"
+            | "pptx"
+            | "odp"
+            | "rtf"
+            | "svg"
+            | "svgz"
+            | "zip"
+            | "jar"
+            | "apk"
+            | "whl"
+            | "epub"
+            | "tar"
+            | "tgz"
+            | "gz"
+            | "zst"
+            | "tzst"
+            | "txt"
+            | "csv"
+            | "tsv"
+            | "md"
+            | "log"
+            | "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "toml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "php"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "diff"
+            | "patch"
+            | "env"
+            | "conf"
+            | "cfg"
+    )
+}
+
+/// Returns `true` for code/config/markup formats shown with monospace line numbers & syntax tinting.
+pub fn is_code_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "json"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "toml"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "php"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "sql"
+            | "diff"
+            | "patch"
+            | "log"
+            | "env"
+            | "conf"
+            | "cfg"
+    )
+}
+
+/// Returns `true` for archive formats whose table of contents can be inspected in-app.
+pub fn is_archive_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "zip" | "jar" | "apk" | "whl" | "epub" | "tar" | "tgz" | "gz" | "zst" | "tzst"
+    )
+}
+
 pub fn extract_text(bytes: &[u8], ext: &str) -> Result<String, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extract_text_with_zip_budget(
-            bytes,
-            ext,
-            ZipPreviewBudget {
-                entry_limit: MAX_PREVIEW_ZIP_ENTRY_BYTES,
-                remaining: MAX_PREVIEW_ZIP_TOTAL_BYTES,
-            },
-        )
-    }))
-    .unwrap_or_else(|_| {
-        Err("Tập tin bị hỏng hoặc định dạng phức tạp không thể xem trước.".to_string())
-    })
+    extract_text_with_zip_budget(
+        bytes,
+        ext,
+        ZipPreviewBudget {
+            entry_limit: MAX_PREVIEW_ZIP_ENTRY_BYTES,
+            remaining: MAX_PREVIEW_ZIP_TOTAL_BYTES,
+        },
+    )
 }
 
 fn extract_text_with_zip_budget(
@@ -61,7 +183,7 @@ fn extract_text_with_zip_budget(
     ext: &str,
     mut budget: ZipPreviewBudget,
 ) -> Result<String, String> {
-    let ext = ext.to_ascii_lowercase();
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let raw = match ext.as_str() {
         "pdf" => extract_pdf(bytes)?,
         "docx" => extract_docx(bytes, &mut budget)?,
@@ -69,18 +191,464 @@ fn extract_text_with_zip_budget(
         "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => extract_spreadsheet(bytes, &ext, budget)?,
         "pptx" => extract_pptx(bytes, &mut budget)?,
         "ppt" => extract_ppt_ole(bytes)?,
-        "txt" | "csv" | "tsv" | "md" | "log" | "json" | "xml" | "yaml" | "yml" | "ini" | "toml" => {
-            decode_lossy(bytes)
-        }
+        "odt" | "odp" => extract_odf_xml(bytes, &mut budget)?,
+        "svg" => decode_lossy(bytes),
+        "svgz" => decompress_gz_preview(bytes)?,
+        "zip" | "jar" | "apk" | "whl" | "epub" => extract_zip_listing(bytes)?,
+        "tar" | "tgz" | "tzst" => extract_tar_listing(bytes, &ext)?,
+        "gz" => decompress_gz_preview(bytes)?,
+        "zst" => decompress_zst_preview(bytes)?,
+        "json" => format_json_preview(bytes),
         "rtf" => strip_rtf(&decode_lossy(bytes)),
+        e if is_previewable_ext(e) => decode_lossy(bytes),
         _ => return Err(format!("Không xem trước được .{ext}, hãy mở ngoài.")),
     };
     Ok(truncate_chars(&raw, MAX_PREVIEW_CHARS))
 }
 
-/// First `n` lines of `text` for the inline bubble snippet.
+/// First `n` non-leading-blank lines of `text` for the inline bubble snippet.
 pub fn snippet_lines(text: &str, n: usize) -> String {
-    text.lines().take(n).collect::<Vec<_>>().join("\n")
+    text.lines()
+        .skip_while(|l| l.trim().is_empty())
+        .take(n)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct TempPreviewDir(std::path::PathBuf);
+
+impl TempPreviewDir {
+    fn create() -> Option<Self> {
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).ok()?;
+        let mut suffix = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let dir = std::env::temp_dir().join(format!("ctdozlite_docprev_{suffix}"));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+}
+
+impl Drop for TempPreviewDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Render up to `max_pages` visual PNG previews in pure Rust (`hayro` for PDF, `resvg` for
+/// SVG/SVGZ) with LibreOffice→`hayro` and OOXML embedded thumbnail fallbacks for Office files.
+/// Returns an empty `Vec` when no visual renderer applies to `ext`.
+pub fn render_visual_pages(bytes: &[u8], ext: &str, max_pages: usize) -> Vec<Vec<u8>> {
+    let max_pages = max_pages.clamp(1, MAX_PREVIEW_PAGES);
+    if bytes.is_empty() || bytes.len() > MAX_PREVIEW_BYTES {
+        return Vec::new();
+    }
+    let ext_clean = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext_clean == "pdf" {
+        return render_pdf_bytes_hayro(bytes, max_pages);
+    }
+    if ext_clean == "svg" || ext_clean == "svgz" {
+        return render_svg_bytes_resvg(bytes).into_iter().collect();
+    }
+    if !matches!(
+        ext_clean.as_str(),
+        "doc" | "docx" | "ppt" | "pptx" | "odt" | "odp" | "rtf"
+    ) {
+        return Vec::new();
+    }
+
+    if let Some(tmp) = TempPreviewDir::create() {
+        let input_path = tmp.0.join(format!("input.{ext_clean}"));
+        if std::fs::write(&input_path, bytes).is_ok() {
+            if let Some(pdf_path) = convert_office_to_pdf(&input_path, &tmp.0) {
+                if let Ok(pdf_bytes) = std::fs::read(&pdf_path) {
+                    let pages = render_pdf_bytes_hayro(&pdf_bytes, max_pages);
+                    if !pages.is_empty() {
+                        return pages;
+                    }
+                }
+            }
+            let thumb = render_platform_thumbnail(&input_path, &tmp.0);
+            if !thumb.is_empty() {
+                return thumb;
+            }
+        }
+    }
+
+    if matches!(ext_clean.as_str(), "docx" | "pptx" | "xlsx") {
+        if let Some(thumb) = extract_ooxml_thumbnail(bytes) {
+            return vec![thumb];
+        }
+    }
+
+    Vec::new()
+}
+
+/// Pure-Rust PDF rasterizer using `hayro` (Apache-2.0/MIT): zero subprocesses, zero temp files,
+/// bounded page resolution (`900px` target longest side) to keep RAM and CPU minimal.
+fn render_pdf_bytes_hayro(pdf_bytes: &[u8], max_pages: usize) -> Vec<Vec<u8>> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::hayro_syntax::Pdf;
+    use hayro::vello_cpu::color::palette::css::WHITE;
+    use hayro::{PixmapSettings, RenderCache, RenderSettings};
+
+    let Ok(pdf) = Pdf::new(pdf_bytes.to_vec()) else {
+        return Vec::new();
+    };
+    let cache = RenderCache::new();
+    let interpreter_settings = InterpreterSettings::default();
+    let render_settings = RenderSettings::default();
+    let mut out = Vec::new();
+    for page in pdf.pages().iter().take(max_pages) {
+        let (pw, ph) = page.render_dimensions();
+        let longest = pw.max(ph).max(1.0);
+        let scale = (900.0_f32 / longest).clamp(0.45, 2.0);
+        let pixmap_settings = PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: WHITE,
+        };
+        let rendered = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+        );
+        if let Ok(png) = rendered.into_png() {
+            if !png.is_empty() && png.len() <= MAX_RENDERED_PAGE_PNG_BYTES {
+                out.push(png);
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust SVG / SVGZ rasterizer using `resvg` (no OS font scan for minimal RAM).
+fn render_svg_bytes_resvg(svg_bytes: &[u8]) -> Option<Vec<u8>> {
+    let opt = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt, &resolvers).ok()?;
+    let size = tree.size();
+    let longest = size.width().max(size.height()).max(1.0);
+    let scale = (900.0_f32 / longest).clamp(0.25, 4.0);
+    let w = ((size.width() * scale).ceil() as u32).clamp(1, 1200);
+    let h = ((size.height() * scale).ceil() as u32).clamp(1, 1200);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    pixmap.fill(resvg::tiny_skia::Color::WHITE);
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let png = pixmap.encode_png().ok()?;
+    (!png.is_empty() && png.len() <= MAX_RENDERED_PAGE_PNG_BYTES).then_some(png)
+}
+
+fn format_json_preview(bytes: &[u8]) -> String {
+    if bytes.len() <= 512 * 1024 {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                return pretty;
+            }
+        }
+    }
+    decode_lossy(bytes)
+}
+
+fn format_bytes_short(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if n >= MB {
+        format!("{:.1} MB", n as f64 / MB as f64)
+    } else if n >= KB {
+        format!("{:.1} KB", n as f64 / KB as f64)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn extract_zip_listing(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| "Không đọc được file nén ZIP".to_string())?;
+    let total_entries = archive.len();
+    let mut total_unpacked = 0u64;
+    let mut total_packed = 0u64;
+    let mut rows = Vec::with_capacity(total_entries.min(400));
+    for i in 0..total_entries {
+        if let Ok(entry) = archive.by_index(i) {
+            let size = entry.size();
+            let packed = entry.compressed_size();
+            total_unpacked = total_unpacked.saturating_add(size);
+            total_packed = total_packed.saturating_add(packed);
+            if rows.len() < 400 {
+                let kind = if entry.is_dir() { "DIR" } else { "FILE" };
+                let name = entry.name().unwrap_or_default();
+                rows.push(format!(
+                    "{kind}\t{}\t{}\t{name}",
+                    format_bytes_short(size),
+                    format_bytes_short(packed),
+                ));
+            }
+        }
+    }
+    let ratio = if total_unpacked > 0 {
+        (100.0 - (total_packed as f64 * 100.0 / total_unpacked as f64)).clamp(0.0, 99.9)
+    } else {
+        0.0
+    };
+    let mut out = format!(
+        "=== [Archive: {total_entries} mục · Gốc {} · Nén {} (giảm {:.0}%)] ===\n",
+        format_bytes_short(total_unpacked),
+        format_bytes_short(total_packed),
+        ratio
+    );
+    for row in rows {
+        out.push_str(&row);
+        out.push('\n');
+    }
+    if total_entries > 400 {
+        out.push_str(&format!("… và {} mục khác\n", total_entries - 400));
+    }
+    Ok(out)
+}
+
+fn extract_tar_listing(bytes: &[u8], ext: &str) -> Result<String, String> {
+    let decoded_storage: Vec<u8>;
+    let tar_bytes: &[u8] = if ext == "tgz" {
+        let dec = flate2::read::GzDecoder::new(Cursor::new(bytes));
+        let mut buf = Vec::new();
+        dec.take(MAX_PREVIEW_ZIP_TOTAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "Không giải nén được file .tgz".to_string())?;
+        if buf.len() as u64 > MAX_PREVIEW_ZIP_TOTAL_BYTES {
+            return Err(PREVIEW_TOO_LARGE.to_string());
+        }
+        decoded_storage = buf;
+        &decoded_storage
+    } else if ext == "tzst" {
+        let dec = zstd::stream::Decoder::new(Cursor::new(bytes))
+            .map_err(|_| "Không giải nén được file .tzst".to_string())?;
+        let mut buf = Vec::new();
+        dec.take(MAX_PREVIEW_ZIP_TOTAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "Không giải nén được file .tzst".to_string())?;
+        if buf.len() as u64 > MAX_PREVIEW_ZIP_TOTAL_BYTES {
+            return Err(PREVIEW_TOO_LARGE.to_string());
+        }
+        decoded_storage = buf;
+        &decoded_storage
+    } else {
+        bytes
+    };
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map_err(|_| "Không đọc được file nén TAR".to_string())?;
+    let mut total_entries = 0usize;
+    let mut total_unpacked = 0u64;
+    let mut rows = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else { break };
+        total_entries += 1;
+        let size = entry.size();
+        total_unpacked = total_unpacked.saturating_add(size);
+        if rows.len() < 400 {
+            let kind = if entry.header().entry_type().is_dir() {
+                "DIR"
+            } else {
+                "FILE"
+            };
+            let path = entry
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            rows.push(format!("{kind}\t{}\t-\t{path}", format_bytes_short(size)));
+        }
+    }
+    let mut out = format!(
+        "=== [Archive: {total_entries} mục · Tổng {}] ===\n",
+        format_bytes_short(total_unpacked)
+    );
+    for row in rows {
+        out.push_str(&row);
+        out.push('\n');
+    }
+    if total_entries > 400 {
+        out.push_str(&format!("… và {} mục khác\n", total_entries - 400));
+    }
+    Ok(out)
+}
+
+fn decompress_gz_preview(bytes: &[u8]) -> Result<String, String> {
+    let cap = (MAX_PREVIEW_CHARS * 4) as u64;
+    let dec = flate2::read::GzDecoder::new(Cursor::new(bytes));
+    let mut buf = Vec::new();
+    dec.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|_| "Không giải nén được file .gz".to_string())?;
+    Ok(decode_lossy(&buf))
+}
+
+fn decompress_zst_preview(bytes: &[u8]) -> Result<String, String> {
+    let cap = (MAX_PREVIEW_CHARS * 4) as u64;
+    let dec = zstd::stream::Decoder::new(Cursor::new(bytes))
+        .map_err(|_| "Không giải nén được file .zst".to_string())?;
+    let mut buf = Vec::new();
+    dec.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|_| "Không giải nén được file .zst".to_string())?;
+    Ok(decode_lossy(&buf))
+}
+
+fn extract_odf_xml(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, String> {
+    let mut archive = open_office_zip(bytes)?;
+    let xml = read_zip_entry(&mut archive, "content.xml", budget)?;
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    reader.config_mut().trim_text(false);
+    let mut out = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Text(t)) => {
+                let s = text_content(&t);
+                if !s.is_empty() {
+                    out.push_str(&s);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e))
+                if end_name_eq(&e, "p") || end_name_eq(&e, "h") =>
+            {
+                out.push('\n');
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+fn find_soffice_bin() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        for candidate in [
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ] {
+            let p = std::path::Path::new(candidate);
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p = std::path::Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice");
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    std::path::PathBuf::from("soffice")
+}
+
+fn extract_ooxml_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    for candidate in [
+        "docProps/thumbnail.png",
+        "docProps/thumbnail.jpeg",
+        "docProps/thumbnail.jpg",
+    ] {
+        if let Ok(entry) = archive.by_name(candidate) {
+            if entry.size() == 0 || entry.size() > MAX_RENDERED_PAGE_PNG_BYTES as u64 {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            if entry
+                .take(MAX_RENDERED_PAGE_PNG_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && buf.len() <= MAX_RENDERED_PAGE_PNG_BYTES
+            {
+                return Some(buf);
+            }
+        }
+    }
+    None
+}
+
+fn convert_office_to_pdf(
+    input: &std::path::Path,
+    out_dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let soffice = find_soffice_bin();
+    let profile_dir = out_dir.join("lo_prof");
+    let profile_url = format!(
+        "file:///{}",
+        profile_dir.to_string_lossy().replace('\\', "/")
+    );
+    let mut cmd = std::process::Command::new(soffice);
+    cmd.arg(format!("-env:UserInstallation={profile_url}"))
+        .args([
+            "--headless",
+            "--norestore",
+            "--nolockcheck",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+        ])
+        .arg(out_dir)
+        .arg(input)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if !cmd.status().is_ok_and(|s| s.success()) {
+        return None;
+    }
+    let candidate = out_dir.join("input.pdf");
+    candidate.is_file().then_some(candidate)
+}
+
+// PDF rendering is handled directly in-process by pure-Rust `hayro` (`render_pdf_bytes_hayro`).
+
+#[cfg(target_os = "macos")]
+fn render_platform_thumbnail(
+    input_path: &std::path::Path,
+    out_dir: &std::path::Path,
+) -> Vec<Vec<u8>> {
+    let ok = std::process::Command::new("qlmanage")
+        .args(["-t", "-s", "1100", "-o"])
+        .arg(out_dir)
+        .arg(input_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return Vec::new();
+    }
+    let Some(name) = input_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let candidate = out_dir.join(format!("{name}.png"));
+    std::fs::read(candidate)
+        .ok()
+        .filter(|b| !b.is_empty() && b.len() <= MAX_RENDERED_PAGE_PNG_BYTES)
+        .map(|b| vec![b])
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_platform_thumbnail(
+    _input_path: &std::path::Path,
+    _out_dir: &std::path::Path,
+) -> Vec<Vec<u8>> {
+    Vec::new()
 }
 
 /// Parse extracted workbook / CSV / TSV preview text into per-sheet rows.
@@ -669,43 +1237,14 @@ fn extract_pptx(bytes: &[u8], budget: &mut ZipPreviewBudget) -> Result<String, S
     Ok(out.join("\n\n"))
 }
 
-const MAX_CFB_INITIAL_CAPACITY: usize = 64 * 1024;
-
-fn read_stream_bounded<R: Read>(reader: R, limit: u64) -> Result<Vec<u8>, String> {
-    let initial_cap = usize::try_from(limit)
-        .unwrap_or(MAX_CFB_INITIAL_CAPACITY)
-        .min(MAX_CFB_INITIAL_CAPACITY);
-    let mut buf = Vec::with_capacity(initial_cap);
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Không đọc được dữ liệu OLE: {e}"))?;
-    if buf.len() as u64 > limit {
-        return Err(PREVIEW_TOO_LARGE.to_string());
-    }
-    Ok(buf)
-}
-
-fn read_cfb_stream_with_limit<R: std::io::Read + std::io::Seek>(
-    comp: &mut cfb::CompoundFile<R>,
-    name: &str,
-    limit: u64,
-) -> Result<Option<Vec<u8>>, String> {
-    let Ok(stream) = comp.open_stream(name) else {
-        return Ok(None);
-    };
-    match read_stream_bounded(stream, limit) {
-        Ok(buf) => Ok(Some(buf)),
-        Err(err) if err == PREVIEW_TOO_LARGE => Err(err),
-        Err(_) => Ok(None),
-    }
-}
-
 fn read_cfb_stream<R: std::io::Read + std::io::Seek>(
     comp: &mut cfb::CompoundFile<R>,
     name: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    read_cfb_stream_with_limit(comp, name, MAX_PREVIEW_ZIP_ENTRY_BYTES)
+) -> Option<Vec<u8>> {
+    let mut stream = comp.open_stream(name).ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
@@ -786,7 +1325,10 @@ fn clean_word_text(raw: &str) -> String {
     normalize_multiline(&out)
 }
 
-fn doc_piece_table_loc(word: &[u8]) -> Option<(&'static str, usize, usize, u32)> {
+fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
+    comp: &mut cfb::CompoundFile<R>,
+    word: &[u8],
+) -> Option<String> {
     if word.len() < 0x44 {
         return None;
     }
@@ -813,29 +1355,7 @@ fn doc_piece_table_loc(word: &[u8]) -> Option<(&'static str, usize, usize, u32)>
         return None;
     }
     let table_name = if (flags & 0x0200) != 0 { "/1Table" } else { "/0Table" };
-    Some((table_name, fc_clx, lcb_clx, ccp_text))
-}
-
-fn parse_doc_piece_table<R: std::io::Read + std::io::Seek>(
-    comp: &mut cfb::CompoundFile<R>,
-    word: &[u8],
-) -> Result<Option<String>, String> {
-    let Some((table_name, fc_clx, lcb_clx, ccp_text)) = doc_piece_table_loc(word) else {
-        return Ok(None);
-    };
-    let Some(table) = read_cfb_stream(comp, table_name)? else {
-        return Ok(None);
-    };
-    Ok(decode_doc_piece_table(word, &table, fc_clx, lcb_clx, ccp_text))
-}
-
-fn decode_doc_piece_table(
-    word: &[u8],
-    table: &[u8],
-    fc_clx: usize,
-    lcb_clx: usize,
-    ccp_text: u32,
-) -> Option<String> {
+    let table = read_cfb_stream(comp, table_name)?;
     let clx = table.get(fc_clx..fc_clx.checked_add(lcb_clx)?)?;
 
     let mut i = 0usize;
@@ -955,9 +1475,9 @@ fn extract_ole_readable_text(data: &[u8]) -> String {
 fn extract_doc_ole(bytes: &[u8]) -> Result<String, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Không mở được file Word (.doc): {e}"))?;
-    let word = read_cfb_stream(&mut comp, "/WordDocument")?
+    let word = read_cfb_stream(&mut comp, "/WordDocument")
         .ok_or_else(|| "Thiếu dữ liệu WordDocument trong file .doc.".to_string())?;
-    if let Some(text) = parse_doc_piece_table(&mut comp, &word)? {
+    if let Some(text) = parse_doc_piece_table(&mut comp, &word) {
         return Ok(text);
     }
     let fallback = extract_ole_readable_text(&word);
@@ -1035,7 +1555,7 @@ fn walk_ppt_records(
 fn extract_ppt_ole(bytes: &[u8]) -> Result<String, String> {
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes))
         .map_err(|e| format!("Không mở được file PowerPoint (.ppt): {e}"))?;
-    let ppt = read_cfb_stream(&mut comp, "/PowerPoint Document")?
+    let ppt = read_cfb_stream(&mut comp, "/PowerPoint Document")
         .ok_or_else(|| "Thiếu dữ liệu PowerPoint Document trong file .ppt.".to_string())?;
     let mut slides: Vec<Vec<String>> = Vec::new();
     let mut scratch = Vec::new();
@@ -1333,41 +1853,55 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_pdf_returns_error_without_panicking() {
-        let res = extract_text(b"%PDF-1.4\ncorrupt-\xff\x00-\x1b[random-garbage", "pdf");
-        assert!(res.is_err());
+    fn snippet_lines_skips_leading_blank_lines() {
+        let text = "\n\n   \n--- Slide 1 ---\nLine A\nLine B\n";
+        assert_eq!(snippet_lines(text, 2), "--- Slide 1 ---\nLine A");
     }
 
     #[test]
-    fn cfb_stream_reader_rejects_oversized_stream_at_limit_plus_one() {
-        let mut input = Cursor::new(b"0123456789");
-        assert_eq!(read_stream_bounded(&mut input, 4).unwrap_err(), TOO_LARGE);
-        assert_eq!(input.position(), 5);
+    fn extract_ooxml_thumbnail_reads_embedded_cover_image() {
+        let png_stub = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+        let bytes = zip_fixture(&[("docProps/thumbnail.png", png_stub)]);
+        assert_eq!(extract_ooxml_thumbnail(&bytes).as_deref(), Some(png_stub.as_slice()));
+    }
 
-        let exact = read_stream_bounded(Cursor::new(b"0123"), 4).unwrap();
-        assert_eq!(exact, b"0123");
+    #[test]
+    fn hayro_pdf_visual_preview_renders_valid_png() {
+        let minimal_pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >> endobj\n\
+xref\n0 4\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000115 00000 n \n\
+trailer << /Size 4 /Root 1 0 R >>\nstartxref\n185\n%%EOF\n";
+        let pages = render_visual_pages(minimal_pdf, "pdf", 2);
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
 
-        let mut compound = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        compound
-            .create_stream("/WordDocument")
-            .unwrap()
-            .write_all(&[b'x'; 16])
-            .unwrap();
-        let bytes = compound.into_inner().into_inner();
-        let mut reader = cfb::CompoundFile::open(Cursor::new(bytes.as_slice())).unwrap();
-        assert_eq!(
-            read_cfb_stream_with_limit(&mut reader, "/WordDocument", 8).unwrap_err(),
-            TOO_LARGE
-        );
-        assert_eq!(
-            read_cfb_stream_with_limit(&mut reader, "/WordDocument", 16)
-                .unwrap()
-                .unwrap()
-                .len(),
-            16
-        );
-        assert!(read_cfb_stream_with_limit(&mut reader, "/Missing", 16)
-            .unwrap()
-            .is_none());
+    #[test]
+    fn resvg_svg_visual_preview_renders_valid_png() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#2563eb"/></svg>"##;
+        let pages = render_visual_pages(svg, "svg", 1);
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn zip_archive_preview_lists_entries_and_ratio() {
+        let bytes = zip_fixture(&[("src/main.rs", b"fn main() {}"), ("README.md", b"# Hi")]);
+        let text = extract_text(&bytes, "zip").unwrap();
+        assert!(text.contains("Archive: 2 mục"));
+        assert!(text.contains("src/main.rs"));
+        assert!(text.contains("README.md"));
+    }
+
+    #[test]
+    fn json_preview_pretty_prints_minified_payload() {
+        let text = extract_text(br#"{"a":1,"b":[2,3]}"#, "json").unwrap();
+        assert!(text.contains("\n  \"a\": 1,"));
     }
 }

@@ -39,6 +39,9 @@ pub fn compare_ids(a: &str, b: &str) -> Option<std::cmp::Ordering> {
 }
 
 impl UnreadState {
+    pub fn has_unread_mentions(&self) -> bool {
+        !self.mention_ids.is_empty()
+    }
     pub fn count(&self) -> usize {
         self.unread_ids.len()
     }
@@ -117,6 +120,49 @@ impl UnreadState {
                 .retain(|id| compare_ids(id, point).is_some_and(|order| order.is_gt()));
         }
     }
+    /// Called only for new live messages, or a read-only server-cursor snapshot.
+    pub fn observe(&mut self, messages: &[ChatMessage]) {
+        let Some(point) = &self.last_seen_id else {
+            return;
+        };
+        for message in messages {
+            if !message.is_outgoing
+                && message.kind != crate::message_model::MessageKind::System
+                && message.unread_policy.counts_unread()
+                && compare_ids(&message.id, point).is_some_and(|v| v.is_gt())
+            {
+                self.unread_ids.insert(message.id.clone());
+            }
+        }
+    }
+    pub fn observe_for_account(&mut self, messages: &[ChatMessage], account: &str) {
+        self.observe(messages);
+        self.observe_mentions(messages, account);
+    }
+    /// Missing mention metadata never erases a previously verified off-screen mention.
+    pub fn observe_mentions(&mut self, messages: &[ChatMessage], account: &str) {
+        for message in messages {
+            if message.is_outgoing
+                || message.kind == crate::message_model::MessageKind::System
+                || !message.unread_policy.counts_unread()
+            {
+                self.mention_ids.remove(&message.id);
+                continue;
+            }
+            if !self.unread_ids.contains(&message.id) {
+                continue;
+            }
+            match classify_message_mention(message, account) {
+                MentionDetection::Mention => {
+                    self.mention_ids.insert(message.id.clone());
+                }
+                MentionDetection::NoMention => {
+                    self.mention_ids.remove(&message.id);
+                }
+                MentionDetection::Unknown => {}
+            }
+        }
+    }
     /// Local foreground reading does not send a receipt or mutate the account.
     pub fn read_visible(&mut self, messages: &[ChatMessage]) {
         if let Some(last) = messages
@@ -139,38 +185,93 @@ fn string(value: &Value, key: &str) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearUnreadEvent {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub last_msg_id: String,
+}
+
+fn entry_is_group(entry: &Value, default_is_group: bool) -> bool {
+    entry.get("isGroup").map_or(default_is_group, |v| {
+        v.as_bool() == Some(true)
+            || v.as_i64() == Some(1)
+            || v.as_str().is_some_and(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Extract read-cursor updates from `clearUnreads` / `clearUnreadInfo` / `statusMap.clearUnreads`,
+/// or a direct `504`/`524` payload object/array containing `idTo`/`grid` and `lastMsgId`.
+///
 /// Original desktop consumer ignores subchat cursors (`type=2`, `sct=1/2/3`).
-pub fn merge_read_points(threads: &mut [Thread], data: &Value) {
-    let entries = data
+pub fn extract_clear_unreads_with_default(
+    data: &Value,
+    default_is_group: bool,
+) -> Vec<ClearUnreadEvent> {
+    let mut items: Vec<&Value> = Vec::new();
+    if let Some(arr) = data
         .get("clearUnreads")
         .or_else(|| data.get("clearUnreadInfo"))
         .or_else(|| data.get("statusMap").and_then(|v| v.get("clearUnreads")))
-        .and_then(Value::as_array);
-    for entry in entries.into_iter().flatten() {
+        .and_then(Value::as_array)
+    {
+        items.extend(arr.iter());
+    } else if let Some(arr) = data.as_array() {
+        items.extend(arr.iter());
+    } else if data.is_object() && data.get("lastMsgId").is_some() {
+        items.push(data);
+    }
+
+    let mut out = Vec::new();
+    for entry in items {
         if entry.get("type").and_then(Value::as_i64) == Some(2) && entry.get("sct").is_some() {
             continue;
         }
-        let (Some(id), Some(point)) = (string(entry, "idTo"), string(entry, "lastMsgId")) else {
+        let Some(id) = string(entry, "idTo").or_else(|| string(entry, "grid")) else {
+            continue;
+        };
+        let Some(point) = string(entry, "lastMsgId") else {
             continue;
         };
         if numeric_id(&point).is_none_or(|id| id == "0") || id.is_empty() || id == "0" {
             continue;
         }
-        let group = entry
-            .get("isGroup")
-            .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
-        let tid = if group {
-            format!("g{}", id.trim_start_matches('g'))
+        let group = entry_is_group(entry, default_is_group);
+        let thread_id = if group {
+            let cid = crate::chat::canonical_group_id(&id);
+            if cid.is_empty() {
+                id
+            } else {
+                cid
+            }
         } else {
             id
         };
+        out.push(ClearUnreadEvent {
+            thread_id,
+            is_group: group,
+            last_msg_id: point,
+        });
+    }
+    out
+}
+
+/// Original desktop consumer ignores subchat cursors (`type=2`, `sct=1/2/3`).
+pub fn merge_read_points(threads: &mut [Thread], data: &Value) {
+    for ev in extract_clear_unreads_with_default(data, false) {
+        let wire_tid = if ev.is_group {
+            crate::chat::group_wire_id(&ev.thread_id)
+        } else {
+            ev.thread_id.clone()
+        };
         if let Some(thread) = threads.iter_mut().find(|t| {
-            t.id == tid
-                || (group
+            t.id == ev.thread_id
+                || t.id == wire_tid
+                || (ev.is_group
                     && t.is_group
-                    && t.id.trim_start_matches('g') == tid.trim_start_matches('g'))
+                    && crate::chat::canonical_group_id(&t.id) == ev.thread_id)
         }) {
-            thread.unread.advance_seen(&point);
+            thread.unread.advance_seen(&ev.last_msg_id);
             thread.unread.fresh = true;
         }
     }
@@ -218,7 +319,7 @@ pub fn canonical_mute_key(thread_id: &str, is_group: bool) -> String {
         return String::new();
     }
     if is_group {
-        format!("g{clean}")
+        crate::chat::group_wire_id(clean)
     } else {
         clean.to_string()
     }
@@ -368,7 +469,7 @@ pub fn normalize_muted_threads(muted_threads: &mut HashMap<String, i64>, now_uni
             continue;
         }
         let canonical = match kind {
-            MuteKeyKind::Group => format!("g{clean}"),
+            MuteKeyKind::Group => crate::chat::group_wire_id(clean),
             MuteKeyKind::User | MuteKeyKind::Bare => clean.to_string(),
         };
         muted_threads
@@ -403,7 +504,7 @@ pub fn reconcile_muted_threads_with_threads(
             .any(|t| !t.is_group && classify_mute_key(&t.id).1 == clean);
         if has_group && !has_dm {
             if let Some(until) = muted_threads.remove(&key) {
-                let g_key = format!("g{clean}");
+                let g_key = crate::chat::group_wire_id(clean);
                 muted_threads
                     .entry(g_key)
                     .and_modify(|prev| *prev = stronger_mute_until(*prev, until))
@@ -557,34 +658,41 @@ struct ParsedMuteEntry {
     until: Option<i64>,
 }
 
+fn positive_json_i64(value: &Value, key: &str) -> Option<i64> {
+    json_i64(value, key).filter(|&v| v > 0)
+}
+
 fn parse_mute_entry(entry: &Value, now_unix: i64) -> Option<ParsedMuteEntry> {
     let clean_id = entry_thread_id(entry)?;
-    let mode = json_i64(entry, "muteMode");
-    if mode.is_some_and(|m| m != 0 && m != 1) {
-        return None;
+    let duration = json_i64(entry, "duration").unwrap_or(-1);
+    if duration == 0 {
+        return Some(ParsedMuteEntry {
+            clean_id,
+            muted: false,
+            until: None,
+        });
     }
-    let duration = json_i64(entry, "duration");
-    let start = json_i64(entry, "startTime")
-        .or_else(|| json_i64(entry, "systemTime"))
-        .map(normalize_unix_sec);
-    let is_muted_mode = match mode {
-        Some(m) => m == 1 && duration != Some(0),
-        None => duration.unwrap_or(-1) != 0,
-    };
-    let until = if is_muted_mode {
-        let dur = duration.unwrap_or(-1);
-        if dur >= 0 {
-            Some(start.unwrap_or(now_unix).saturating_add(dur))
-        } else {
-            None
+    if duration < 0 {
+        return Some(ParsedMuteEntry {
+            clean_id,
+            muted: true,
+            until: None,
+        });
+    }
+    let system_time = positive_json_i64(entry, "systemTime").map(normalize_unix_sec);
+    let start_time = positive_json_i64(entry, "startTime").map(normalize_unix_sec);
+    let current_time = positive_json_i64(entry, "currentTime").map(normalize_unix_sec);
+    let until = match (current_time, system_time.or(start_time)) {
+        (Some(cur), Some(base)) => {
+            now_unix.saturating_add(duration.saturating_sub(cur.saturating_sub(base)))
         }
-    } else {
-        None
+        (_, Some(base)) => base.saturating_add(duration),
+        (_, None) => now_unix.saturating_add(duration),
     };
     Some(ParsedMuteEntry {
         clean_id,
-        muted: is_muted_mode,
-        until,
+        muted: until > now_unix,
+        until: (until > now_unix).then_some(until),
     })
 }
 
@@ -613,13 +721,6 @@ pub fn merge_mute_metadata_at(threads: &mut [Thread], data: &Value, now_unix: i6
             thread.unread.muted = p.muted;
             thread.unread.muted_until = p.until;
         } else {
-            let has_unknown_mode_match = entries.iter().any(|e| {
-                entry_thread_id(e).is_some_and(|cid| cid == clean_tid)
-                    && json_i64(e, "muteMode").is_some_and(|m| m != 0 && m != 1)
-            });
-            if has_unknown_mode_match {
-                continue;
-            }
             thread.unread.muted = false;
             thread.unread.muted_until = None;
         }
@@ -659,4 +760,169 @@ pub fn extract_mute_map(data: &Value, now_unix: i64) -> Option<HashMap<String, i
         }
     }
     Some(map)
+}
+
+
+/// Complete read-only manual-mark snapshot. No conversations are created by this adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualUnreadMark {
+    pub thread_id: String,
+    pub client_message_id: String,
+    pub from_uid: String,
+}
+
+pub fn parse_manual_unread_marks(response: &Value) -> anyhow::Result<Vec<ManualUnreadMark>> {
+    fn checked(value: &Value) -> anyhow::Result<()> {
+        if let Some(code) = value.get("error_code") {
+            if code.as_i64().or_else(|| code.as_str()?.parse().ok()) != Some(0) {
+                anyhow::bail!("Manual unread request failed");
+            }
+        }
+        Ok(())
+    }
+    checked(response)?;
+    let raw = response.get("data").unwrap_or(response);
+    let decoded;
+    let data = if let Some(text) = raw.as_str() {
+        decoded = serde_json::from_str::<Value>(text)
+            .map_err(|_| anyhow::anyhow!("Invalid manual unread payload"))?;
+        &decoded
+    } else {
+        raw
+    };
+    checked(data)?;
+    let (Some(groups), Some(users)) = (
+        data.get("convsGroup").and_then(Value::as_array),
+        data.get("convsUser").and_then(Value::as_array),
+    ) else {
+        anyhow::bail!("Incomplete manual unread snapshot");
+    };
+    let mut marks = Vec::new();
+    for (rows, group) in [(groups, true), (users, false)] {
+        for row in rows {
+            let id = string(row, "id")
+                .filter(|id| !id.is_empty() && id != "0")
+                .ok_or_else(|| anyhow::anyhow!("Invalid manual unread identity"))?;
+            marks.push(ManualUnreadMark {
+                thread_id: if group {
+                    crate::chat::group_wire_id(&id)
+                } else {
+                    id
+                },
+                client_message_id: string(row, "cliMsgId").unwrap_or_default(),
+                from_uid: string(row, "fromUid").unwrap_or_default(),
+            });
+        }
+    }
+    Ok(marks)
+}
+
+pub fn merge_manual_unread_marks(threads: &mut [Thread], marks: &[ManualUnreadMark]) {
+    for thread in threads {
+        let bare = crate::chat::canonical_thread_id(&thread.id, thread.is_group);
+        thread.unread.marked_unread = marks.iter().any(|mark| {
+            mark.thread_id == thread.id
+                || (thread.is_group
+                    && !bare.is_empty()
+                    && crate::chat::canonical_group_id(&mark.thread_id) == bare)
+        });
+        thread.unread.settings_fresh = true;
+        thread.unread.fresh = true;
+    }
+}
+
+/// Shipped static getMarkAsUnread, command 12011. Reading does not modify account state.
+pub async fn fetch_manual_unread_marks(
+    session: &crate::session::Session,
+) -> anyhow::Result<Vec<ManualUnreadMark>> {
+    if session.login.is_none() {
+        anyhow::bail!("No active session");
+    }
+    let params = session.encoded_params(&serde_json::json!({}))?;
+    let url = format!(
+        "{}/api/conv/getUnreadMark?{}&params={params}",
+        session.domains.conversation.trim_end_matches('/'),
+        session.common_params()
+    );
+    let raw = session.get(&url).await?;
+    let response = session
+        .maybe_decrypt(raw, session.session_key_bytes())
+        .await;
+    parse_manual_unread_marks(&response)
+}
+
+/// Unknown is distinct from a verified empty/nonmatching raw mentions array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MentionDetection {
+    Mention,
+    NoMention,
+    Unknown,
+}
+
+/// Verified original desktop MENTION_ALL_ID, not a display-name/text heuristic.
+pub const MENTION_ALL_ID: &str = "-1";
+
+pub fn detect_message_mention(message: &ChatMessage, account: &str) -> bool {
+    classify_message_mention(message, account) == MentionDetection::Mention
+}
+
+pub fn classify_message_mention(message: &ChatMessage, account: &str) -> MentionDetection {
+    if account.is_empty() || account == "0" {
+        return MentionDetection::Unknown;
+    }
+    if message.is_outgoing {
+        return MentionDetection::NoMention;
+    }
+    // Original lazy/default-login-main-startup-shared-worker-znotification.d914...:
+    // U(e) tests mentions[].uid == session UID || uid === MENTION_ALL_ID; ji="-1".
+    // Original shared-worker.06caa1ffa528545b8f43.js syncMessage2SVMessage:
+    // meta.mentionsList becomes mentions; opaque UIDs are decoded, while "-1" stays.
+    if ["uidFrom", "fromUid"]
+        .iter()
+        .any(|key| message.wire_ref.fields.get(*key).and_then(Value::as_str) == Some("0"))
+    {
+        return MentionDetection::NoMention;
+    }
+    let wire = message.wire_ref.fields.get("mentions");
+    let archive = message
+        .history_source
+        .as_ref()
+        .and_then(|source| source.pointer("/meta/mentionsList"));
+    let Some(raw) = wire.or(archive) else {
+        return MentionDetection::Unknown;
+    };
+    let Some(mentions) = raw.as_array() else {
+        return MentionDetection::Unknown;
+    };
+    let mut unknown = false;
+    for mention in mentions {
+        let Some(uid) = mention.get("uid") else {
+            unknown = true;
+            continue;
+        };
+        let target = uid
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| uid.as_u64().map(|uid| uid.to_string()));
+        if uid.as_str() == Some(MENTION_ALL_ID) || target.as_deref() == Some(account) {
+            return MentionDetection::Mention;
+        }
+        if target.is_none() {
+            unknown = true;
+        }
+        // An archive noised UID that does not exactly match the account is not a
+        // verified negative without the original decoder's identity mapping.
+        if archive.is_some()
+            && target
+                .as_ref()
+                .is_some_and(|uid| !uid.bytes().all(|b| b.is_ascii_digit()))
+        {
+            unknown = true;
+        }
+    }
+    if unknown {
+        MentionDetection::Unknown
+    } else {
+        MentionDetection::NoMention
+    }
 }

@@ -27,38 +27,32 @@
 //! `e` → [`ZprotoHost::generate_keypair`], `j` → [`ZprotoHost::decrypt_metadata`],
 //! `i` → [`ZprotoHost::decrypt_message`], `O` → [`ZprotoHost::calculate_agreement`].
 
+use anyhow::Result;
+
+/// Folder inside the data folder where a user can drop `libzproto_wasm_bg.*.wasm`.
+pub const WASM_DATA_SUBDIR: &str = "zproto";
+
+#[cfg(feature = "wasm-zproto")]
+mod wasm_impl {
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256};
-use wasmtime::{
-    Caller, Config, Engine, Extern, Func, Instance, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, Val,
-};
+use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Module, Store, Val};
 
-/// Per-call WASM fuel budget (~5 billion instructions) to permit large Sync V2 chunk decrypts
-/// while bounding runaway loops.
-const WASM_CALL_FUEL_BUDGET: u64 = 5_000_000_000;
-
-/// Maximum linear memory and single host buffer allocation permitted per `ZprotoHost` (256 MiB).
-const WASM_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
-
-fn default_store_limits() -> StoreLimits {
-    StoreLimitsBuilder::new()
-        .memory_size(WASM_MAX_MEMORY_BYTES)
-        .memories(2)
-        .tables(16)
-        .instances(4)
-        .build()
-}
+use super::{DecryptedMeta, DecryptedMsg, WASM_DATA_SUBDIR};
 
 static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
 
-// WASM location (same order as scripts/sync_v2_helper.js findWasm)
+/// Drop the cached Cranelift-compiled WASM module to free JIT memory once Sync V2 is idle.
+pub(super) fn release_compiled_cache() {
+    if let Ok(mut guard) = COMPILED_MODULE.try_lock() {
+        *guard = None;
+    }
+}
 
-/// Folder inside the data folder where a user can drop `libzproto_wasm_bg.*.wasm`.
-pub const WASM_DATA_SUBDIR: &str = "zproto";
+// WASM location (same order as scripts/sync_v2_helper.js findWasm)
 
 /// Locate `libzproto_wasm_bg.*.wasm` without bundling it in the repo.
 /// Search order: `CTDOZLITE_ZPROTO_WASM` absolute path, installed Zalo PC,
@@ -304,75 +298,6 @@ fn find_wasm_in_zalo_asar() -> Option<(String, Vec<u8>)> {
     None
 }
 
-fn sanitize_wasm_file_name(raw_name: &str) -> String {
-    let base = raw_name
-        .rsplit(['/', '\\', ':'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if base.ends_with(".wasm")
-        && !base.is_empty()
-        && !base.contains("..")
-        && base.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
-        base.to_string()
-    } else {
-        "libzproto_wasm_bg.wasm".to_string()
-    }
-}
-
-fn cache_wasm_bytes_to_dir(dir: &Path, raw_name: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
-    anyhow::ensure!(
-        bytes.len() > 8 && bytes.len() as u64 <= MAX_ASAR_WASM_BYTES && bytes.starts_with(b"\0asm"),
-        "WASM payload is invalid or missing magic header"
-    );
-    std::fs::create_dir_all(dir)?;
-    let file_name = sanitize_wasm_file_name(raw_name);
-    let dest = dir.join(file_name);
-    crate::data_dir::write_private_atomic(&dest, bytes)?;
-    Ok(dest)
-}
-
-fn cached_valid_wasm_in(dir: &Path) -> Option<std::path::PathBuf> {
-    let cached = glob_wasm(dir, 1)?;
-    let bytes = std::fs::read(&cached).ok()?;
-    if bytes.starts_with(b"\0asm") && bytes.len() > 8 {
-        Some(cached)
-    } else {
-        None
-    }
-}
-
-/// Returns true when an installed Zalo PC runtime or unpacked WASM module is present locally.
-pub fn has_installed_zalo_pc_app() -> bool {
-    find_wasm_path().is_some() || !zalo_asar_candidates().is_empty()
-}
-
-/// Extracts and persists `libzproto` WASM from an installed Zalo PC client into the local `zproto/` cache.
-pub fn cache_wasm_from_installed_zalo_pc() -> Result<Option<std::path::PathBuf>> {
-    let target_dir = Path::new(WASM_DATA_SUBDIR);
-    if let Some(existing) = cached_valid_wasm_in(target_dir) {
-        return Ok(Some(existing));
-    }
-    if let Some(src_path) = find_wasm_path() {
-        if let Ok(bytes) = std::fs::read(&src_path) {
-            if bytes.starts_with(b"\0asm") {
-                let name = src_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("libzproto_wasm_bg.wasm");
-                let saved = cache_wasm_bytes_to_dir(target_dir, name, &bytes)?;
-                return Ok(Some(saved));
-            }
-        }
-    }
-    if let Some((origin, bytes)) = find_wasm_in_zalo_asar() {
-        let saved = cache_wasm_bytes_to_dir(target_dir, &origin, &bytes)?;
-        return Ok(Some(saved));
-    }
-    Ok(None)
-}
-
 // wasm-bindgen object heap
 
 /// Which host callable a [`JsVal::Func`] slot represents.
@@ -387,7 +312,6 @@ enum FuncKind {
 /// Host-side JS value. Only the shapes the glue touches are modeled;
 /// everything exotic collapses to [`JsVal::Dummy`] (a shared plain object).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // Bool/Dummy payloads giữ shape enum cho glue sau này.
 enum JsVal {
     #[default]
     Undefined,
@@ -411,7 +335,6 @@ struct HostState {
     heap: Vec<Option<JsVal>>,
     free: Vec<u32>,
     require_crypto_obj: u32,
-    limits: StoreLimits,
 }
 
 impl HostState {
@@ -432,12 +355,7 @@ impl HostState {
         heap.push(Some(JsVal::Func(FuncKind::GetRandomValues))); // 10
         heap.push(Some(JsVal::Func(FuncKind::RandomFillSync))); // 11
         heap.push(Some(JsVal::Func(FuncKind::Require))); // 12
-        Self {
-            heap,
-            free: Vec::new(),
-            require_crypto_obj: 9,
-            limits: default_store_limits(),
-        }
+        Self { heap, free: Vec::new(), require_crypto_obj: 9 }
     }
     fn alloc(&mut self, v: JsVal) -> u32 {
         if let Some(i) = self.free.pop() {
@@ -471,11 +389,8 @@ impl HostState {
 }
 
 
-fn mem_of(caller: &mut Caller<'_, HostState>) -> std::result::Result<Memory, wasmtime::Error> {
-    caller
-        .get_export("memory")
-        .and_then(Extern::into_memory)
-        .ok_or_else(|| wasmtime::Error::msg("wasm exports no memory"))
+fn mem_of(caller: &mut Caller<'_, HostState>) -> Memory {
+    caller.get_export("memory").and_then(Extern::into_memory).expect("wasm exports memory")
 }
 
 fn read_bytes(caller: &Caller<'_, HostState>, memory: Memory, ptr: u32, len: u32) -> Vec<u8> {
@@ -485,17 +400,11 @@ fn read_bytes(caller: &Caller<'_, HostState>, memory: Memory, ptr: u32, len: u32
     data[s..e].to_vec()
 }
 
-fn write_bytes_in_slice(data: &mut [u8], ptr: u32, bytes: &[u8]) {
-    let s = (ptr as usize).min(data.len());
-    let e = match s.checked_add(bytes.len()) {
-        Some(end) => end.min(data.len()),
-        None => data.len(),
-    };
-    data[s..e].copy_from_slice(&bytes[..e - s]);
-}
-
 fn write_bytes(caller: &mut Caller<'_, HostState>, memory: Memory, ptr: u32, bytes: &[u8]) {
-    write_bytes_in_slice(memory.data_mut(caller), ptr, bytes);
+    let data = memory.data_mut(caller);
+    let s = (ptr as usize).min(data.len());
+    let e = (s + bytes.len()).min(data.len());
+    data[s..e].copy_from_slice(&bytes[..e - s]);
 }
 
 /// Resolve a heap `U8` to concrete bytes (views read back from WASM memory).
@@ -537,33 +446,25 @@ fn add_imports(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "wbg",
         "__wbindgen_string_new",
-        |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> Result<u32, wasmtime::Error> {
-            let m = mem_of(&mut caller)?;
+        |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> u32 {
+            let m = mem_of(&mut caller);
             let s = String::from_utf8_lossy(&read_bytes(&caller, m, ptr, len)).into_owned();
-            Ok(caller.data_mut().alloc(JsVal::Str(s)))
+            caller.data_mut().alloc(JsVal::Str(s))
         },
     )?;
     linker.func_wrap("wbg", "__wbindgen_number_new", |mut caller: Caller<'_, HostState>, v: f64| -> u32 {
         caller.data_mut().alloc(JsVal::Num(v))
     })?;
-    linker.func_wrap(
-        "wbg",
-        "__wbindgen_memory",
-        |mut caller: Caller<'_, HostState>| -> Result<u32, wasmtime::Error> {
-            let m = mem_of(&mut caller)?;
-            let view = (0u32, m.data_size(&caller) as u32);
-            Ok(caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(view) }))
-        },
-    )?;
-    linker.func_wrap(
-        "wbg",
-        "__wbindgen_throw",
-        |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> Result<(), wasmtime::Error> {
-            let m = mem_of(&mut caller)?;
-            let s = String::from_utf8_lossy(&read_bytes(&caller, m, ptr, len)).into_owned();
-            Err(wasmtime::Error::msg(format!("wasm throw: {s}")))
-        },
-    )?;
+    linker.func_wrap("wbg", "__wbindgen_memory", |mut caller: Caller<'_, HostState>| -> u32 {
+        let m = mem_of(&mut caller);
+        let view = (0u32, m.data_size(&caller) as u32);
+        caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(view) })
+    })?;
+    linker.func_wrap("wbg", "__wbindgen_throw", |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> Result<(), wasmtime::Error> {
+        let m = caller.get_export("memory").and_then(Extern::into_memory).expect("memory");
+        let s = String::from_utf8_lossy(&read_bytes(&caller, m, ptr, len)).into_owned();
+        Err(wasmtime::Error::msg(format!("wasm throw: {s}")))
+    })?;
     linker.func_wrap(
         "wbg",
         "__wbindgen_is_object",
@@ -623,58 +524,48 @@ fn add_imports(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "wbg",
         "__wbg_set_65595bdd868b3009",
-        |mut caller: Caller<'_, HostState>, arr: u32, src: u32, off: u32| -> Result<(), wasmtime::Error> {
+        |mut caller: Caller<'_, HostState>, arr: u32, src: u32, off: u32| {
             // `a(e).set(a(t), off)`: views write through to WASM memory;
             // owned arrays splice into their bytes (JS `set` semantics).
-            let m = mem_of(&mut caller)?;
+            let m = mem_of(&mut caller);
             let src_bytes = u8_bytes(&caller, m, src);
             match caller.data().get(arr).clone() {
                 JsVal::U8 { view: Some((ptr, _)), .. } => {
-                    let dest = ptr
-                        .checked_add(off)
-                        .ok_or_else(|| wasmtime::Error::msg("wasm view offset overflow"))?;
-                    write_bytes(&mut caller, m, dest, &src_bytes);
+                    write_bytes(&mut caller, m, ptr + off, &src_bytes);
                 }
                 JsVal::U8 { view: None, .. } => {
-                    let need = (off as usize)
-                        .checked_add(src_bytes.len())
-                        .ok_or_else(|| wasmtime::Error::msg("wasm buffer size overflow"))?;
-                    if need > WASM_MAX_MEMORY_BYTES {
-                        return Err(wasmtime::Error::msg("wasm host buffer limit exceeded"));
-                    }
                     if let Some(slot) = caller.data_mut().heap.get_mut(arr as usize) {
                         if let Some(JsVal::U8 { bytes, .. }) = slot.as_mut() {
+                            let need = off as usize + src_bytes.len();
                             if bytes.len() < need {
                                 bytes.resize(need, 0);
                             }
-                            bytes[off as usize..need].copy_from_slice(&src_bytes);
+                            bytes[off as usize..off as usize + src_bytes.len()]
+                                .copy_from_slice(&src_bytes);
                         }
                     }
                 }
                 _ => {}
             }
-            Ok(())
         },
     )?;
     linker.func_wrap(
         "wbg",
         "__wbg_error_7534b8e9a36f1ab4",
-        |mut caller: Caller<'_, HostState>, _ptr: u32, _len: u32| -> Result<(), wasmtime::Error> {
+        |mut caller: Caller<'_, HostState>, _ptr: u32, _len: u32| {
             // `__wbindgen_export_1(ptr, len, 1)`: free a string in WASM memory.
             // Host strings are owned; nothing to free. No-op by design.
-            let _ = mem_of(&mut caller)?;
-            Ok(())
+            let _ = mem_of(&mut caller);
         },
     )?;
     linker.func_wrap(
         "wbg",
         "__wbg_stack_0ed75d68575b0f3c",
-        |mut caller: Caller<'_, HostState>, retptr: u32, _err_idx: u32| -> Result<(), wasmtime::Error> {
+        |mut caller: Caller<'_, HostState>, retptr: u32, _err_idx: u32| {
             // Glue writes the JS Error's `.stack` string into WASM memory and
             // stores [ptr, len] at retptr. Host errors carry no stack: zeros.
-            let m = mem_of(&mut caller)?;
+            let m = mem_of(&mut caller);
             write_bytes(&mut caller, m, retptr, &[0u8; 8]);
-            Ok(())
         },
     )?;
 
@@ -682,35 +573,32 @@ fn add_imports(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "wbg",
         "__wbg_newwithlength_a381634e90c276d4",
-        |mut caller: Caller<'_, HostState>, len: u32| -> Result<u32, wasmtime::Error> {
-            if len as usize > WASM_MAX_MEMORY_BYTES {
-                return Err(wasmtime::Error::msg("wasm host buffer limit exceeded"));
-            }
-            Ok(caller.data_mut().alloc(JsVal::U8 { bytes: vec![0; len as usize], view: None }))
+        |mut caller: Caller<'_, HostState>, len: u32| -> u32 {
+            caller.data_mut().alloc(JsVal::U8 { bytes: vec![0; len as usize], view: None })
         },
     )?;
     linker.func_wrap(
         "wbg",
         "__wbg_new_a12002a7f91c75be",
-        |mut caller: Caller<'_, HostState>, src: u32| -> Result<u32, wasmtime::Error> {
+        |mut caller: Caller<'_, HostState>, src: u32| -> u32 {
             // `new Uint8Array(src)`: views stay views (JS shares the buffer —
             // copying breaks `getUint8Memory().set(...)` write-through).
             // Only owned sources are copied.
             match caller.data().get(src).clone() {
                 JsVal::U8 { view: Some(v), .. } => {
-                    Ok(caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(v) }))
+                    caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(v) })
                 }
                 // `new Uint8Array(arraybuffer)`: whole-memory view (JS shares
                 // the buffer — `getUint8Memory().set()` must write through).
                 JsVal::Dummy("arraybuffer") => {
-                    let m = mem_of(&mut caller)?;
+                    let m = mem_of(&mut caller);
                     let view = (0u32, m.data_size(&caller) as u32);
-                    Ok(caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(view) }))
+                    caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some(view) })
                 }
                 _ => {
-                    let m = mem_of(&mut caller)?;
+                    let m = mem_of(&mut caller);
                     let b = u8_bytes(&caller, m, src);
-                    Ok(caller.data_mut().alloc(JsVal::U8 { bytes: b, view: None }))
+                    caller.data_mut().alloc(JsVal::U8 { bytes: b, view: None })
                 }
             }
         },
@@ -726,24 +614,18 @@ fn add_imports(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "wbg",
         "__wbg_subarray_aa9065fa9dc5df96",
-        |mut caller: Caller<'_, HostState>, arr: u32, s: u32, e: u32| -> Result<u32, wasmtime::Error> {
+        |mut caller: Caller<'_, HostState>, arr: u32, s: u32, e: u32| -> u32 {
             let owned = caller.data().get(arr).clone();
             match owned {
                 JsVal::U8 { bytes, view: Some((ptr, _)) } => {
                     let _ = bytes;
-                    let start = ptr
-                        .checked_add(s)
-                        .ok_or_else(|| wasmtime::Error::msg("wasm subarray offset overflow"))?;
-                    Ok(caller.data_mut().alloc(JsVal::U8 {
-                        bytes: Vec::new(),
-                        view: Some((start, e.saturating_sub(s))),
-                    }))
+                    caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: Some((ptr + s, e - s)) })
                 }
                 JsVal::U8 { bytes, view: None } => {
                     let sub = bytes.get(s as usize..e as usize).unwrap_or(&[]).to_vec();
-                    Ok(caller.data_mut().alloc(JsVal::U8 { bytes: sub, view: None }))
+                    caller.data_mut().alloc(JsVal::U8 { bytes: sub, view: None })
                 }
-                _ => Ok(caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: None })),
+                _ => caller.data_mut().alloc(JsVal::U8 { bytes: Vec::new(), view: None }),
             }
         },
     )?;
@@ -804,11 +686,11 @@ fn add_imports(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     linker.func_wrap(
         "wbg",
         "__wbg_newnoargs_105ed471475aaf50",
-        |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> Result<u32, wasmtime::Error> {
-            let m = mem_of(&mut caller)?;
+        |mut caller: Caller<'_, HostState>, ptr: u32, len: u32| -> u32 {
+            let m = mem_of(&mut caller);
             let src = String::from_utf8_lossy(&read_bytes(&caller, m, ptr, len)).into_owned();
             let kind = classify_new_function(&src);
-            Ok(caller.data_mut().alloc(JsVal::Func(kind)))
+            caller.data_mut().alloc(JsVal::Func(kind))
         },
     )?;
 
@@ -883,14 +765,10 @@ fn call1(caller: &mut Caller<'_, HostState>, f: u32, _this: u32, arg: u32) -> an
 
 /// Fill the heap `U8` at `idx` with OS randomness, writing through views.
 fn fill_u8(caller: &mut Caller<'_, HostState>, idx: u32) -> anyhow::Result<()> {
-    let m = mem_of(caller)?;
+    let m = mem_of(caller);
     let owned = caller.data().get(idx).clone();
     match owned {
         JsVal::U8 { view: Some((ptr, len)), .. } => {
-            anyhow::ensure!(
-                len as usize <= WASM_MAX_MEMORY_BYTES,
-                "wasm random buffer limit exceeded"
-            );
             let mut buf = vec![0u8; len as usize];
             fill_random(&mut buf).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
             write_bytes(caller, m, ptr, &buf);
@@ -910,18 +788,7 @@ fn fill_u8(caller: &mut Caller<'_, HostState>, idx: u32) -> anyhow::Result<()> {
 }
 
 
-static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
-    let mut cfg = Config::new();
-    cfg.consume_fuel(true);
-    Engine::new(&cfg).expect("wasmtime engine with consume_fuel")
-});
-
-fn new_limited_store(fuel: u64) -> Result<Store<HostState>> {
-    let mut store = Store::new(&ENGINE, HostState::new());
-    store.limiter(|state| &mut state.limits);
-    store.set_fuel(fuel)?;
-    Ok(store)
-}
+static ENGINE: LazyLock<Engine> = LazyLock::new(Engine::default);
 
 struct Inner {
     store: Store<HostState>,
@@ -994,7 +861,7 @@ impl ZprotoHost {
         };
         let mut linker = Linker::<HostState>::new(&ENGINE);
         add_imports(&mut linker)?;
-        let mut store = new_limited_store(WASM_CALL_FUEL_BUDGET)?;
+        let mut store = Store::new(&ENGINE, HostState::new());
         let instance = linker.instantiate(&mut store, &module)?;
         let memory = instance
             .get_memory(&mut store, "memory")
@@ -1010,7 +877,6 @@ impl ZprotoHost {
     fn with<T>(&self, f: impl FnOnce(&mut Store<HostState>, &Instance, Memory, &Func, &Func) -> Result<T>) -> Result<T> {
         let mut inner = self.inner.lock().map_err(|_| anyhow!("zproto host lock poisoned"))?;
         let Inner { store, instance, memory, malloc, free } = &mut *inner;
-        store.set_fuel(WASM_CALL_FUEL_BUDGET)?;
         f(store, instance, *memory, malloc, free)
     }
 
@@ -1029,11 +895,8 @@ impl ZprotoHost {
         };
         let data = memory.data_mut(store);
         let s = ptr as usize;
-        let end = s
-            .checked_add(bytes.len())
-            .ok_or_else(|| anyhow!("wasm memory offset overflow"))?;
-        anyhow::ensure!(end <= data.len(), "wasm memory too small");
-        data[s..end].copy_from_slice(bytes);
+        anyhow::ensure!(s + bytes.len() <= data.len(), "wasm memory too small");
+        data[s..s + bytes.len()].copy_from_slice(bytes);
         Ok((ptr, bytes.len() as u32))
     }
 
@@ -1229,6 +1092,7 @@ impl ZprotoHost {
                 let owned: JsVal = store.data_mut().take(idx);
                 Ok(match owned {
                     JsVal::Str(s) => s,
+                    JsVal::Bool(b) => b.to_string(),
                     JsVal::Num(n) => n.to_string(),
                     _ => String::new(),
                 })
@@ -1294,6 +1158,7 @@ impl ZprotoHost {
             let owned: JsVal = store.data_mut().take(idx);
             Ok(match owned {
                 JsVal::Str(s) => s,
+                JsVal::Bool(b) => b.to_string(),
                 JsVal::Num(n) => n.to_string(),
                 _ => String::new(),
             })
@@ -1314,14 +1179,43 @@ impl ZprotoHost {
         Ok(DecryptedMsg { session_id, plaintext })
     }
 }
+}
+
+#[cfg(feature = "wasm-zproto")]
+pub use wasm_impl::{ZprotoHost, find_wasm_path};
+
+/// Drop the cached Cranelift-compiled WASM module to free JIT memory once Sync V2 is idle.
+pub fn release_compiled_cache() {
+    #[cfg(feature = "wasm-zproto")]
+    wasm_impl::release_compiled_cache();
+}
 
 
-#[derive(Debug)]
 pub struct DecryptedMeta {
     pub session_id: String,
     pub plaintext: Vec<u8>,
     pub sender_identity: String,
     pub session_record: Vec<u8>,
+}
+
+impl Drop for DecryptedMeta {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.session_record);
+    }
+}
+
+impl std::fmt::Debug for DecryptedMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedMeta")
+            .field("session_id", &self.session_id)
+            .field("plaintext_len", &self.plaintext.len())
+            .field("sender_identity", &self.sender_identity)
+            .field(
+                "session_record",
+                &format!("[REDACTED; {} bytes]", self.session_record.len()),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -1330,124 +1224,153 @@ pub struct DecryptedMsg {
     pub plaintext: Vec<u8>,
 }
 
+/// Unified Sync V2 cryptographic facade.
+///
+/// Defaults to pure-Rust cryptography ([`crate::sync_v2_crypto`]) so Sync V2 works
+/// out of the box on Linux, macOS, and Windows without an external `.wasm` binary.
+/// [`ZprotoHost`] remains available as an optional diagnostic or parity fallback.
+#[derive(Debug, Default)]
+pub enum SyncV2Crypto {
+    /// Default pure-Rust cryptographic implementation (`crate::sync_v2_crypto`).
+    #[default]
+    PureRust,
+    /// Optional `wasmtime` fallback hosting `libzproto_wasm_bg.*.wasm`.
+    #[cfg(feature = "wasm-zproto")]
+    Wasm(Box<ZprotoHost>),
+}
+
+/// Alias for [`SyncV2Crypto`] matching ADR-0004 provider naming.
+pub type SyncV2CryptoProvider = SyncV2Crypto;
+
+impl SyncV2Crypto {
+    /// Constructs the default pure-Rust Sync V2 crypto provider.
+    #[must_use]
+    pub fn pure_rust() -> Self {
+        Self::PureRust
+    }
+
+    /// Constructs a `wasmtime`-backed provider wrapping an already-loaded [`ZprotoHost`].
+    #[cfg(feature = "wasm-zproto")]
+    #[must_use]
+    pub fn wasm(host: ZprotoHost) -> Self {
+        Self::Wasm(Box::new(host))
+    }
+
+    /// Selects the `wasmtime` fallback only when `CTDOZLITE_ZPROTO_WASM` points to a
+    /// loadable `.wasm` file and the `wasm-zproto` feature is enabled; otherwise returns
+    /// [`SyncV2Crypto::PureRust`].
+    #[must_use]
+    pub fn from_env_or_pure_rust() -> Self {
+        #[cfg(feature = "wasm-zproto")]
+        if let Ok(path) = std::env::var("CTDOZLITE_ZPROTO_WASM") {
+            let p = std::path::PathBuf::from(path);
+            if p.is_file() {
+                if let Ok(host) = ZprotoHost::load_from(&p) {
+                    return Self::Wasm(Box::new(host));
+                }
+            }
+        }
+        Self::PureRust
+    }
+
+    /// Returns `true` when backed by pure-Rust cryptography.
+    #[must_use]
+    pub fn is_pure_rust(&self) -> bool {
+        matches!(self, Self::PureRust)
+    }
+
+    /// Generates a clamped Curve25519 keypair returning `(pub_key_33, priv_key_32)`.
+    ///
+    /// # Errors
+    /// Returns an error if OS entropy or the optional WASM backend fails.
+    pub fn generate_keypair(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::PureRust => {
+                let kp = crate::sync_v2_crypto::SyncCurveKeyPair::generate()?;
+                Ok((kp.pub_key_33.to_vec(), kp.priv_key_32.to_vec()))
+            }
+            #[cfg(feature = "wasm-zproto")]
+            Self::Wasm(host) => host.generate_keypair(),
+        }
+    }
+
+    /// Computes a 32-byte X25519 shared agreement from `sk` and `pk`.
+    ///
+    /// # Errors
+    /// Returns an error if key lengths/prefixes are invalid or the optional WASM backend fails.
+    pub fn calculate_agreement(&self, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::PureRust => Ok(crate::sync_v2_crypto::calculate_agreement(sk, pk)?.to_vec()),
+            #[cfg(feature = "wasm-zproto")]
+            Self::Wasm(host) => host.calculate_agreement(sk, pk),
+        }
+    }
+
+    /// Decrypts a Sync V2 `MetadataProto` frame (`batchType == 2`), returning [`DecryptedMeta`].
+    ///
+    /// # Errors
+    /// Returns an error if key material is invalid, XEdDSA verification fails, or AEAD decryption fails.
+    #[allow(unused_variables)]
+    pub fn decrypt_metadata(
+        &self,
+        chunk: &[u8],
+        ik_pub: &[u8],
+        ik_priv: &[u8],
+        ek_priv: &[u8],
+        session_record: Option<&[u8]>,
+    ) -> Result<DecryptedMeta> {
+        match self {
+            Self::PureRust => {
+                use base64::Engine as _;
+                let receiver_ik =
+                    crate::sync_v2_crypto::SyncCurveKeyPair::from_raw_parts(ik_pub, ik_priv)?;
+                let receiver_ek =
+                    crate::sync_v2_crypto::SyncCurveKeyPair::from_private_slice(ek_priv)?;
+                let (record, plaintext, sender_ik) =
+                    crate::sync_v2_crypto::decrypt_metadata_cipher_with_sender(
+                        chunk,
+                        &receiver_ik,
+                        &receiver_ek,
+                    )?;
+                Ok(DecryptedMeta {
+                    session_id: record.session_id_base64(),
+                    plaintext,
+                    sender_identity: base64::engine::general_purpose::STANDARD.encode(&sender_ik),
+                    session_record: record.encode_proto(),
+                })
+            }
+            #[cfg(feature = "wasm-zproto")]
+            Self::Wasm(host) => {
+                host.decrypt_metadata(chunk, ik_pub, ik_priv, ek_priv, session_record)
+            }
+        }
+    }
+
+    /// Decrypts a Sync V2 `Message` frame (`batchType == 1`) under an encoded `SessionProto`.
+    ///
+    /// # Errors
+    /// Returns an error if `session_record` is malformed or AEAD decryption fails.
+    pub fn decrypt_message(&self, chunk: &[u8], session_record: &[u8]) -> Result<DecryptedMsg> {
+        match self {
+            Self::PureRust => {
+                let record =
+                    crate::sync_v2_crypto::Sync2SessionRecord::decode_proto(session_record)?;
+                let plaintext =
+                    crate::sync_v2_crypto::decrypt_message_cipher(chunk, &record)?;
+                Ok(DecryptedMsg {
+                    session_id: record.session_id_base64(),
+                    plaintext,
+                })
+            }
+            #[cfg(feature = "wasm-zproto")]
+            Self::Wasm(host) => host.decrypt_message(chunk, session_record),
+        }
+    }
+}
+
 /// Split `[u32 LE len][chunk]...` framing (HistoryCodec `_split`).
 /// Pure Rust port of `splitFrames` in `scripts/sync_v2_helper.js`.
 pub fn split_frames(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut chunks = Vec::new();
-    let mut pos = 0;
-    while pos < blob.len() {
-        if blob.len() - pos < 4 {
-            anyhow::bail!("Truncated frame header");
-        }
-        let len =
-            u32::from_le_bytes([blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3]]) as usize;
-        pos += 4;
-        if len == 0 || len > blob.len() - pos {
-            anyhow::bail!("Invalid frame length");
-        }
-        chunks.push(blob[pos..pos + len].to_vec());
-        pos += len;
-    }
-    Ok(chunks)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wasm_cache_validates_magic_and_detects_cached_module() {
-        let root = std::env::temp_dir().join(format!(
-            "ctdozlite_zproto_cache_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let invalid = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
-        assert!(cache_wasm_bytes_to_dir(&root, "C:\\Zalo\\app.asar:/a/bad.wasm", &invalid).is_err());
-
-        let valid = b"\0asm\x01\x00\x00\x00\x00".to_vec();
-        let saved = cache_wasm_bytes_to_dir(
-            &root,
-            "C:\\Zalo\\resources\\app.asar:/dist/libzproto_wasm_bg.abc123.wasm",
-            &valid,
-        )
-        .expect("valid wasm should save");
-        assert_eq!(
-            saved.file_name().and_then(|n| n.to_str()),
-            Some("libzproto_wasm_bg.abc123.wasm")
-        );
-        assert_eq!(cached_valid_wasm_in(&root).as_deref(), Some(saved.as_path()));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn engine_traps_infinite_loop_when_fuel_exhausted() {
-        let spin_wasm: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-            0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x00,
-            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
-        ];
-        let module = Module::new(&ENGINE, spin_wasm).expect("valid loop module");
-        let mut store = new_limited_store(1_000).expect("fuel-limited store");
-        assert_eq!(store.get_fuel().unwrap(), 1_000);
-        let instance = Instance::new(&mut store, &module, &[]).expect("instantiate");
-        let spin = instance.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
-        assert!(spin.call(&mut store, ()).is_err());
-    }
-
-    #[test]
-    fn store_limits_reject_oversized_initial_memory() {
-        // 4097 pages = 256 MiB + 64 KiB, exceeding WASM_MAX_MEMORY_BYTES (256 MiB).
-        let bigmem_wasm: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x00, 0x81, 0x20,
-            0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
-        ];
-        let module = Module::new(&ENGINE, bigmem_wasm).expect("valid memory module");
-        let mut store = new_limited_store(WASM_CALL_FUEL_BUDGET).expect("limited store");
-        assert!(Instance::new(&mut store, &module, &[]).is_err());
-    }
-
-    #[test]
-    fn missing_memory_export_traps_instead_of_panicking() {
-        let nomem_throw_wasm: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60, 0x02, 0x7f,
-            0x7f, 0x00, 0x60, 0x00, 0x00, 0x02, 0x18, 0x01, 0x03, 0x77, 0x62, 0x67, 0x10, 0x5f,
-            0x5f, 0x77, 0x62, 0x69, 0x6e, 0x64, 0x67, 0x65, 0x6e, 0x5f, 0x74, 0x68, 0x72, 0x6f,
-            0x77, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x07, 0x08, 0x01, 0x04, 0x62, 0x6f, 0x6f,
-            0x6d, 0x00, 0x01, 0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00,
-            0x0b,
-        ];
-        let nomem_str_wasm: &[u8] = &[
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0b, 0x02, 0x60, 0x02, 0x7f,
-            0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x02, 0x1d, 0x01, 0x03, 0x77, 0x62, 0x67,
-            0x15, 0x5f, 0x5f, 0x77, 0x62, 0x69, 0x6e, 0x64, 0x67, 0x65, 0x6e, 0x5f, 0x73, 0x74,
-            0x72, 0x69, 0x6e, 0x67, 0x5f, 0x6e, 0x65, 0x77, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01,
-            0x07, 0x09, 0x01, 0x05, 0x6d, 0x6b, 0x73, 0x74, 0x72, 0x00, 0x01, 0x0a, 0x0a, 0x01,
-            0x08, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00, 0x0b,
-        ];
-
-        let mut linker = Linker::<HostState>::new(&ENGINE);
-        add_imports(&mut linker).unwrap();
-
-        let m1 = Module::new(&ENGINE, nomem_throw_wasm).unwrap();
-        let mut s1 = new_limited_store(10_000).unwrap();
-        let i1 = linker.instantiate(&mut s1, &m1).unwrap();
-        let boom = i1.get_typed_func::<(), ()>(&mut s1, "boom").unwrap();
-        assert!(boom.call(&mut s1, ()).is_err());
-
-        let m2 = Module::new(&ENGINE, nomem_str_wasm).unwrap();
-        let mut s2 = new_limited_store(10_000).unwrap();
-        let i2 = linker.instantiate(&mut s2, &m2).unwrap();
-        let mkstr = i2.get_typed_func::<(), i32>(&mut s2, "mkstr").unwrap();
-        assert!(mkstr.call(&mut s2, ()).is_err());
-    }
-
-    #[test]
-    fn write_bytes_in_slice_clamps_high_offsets_without_overflow() {
-        let mut buf = [0u8; 4];
-        write_bytes_in_slice(&mut buf, 2, &[1, 2, 3, 4]);
-        assert_eq!(buf, [0, 0, 1, 2]);
-        write_bytes_in_slice(&mut buf, u32::MAX, &[9, 9, 9]);
-        assert_eq!(buf, [0, 0, 1, 2]);
-    }
+    crate::sync_v2_crypto::split_sync_v2_frames(blob)
+        .map(|frames| frames.into_iter().map(|f| f.to_vec()).collect())
 }
